@@ -6,6 +6,8 @@
 
 阶段 3 提供 MySQL 异步事务、RabbitMQ 可靠投递和 Redis Cluster 读视图。启用 `POP_BUILD_DATA` 后可运行隔离集成用例 `DataRecovery`。所需 SDK、构建命令和恢复场景见[阶段三实现与验收](docs/Phase3.md)。
 
+阶段 4 在 GameWorker 装配小地图、Jolt 碰撞、Detour 导航和 Lua 规则，经 Gateway 提供按观察者的实体复制。构建会生成可直接运行的 `courtyard_worker.yaml`、地图与规则配置包。[样例运行与复制验收](docs/Phase4.md)
+
 ## 构建
 
 在仓库根目录执行。需要 GCC、CMake 3.22 以上、Ninja、vcpkg 和 MsQuic 共享库。Ubuntu 22.04 可用仓库脚本在构建目录安装指定版本的 MsQuic；已有 SDK 的环境可设置 `MsQuic_ROOT`。网络验收另需 Python 3、OpenSSL 命令行和 Nginx，可通过 `POP_NGINX_EXECUTABLE` 指定 Nginx 可执行文件。

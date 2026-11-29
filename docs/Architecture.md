@@ -124,6 +124,8 @@ Gateway 到 GameWorker 的两条 mTLS 长连接各有独立队列和预算。输
 
 阶段 3 的隔离驱动在上述进程配置之外显式装配数据模块。数据库执行池经 MySQL Router 将样例计数、操作结果和 Outbox 原子提交；基础设施线程通过 RabbitMQ quorum queue 投递事件，消费端在 MySQL 提交 Inbox 和持久投影，再更新 Redis Cluster 读视图。普通 Scene Tick 继续使用本地内存。[第三阶段数据路径与验收](Phase3.md)
 
+阶段 4 在 GameWorker 内装配版本化地图、每场 Lua 上下文和本地 Grid。计算池对已发布阶段数据执行 Jolt、Detour 只读查询，Scene 在后续 Tick 窗口提交位姿。Gateway 经已有状态连接读取各观察者的可见集合，分别发送可靠基线、移除和可替换的位姿增量。[第四阶段运行路径](Phase4.md)
+
 ### 3.2 目标逻辑架构
 
 | 层次 | 主要职责 | 服务或基础设施 |
