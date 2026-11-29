@@ -32,6 +32,8 @@ add_custom_command(
   DEPENDS "${realtime_proto}" pop_protoc
   VERBATIM)
 
+add_subdirectory(engine/spatial)
+
 add_library(pop_runtime
   engine/core/config.cc
   engine/core/log.cc
