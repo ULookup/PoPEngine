@@ -45,6 +45,7 @@ add_library(pop_runtime
 target_include_directories(pop_runtime PUBLIC ${PROJECT_SOURCE_DIR} PRIVATE ${LUA_INCLUDE_DIR})
 target_link_libraries(pop_runtime PUBLIC Threads::Threads spdlog::spdlog
   PRIVATE yaml-cpp::yaml-cpp ${LUA_LIBRARIES})
+add_subdirectory(engine/script)
 target_compile_options(pop_runtime PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pop_net

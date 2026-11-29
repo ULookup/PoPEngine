@@ -1,0 +1,5 @@
+# 规定样例地图每个服务器 Tick 的最大步长，可用 protoc 编译为 MovementConfig。
+ruleset_id: 1
+config_id: 1
+resource_id: 1
+step_meters: 1

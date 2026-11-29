@@ -17,6 +17,16 @@ namespace pop {
 std::jthread StartExecutionShard(
     std::string service, unsigned index, std::function<ShardStep()> initialize,
     std::function<void(std::exception_ptr)> on_failure) {
+  return StartExecutionShard(
+      std::move(service), index,
+      [initialize = std::move(initialize)](lua_State*) { return initialize(); },
+      std::move(on_failure));
+}
+
+std::jthread StartExecutionShard(
+    std::string service, unsigned index,
+    std::function<ShardStep(lua_State*)> initialize,
+    std::function<void(std::exception_ptr)> on_failure) {
   // initialized 由分片线程写入；启动方通过 ready 等待就绪或取得启动异常。
   std::promise<void> initialized;
   auto ready = initialized.get_future();
@@ -28,7 +38,7 @@ std::jthread StartExecutionShard(
         bool running = false;  // 就绪已上报后，异常改由运行故障回调处理。
         try {
           auto vm = CreateLuaVm();
-          auto step = initialize();
+          auto step = initialize(vm.get());
 
           // wake 和对应的锁只用于可被停止请求打断的休眠。
           std::mutex mutex;

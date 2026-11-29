@@ -1,0 +1,11 @@
+// 描述一份不可变的服务器场景移动规则配置，由启动装配与地图资源按版本绑定。
+syntax = "proto3";
+package pop.rules;
+
+// 由地图与规则制品配套生成的配置包。
+message MovementConfig {
+  uint64 ruleset_id = 1;   // Lua 脚本版本。
+  uint64 config_id = 2;    // 此 Protobuf 配置版本。
+  uint64 resource_id = 3;  // 适用的地图资源版本。
+  double step_meters = 4;  // 单个服务器 Tick 的最大位移，单位米。
+}
