@@ -108,6 +108,16 @@ if(BUILD_TESTING)
     $<TARGET_FILE:game_worker> $<TARGET_FILE:gateway> $<TARGET_FILE:quic_driver>
     $<TARGET_FILE:transport_queue_test> $<TARGET_FILE:pop_protoc>)
   set_tests_properties(RealtimeIngress PROPERTIES TIMEOUT 45)
+  add_test(NAME SceneReplication COMMAND Python3::Interpreter -B
+    "${PROJECT_SOURCE_DIR}/tests/replication_integration.py"
+    $<TARGET_FILE:game_worker> $<TARGET_FILE:gateway>
+    $<TARGET_FILE:pop_protoc> $<TARGET_FILE:quic_driver>)
+  set_tests_properties(SceneReplication PROPERTIES TIMEOUT 45)
+  add_executable(map_commit_test tests/map_commit_test.cc)
+  target_link_libraries(map_commit_test PRIVATE pop_runtime)
+  add_dependencies(map_commit_test courtyard_resource)
+  add_test(NAME SceneMapCommit COMMAND map_commit_test
+    "${PROJECT_BINARY_DIR}/courtyard_worker.yaml")
   add_executable(runtime_test tests/runtime_test.cc)
   target_link_libraries(runtime_test PRIVATE pop_runtime)
   foreach(scenario IN ITEMS TwoSpaces WorkResults MailboxLimits WorkerIngress)

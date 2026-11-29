@@ -35,4 +35,15 @@ if(BUILD_TESTING)
   add_test(NAME LuaSpaceRules COMMAND space_rules_test "${sample_config}"
     "${CMAKE_CURRENT_SOURCE_DIR}/rules/movement.lua")
   set_tests_properties(LuaSpaceRules PROPERTIES TIMEOUT 5)
+
+  set(other_config "${CMAKE_CURRENT_BINARY_DIR}/second_space.pb")
+  pack_movement_config("${CMAKE_CURRENT_SOURCE_DIR}/testdata/second_space.textproto" "${other_config}")
+  add_executable(space_rule_binding_test "${PROJECT_SOURCE_DIR}/tests/space_rule_binding_test.cc"
+    "${other_config}")
+  target_link_libraries(space_rule_binding_test PRIVATE pop_runtime)
+  add_dependencies(space_rule_binding_test courtyard_resource)
+  add_test(NAME SpaceRuleBinding COMMAND space_rule_binding_test
+    "${PROJECT_BINARY_DIR}/courtyard_worker.yaml" "${other_config}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/second_space.lua")
+  set_tests_properties(SpaceRuleBinding PROPERTIES TIMEOUT 12)
 endif()

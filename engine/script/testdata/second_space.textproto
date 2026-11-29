@@ -1,0 +1,5 @@
+# 同分片第二场的验收配置，与第一场共用地图版本并独立选择步长。
+ruleset_id: 2
+config_id: 12
+resource_id: 1
+step_meters: 2
