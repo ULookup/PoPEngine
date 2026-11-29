@@ -57,6 +57,7 @@ add_library(pop_net
   engine/net/pending_replies.cc
   engine/net/scene_ingress.cc
   engine/net/input_forwarder.cc
+  engine/net/observer_replication.cc
   engine/net/state_channel.cc
   engine/net/realtime_gateway.cc
   "${CMAKE_CURRENT_BINARY_DIR}/realtime.pb.cc")

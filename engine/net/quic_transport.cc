@@ -266,7 +266,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
   const QUIC_API_TABLE* m_api;    // 注册存活期间有效的 API 表。
   HQUIC m_connection;             // 连接关闭回调将其置空。
   const NetLimits m_limits;       // 本连接收发预算。
-  const ReceiveFrame& m_receive;  // 所属 Gateway 的投递回调。
+  ReceiveFrame m_receive;         // 此连接独立持有 Gateway 复制上下文。
   std::atomic_size_t& m_active;   // 监听器握手与已接入的连接总数。
 
   std::mutex m_mutex;        // 串行化跨线程入队和传输回调。

@@ -111,6 +111,10 @@ std::unique_ptr<NetworkListener> StartSceneIngress(const SceneNetwork& config,
       [&worker, instance, fixture = config.m_fixture](WireBytes bytes,
                                                       SendFrame send) {
         auto envelope = DecodeFrame(bytes);
+        if (envelope && envelope->message_type() == wire::OBSERVER_QUERY) {
+          ServeObserverQuery(*envelope, instance, worker, send);
+          return;
+        }
         if (envelope && envelope->message_type() == wire::STATE_QUERY) {
           ServeStateQuery(*envelope, instance, fixture, worker, send);
           return;

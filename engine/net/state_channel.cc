@@ -1,8 +1,9 @@
-// 在独立的 mTLS 连接上交换小型统计快照，按内网查询号区分不同公网观察连接。
+// 在独立的 mTLS 连接上交换整步统计与可信观察者的可见集合，按请求号回送。
 #include "engine/net/state_channel.h"
 
 #include <utility>
 
+#include "engine/net/observer_replication.h"
 #include "engine/net/pending_replies.h"
 #include "engine/net/tls_transport.h"
 #include "engine/net/wire_frame.h"
@@ -25,6 +26,7 @@ class SnapshotChannel final : public StateChannel {
   // 打开到已配置 Worker 的第二条长连接，仅接收此连接上的快照答复。
   SnapshotChannel(const GatewayNetwork& config, NetLimits limits)
       : m_pending(limits, OnTimeout),
+        m_views(limits, OnViewTimeout),
         m_client(StartTlsClient(
             config.m_scene, config.m_internalTls, limits,
             [this](WireBytes bytes, SendFrame) { receive(bytes); })) {}
@@ -54,7 +56,46 @@ class SnapshotChannel final : public StateChannel {
     }
   }
 
+  void replicate(wire::SampleReplicaPoll poll, const FixtureRoute& route,
+                 std::shared_ptr<ObserverReplication> observer,
+                 SendFrame reply) override {
+    const auto query_id = poll.query_id();
+    const auto space = route.m_target.m_space;
+    poll.clear_fixture_token();
+    poll.DiscardUnknownFields();
+    auto process = [observer = std::move(observer), poll = std::move(poll),
+                    reply](const wire::ObserverView& view) {
+      observer->publish(poll, view, reply);
+    };
+    const auto ticket =
+        m_views.reserve(query_id, space, reply, std::move(process));
+    if (!ticket) {
+      ReplyReplicaStatus(reply, query_id, space, wire::STATE_BUSY);
+      return;
+    }
+    const auto& binding = route.m_target.m_binding;
+    wire::ObserverQuery query;
+    query.set_query_id(ticket);
+    query.set_space_id(space);
+    query.set_worker_instance_id(route.m_worker);
+    query.set_space_owner_epoch(INITIAL_SPACE_OWNER_EPOCH);
+    query.set_entity_id(binding.m_entity);
+    query.set_entity_generation(binding.m_generation);
+    query.set_session_epoch(binding.m_sessionEpoch);
+    const auto status = m_client->send(
+        EncodeFrame(wire::OBSERVER_QUERY, query.SerializeAsString()));
+    if (status != SendStatus::Queued && m_views.take(ticket, space)) {
+      ReplyReplicaStatus(reply, query_id, space, wire::STATE_BUSY);
+    }
+  }
+
  private:
+  // 回复类型和旧统计查询分开；超时不改变已确认的实体块。
+  static void OnViewTimeout(const ReplyRoute& route, Id) {
+    ReplyReplicaStatus(route.m_send, route.m_clientId, route.m_space,
+                       wire::STATE_UNKNOWN);
+  }
+
   // 超时返回空的未知状态，迟到的快照已失去回送资格。
   static void OnTimeout(const ReplyRoute& route, Id) {
     ReplyStateStatus(route.m_send, route.m_clientId, route.m_space,
@@ -64,6 +105,16 @@ class SnapshotChannel final : public StateChannel {
   // 仅在快照类型、状态和关联范围匹配的情况下消费在途查询。
   void receive(const WireBytes& bytes) {
     auto frame = DecodeFrame(bytes);
+    if (frame && frame->message_type() == wire::OBSERVER_VIEW) {
+      wire::ObserverView view;
+      if (view.ParseFromString(frame->payload()) && view.query_id() &&
+          wire::StateStatus_IsValid(view.status())) {
+        if (auto observer = m_views.take(view.query_id(), view.space_id())) {
+          observer->m_observer(view);
+        }
+      }
+      return;
+    }
     wire::PublishedState state;
     if (frame && frame->message_type() == wire::PUBLISHED_STATE &&
         state.ParseFromString(frame->payload()) && state.query_id() &&
@@ -77,11 +128,12 @@ class SnapshotChannel final : public StateChannel {
   void deliver(wire::PublishedState state) {
     if (auto observer = m_pending.take(state.query_id(), state.space_id())) {
       state.set_query_id(observer->m_clientId);
-      SendState(observer->m_send, state, observer->m_space);
+      SendState(observer->m_send, state, 0);
     }
   }
 
   PendingReplies m_pending;             // 普通状态查询独享在途容量和截止调度。
+  PendingReplies m_views;               // AOI 查询独立核算容量。
   std::unique_ptr<TlsClient> m_client;  // 优先关闭网络及其回调。
 };
 
@@ -98,7 +150,7 @@ void ReplyStateStatus(const SendFrame& reply, Id query_id, SpaceId space,
   state.set_query_id(query_id);
   state.set_space_id(space);
   state.set_status(status);
-  SendState(reply, state, space);
+  SendState(reply, state, 0);
 }
 
 void ServeStateQuery(const wire::Envelope& envelope,
@@ -127,6 +179,43 @@ void ServeStateQuery(const wire::Envelope& envelope,
     state.set_status(wire::STATE_STALE_ROUTE);
   }
   SendState(send, state, query.query_id());
+}
+
+void ServeObserverQuery(const wire::Envelope& envelope,
+                        const std::string& instance, const GameWorker& worker,
+                        const SendFrame& send) {
+  wire::ObserverQuery query;
+  const bool parsed = query.ParseFromString(envelope.payload());
+  const EntityBinding binding{.m_entity = query.entity_id(),
+                              .m_generation = query.entity_generation(),
+                              .m_sessionEpoch = query.session_epoch()};
+  wire::ObserverView view;
+  view.set_query_id(query.query_id());
+  view.set_space_id(query.space_id());
+  if (!parsed || !query.query_id() || !binding.valid()) {
+    view.set_status(wire::STATE_REJECTED);
+  } else if (query.worker_instance_id() != instance ||
+             query.space_owner_epoch() != INITIAL_SPACE_OWNER_EPOCH) {
+    view.set_status(wire::STATE_STALE_ROUTE);
+  } else if (auto sampled = worker.observe(query.space_id(), binding)) {
+    if (sampled->m_busy || sampled->m_entities.size() > MAX_OBSERVER_BLOCKS) {
+      view.set_status(wire::STATE_BUSY);
+    } else {
+      view.set_status(wire::STATE_AVAILABLE);
+      view.set_server_tick(sampled->m_tick);
+      for (const auto& entity : sampled->m_entities) {
+        auto* pose = view.add_poses();
+        pose->set_entity_id(entity.m_entity);
+        pose->set_entity_generation(entity.m_generation);
+        pose->set_x(entity.m_x);
+        pose->set_y(entity.m_y);
+        pose->set_z(entity.m_z);
+      }
+    }
+  } else {
+    view.set_status(wire::STATE_STALE_ROUTE);
+  }
+  send(EncodeFrame(wire::OBSERVER_VIEW, view.SerializeAsString()), {});
 }
 
 }  // namespace pop

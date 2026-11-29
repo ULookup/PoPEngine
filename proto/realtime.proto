@@ -1,4 +1,4 @@
-// 定义阶段二的实时信封、网关到 Scene 的批次及执行回执。样例输入仅供隔离驱动使用。
+// 定义实时信封、权威输入回执与观察者复制。样例入口仅供隔离驱动使用。
 syntax = "proto3";
 package pop.wire;
 
@@ -11,6 +11,10 @@ enum MessageType {
   SAMPLE_STATE_QUERY = 4;  // 隔离客户端查询本场最近发布的统计。
   STATE_QUERY = 5;         // 网关在普通状态通道转发的查询。
   PUBLISHED_STATE = 6;     // 可覆盖的统计快照或本次查询状态。
+  SAMPLE_REPLICA_POLL = 7;   // 隔离观察者确认已安装的块并请求下一次采样。
+  OBSERVER_QUERY = 8;        // 网关按可信观察者绑定读取已发布的可见集合。
+  OBSERVER_VIEW = 9;         // Worker 返回同一 Tick 的可见实体。
+  REPLICA_BLOCK = 10;        // 公网连接上的一个独立生命周期或位姿复制块。
 }
 
 // 传输层完成边界检查后，应用再验证类型与载荷声明的字节数。
@@ -102,4 +106,74 @@ message PublishedState {
   uint64 inputs = 6;          // 该场累计采纳的输入数。
   uint64 dispatched = 7;      // 该场累计派发的后台任务数。
   uint64 result_commits = 8;  // 该场累计提交的后台结果数。
+}
+
+// 确认已安装的完整基线或移除。缺失依赖时请求当前可见代次的完整基线。
+message BlockFeedback {
+  uint64 entity_id = 1;       // 块以实体标识分区。
+  uint64 visibility_seq = 2;  // 进入观察范围或新生命周期时由服务端分配。
+  uint64 snapshot_id = 3;     // 已装完整状态的编号或缺失的依赖编号。
+  bool rebuild = 4;           // 接收端保留现状并请求重建。
+}
+
+// 回环观察者按需拉取服务端视野；观察中心由已认证绑定的权威位置决定。
+message SampleReplicaPoll {
+  bytes fixture_token = 1;               // 本次隔离验收的凭据。
+  uint64 query_id = 2;                   // 仅在该观察连接中解释。
+  repeated BlockFeedback feedback = 3;   // 各复制块独立反馈。
+}
+
+// 网关到 Worker 的只读请求，在独立状态连接上与输入分开传输。
+message ObserverQuery {
+  uint64 query_id = 1;           // 网关分配的在途号。
+  uint64 space_id = 2;           // 可信路由对应的场景。
+  uint64 space_owner_epoch = 3;  // 预期场景承载代次。
+  string worker_instance_id = 4; // 预期 Worker 实例。
+  uint64 entity_id = 5;          // 观察者自身实体。
+  uint64 entity_generation = 6;  // 观察者自身实体代次。
+  uint64 session_epoch = 7;      // 观察者的有效绑定。
+}
+
+// 服务端以米为单位表达右手坐标系中的一个实体中心。
+message VisiblePose {
+  uint64 entity_id = 1;          // 稳定实体标识。
+  uint64 entity_generation = 2;  // 实体生命周期代次。
+  float x = 3;                   // 水平 X 坐标，米。
+  float y = 4;                   // 垂直 Y 坐标，米。
+  float z = 5;                   // 水平 Z 坐标，米。
+}
+
+// 内网一次 AOI 采样的结果；可见集合来自同一个已发布 Tick。
+message ObserverView {
+  uint64 query_id = 1;             // 对应内网请求。
+  uint64 space_id = 2;             // 所属场景。
+  StateStatus status = 3;          // 采样结果。
+  uint64 server_tick = 4;          // 权威采样 Tick。
+  repeated VisiblePose poses = 5;  // 仅包括当前观察者可见的实体。
+}
+
+// 一个实体一个复制块。创建、移除及重建可靠传输，位姿按实体替换。
+enum BlockKind {
+  BLOCK_EMPTY = 0;     // 空批次或错误。
+  BLOCK_BASELINE = 1;  // 安装该代次的完整绝对位置。
+  BLOCK_DELTA = 2;     // 三轴相对已确认完整基线的偏移，米。
+  BLOCK_REMOVE = 3;    // 移除这一可见代次。
+}
+
+// 单块始终在一帧内完整发送；批内不同块可以独立到达、安装和确认。
+message ReplicaBlock {
+  uint64 query_id = 1;          // 观察连接的请求号。
+  uint64 space_id = 2;          // 观察场景。
+  StateStatus status = 3;       // 可用、繁忙、绑定过时或拒绝。
+  uint64 server_tick = 4;       // 该次视野的采样 Tick。
+  BlockKind kind = 5;           // 本块用途。
+  uint64 entity_id = 6;         // 实体及复制块的标识。
+  uint64 entity_generation = 7;  // 生命周期代次。
+  uint64 visibility_seq = 8;    // 本实体进入该视野时的序号。
+  uint64 snapshot_id = 9;       // 该连接中单调分配的快照号。
+  uint64 baseline_id = 10;      // delta 依赖的完整基线号。
+  float x = 11;                 // 米，基线为绝对值，增量为相对值。
+  float y = 12;                 // 米，语义与 x 相同。
+  float z = 13;                 // 米，语义与 x 相同。
+  uint32 block_count = 14;      // 本次请求发出的实体块数，空批次为零。
 }

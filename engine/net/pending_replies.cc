@@ -13,15 +13,17 @@ PendingReplies::PendingReplies(NetLimits limits, ReplyTimeout& on_timeout)
       m_onTimeout(on_timeout),
       m_timer([this](std::stop_token stop) { expire(stop); }) {}
 
-Id PendingReplies::reserve(Id client_id, SpaceId space, const SendFrame& send) {
+Id PendingReplies::reserve(Id client_id, SpaceId space, const SendFrame& send,
+                           ObserverReply observer) {
   std::lock_guard lock(m_mutex);
   if (m_entries.size() >= m_limits.m_queueEntries ||
       m_next == std::numeric_limits<Id>::max()) {
     return 0;
   }
   const auto request = ++m_next;
-  m_entries.emplace(request, Entry{{client_id, space, send},
-                                   Clock::now() + m_limits.m_timeout});
+  m_entries.emplace(request,
+                    Entry{{client_id, space, send, std::move(observer)},
+                          Clock::now() + m_limits.m_timeout});
   m_changed.notify_one();
   return request;
 }

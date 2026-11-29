@@ -8,6 +8,7 @@
 
 #include "engine/core/log.h"
 #include "engine/net/input_forwarder.h"
+#include "engine/net/observer_replication.h"
 #include "engine/net/pending_replies.h"
 #include "engine/net/quic_transport.h"
 #include "engine/net/realtime.h"
@@ -49,8 +50,10 @@ class RealtimeGateway final : public NetworkListener {
           finish(request, seq, space, 0, status);
         });
     m_states = StartStateChannel(config, limits);
-    auto receive = [this](WireBytes bytes, SendFrame reply) {
-      forward(bytes, std::move(reply));
+    // TCP 和 QUIC 为每个连接拷贝一份初始回调，首次合法采样再分配复制状态。
+    auto receive = [this, observer = std::shared_ptr<ObserverReplication>{}](
+                       WireBytes bytes, SendFrame reply) mutable {
+      forward(bytes, std::move(reply), observer);
     };
     m_tcp =
         StartTlsListener(config.m_ingress, config.m_publicTls, limits, receive);
@@ -93,9 +96,25 @@ class RealtimeGateway final : public NetworkListener {
   }
 
   // 客户端只能提供完整输入和序号，所有路由字段来自已装配的可信上下文。
-  void forward(const WireBytes& bytes, SendFrame reply) {
+  void forward(const WireBytes& bytes, SendFrame reply,
+               std::shared_ptr<ObserverReplication>& observer) {
     const auto expires = UnixMilliseconds() + INPUT_LIFETIME.count();
     auto frame = DecodeFrame(bytes);
+    if (frame && frame->message_type() == wire::SAMPLE_REPLICA_POLL) {
+      wire::SampleReplicaPoll poll;
+      if (!poll.ParseFromString(frame->payload()) || !poll.query_id() ||
+          poll.feedback_size() > MAX_OBSERVER_BLOCKS ||
+          !authorized(poll.fixture_token())) {
+        ReplyReplicaStatus(reply, poll.query_id(), 0, wire::STATE_REJECTED);
+      } else {
+        if (!observer) {
+          observer = std::make_shared<ObserverReplication>();
+        }
+        m_states->replicate(std::move(poll), *m_route, observer,
+                            std::move(reply));
+      }
+      return;
+    }
     if (frame && frame->message_type() == wire::SAMPLE_STATE_QUERY) {
       wire::SampleStateQuery query;
       if (!query.ParseFromString(frame->payload()) || !query.query_id() ||

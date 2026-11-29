@@ -1,0 +1,41 @@
+// 按公网观察连接保存实体块的可见代次、已发送基线和安装确认。
+#pragma once
+
+#include <map>
+
+#include "engine/net/transport.h"
+#include "engine/scene/observer_view.h"
+#include "realtime.pb.h"
+
+namespace pop {
+
+// 一个观察连接的复制水位；由状态通道的接收线程串行使用。
+class ObserverReplication {
+ public:
+  // 根据已发布的可见集合生成可靠创建、移除和可替换的位姿增量。
+  void publish(const wire::SampleReplicaPoll& poll,
+               const wire::ObserverView& view, const SendFrame& send);
+
+ private:
+  // 保存每个实体最近的完整基线，移除后等待该可见代次的确认。
+  struct Slot {
+    wire::VisiblePose m_base;  // 已发送的完整绝对姿态。
+    Id m_visibility = 0;       // 最近一次进入视野的序号。
+    Id m_snapshot = 0;         // 基线或移除的快照号。
+    bool m_installed = false;  // 接收端已确认基线。
+    bool m_removed = false;    // 此代实体已离开视野。
+  };
+
+  // 应用此前回复的确认；请求重建时使对应基线失效。
+  void acceptFeedback(const wire::SampleReplicaPoll& poll);
+
+  std::map<Id, Slot> m_slots;  // 仅此连接的可见块及尚未确认的移除。
+  Tick m_tick = 0;             // 已处理的最新场景采样步。
+  Id m_sequence = 0;           // 本连接分配的可见性和快照编号。
+};
+
+// 返回空批次或失败状态，可靠交付以便驱动决定下一次查询。
+void ReplyReplicaStatus(const SendFrame& send, Id query, SpaceId space,
+                        wire::StateStatus status, Tick tick = 0);
+
+}  // namespace pop

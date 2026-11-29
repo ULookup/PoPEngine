@@ -1,4 +1,4 @@
-// 提供独立于输入和回执的普通状态连接，按隔离身份查询 Scene 已发布的整步统计。
+// 通过独立状态连接读取 Scene 已发布的统计和可信观察者视野。
 #pragma once
 
 #include <memory>
@@ -11,6 +11,7 @@
 namespace pop {
 
 class GameWorker;
+class ObserverReplication;
 
 // 网关持有一条专用 mTLS 连接，按内网请求号将采样结果送回原观察连接。
 class StateChannel {
@@ -21,6 +22,12 @@ class StateChannel {
   // 为已验证身份查询其 Space；query_id 由调用连接解释。
   virtual void query(Id query_id, const FixtureRoute& route,
                      SendFrame reply) = 0;
+
+  // 按可信绑定获取同一 Tick 的 AOI 采样，回到原连接上推进确认水位。
+  virtual void replicate(wire::SampleReplicaPoll poll,
+                         const FixtureRoute& route,
+                         std::shared_ptr<ObserverReplication> observer,
+                         SendFrame reply) = 0;
 };
 
 // 建立普通状态专用连接和有界回送表，独立执行重连与超时处理。
@@ -36,5 +43,10 @@ void ServeStateQuery(const wire::Envelope& envelope,
                      const std::string& instance,
                      const std::optional<FixtureBinding>& fixture,
                      const GameWorker& worker, const SendFrame& send);
+
+// 在已认证的网关连接上按完整会话绑定读取已发布的观察视图。
+void ServeObserverQuery(const wire::Envelope& envelope,
+                        const std::string& instance, const GameWorker& worker,
+                        const SendFrame& send);
 
 }  // namespace pop

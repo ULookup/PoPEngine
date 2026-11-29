@@ -2,6 +2,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -11,12 +12,19 @@
 #include "engine/net/transport.h"
 
 namespace pop {
+namespace wire {
+class ObserverView;
+}  // namespace wire
+
+// 复制查询单独接收已解码的可见集合，省去内网载荷的再次编解码。
+using ObserverReply = std::function<void(const wire::ObserverView&)>;
 
 // 一次内网请求对应的回送位置，原连接断开后发送函数自动失效。
 struct ReplyRoute {
-  Id m_clientId;     // 当前连接的输入序号或采样查询号。
-  SpaceId m_space;   // 转发时从可信配置确定的目标。
-  SendFrame m_send;  // 原公网连接的有界发送入口。
+  Id m_clientId;             // 当前连接的输入序号或采样查询号。
+  SpaceId m_space;           // 转发时从可信配置确定的目标。
+  SendFrame m_send;          // 原公网连接的有界发送入口。
+  ObserverReply m_observer;  // 复制查询独有的回调及其观察连接上下文。
 };
 
 // 超时后在表锁之外通知原连接；具体消息类型由该通道决定。
@@ -29,7 +37,8 @@ class PendingReplies {
   PendingReplies(NetLimits limits, ReplyTimeout& on_timeout);
 
   // 保存原连接并分配通道内唯一的请求号，容量不足时返回零。
-  Id reserve(Id client_id, SpaceId space, const SendFrame& send);
+  Id reserve(Id client_id, SpaceId space, const SendFrame& send,
+             ObserverReply observer = {});
 
   // 以请求号和目标取回路径；输入回执还须核对原序号。已到期的项走超时回送。
   std::optional<ReplyRoute> take(Id request, SpaceId space,
