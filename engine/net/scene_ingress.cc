@@ -24,6 +24,7 @@ wire::InputStatus WireResult(InputResult result) {
       return wire::STALE;
     case InputResult::Superseded:
       return wire::SUPERSEDED;
+    case InputResult::Invalid:
     case InputResult::Cancelled:
       return wire::REJECTED;
   }

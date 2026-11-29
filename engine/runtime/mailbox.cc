@@ -58,7 +58,12 @@ const char* Name(Admission admission) {
 }
 
 WorkResult Compute(const Work& work) {
-  return {work.m_key, work.m_compute(work.m_snapshot)};
+  if (const auto* query = std::get_if<ComputeFunction>(&work.m_compute)) {
+    return {work.m_key, (*query)(work.m_snapshot)};
+  }
+  const auto& resource =
+      std::get<std::shared_ptr<const ResourceQuery>>(work.m_compute);
+  return {work.m_key, resource->compute(work.m_snapshot)};
 }
 
 void NotifyInput(const InputReply& reply, InputResult result,
@@ -117,7 +122,8 @@ Admission Mailbox::post(Message message, TimePoint now) {
     return reject(Admission::Invalid);
   }
   if (const auto* work = std::get_if<Work>(&message.m_payload);
-      work && !work->m_compute) {
+      work && !std::visit([](const auto& query) { return bool(query); },
+                          work->m_compute)) {
     return reject(Admission::Invalid);
   }
 

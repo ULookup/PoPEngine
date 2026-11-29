@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "engine/core/log.h"
+#include "engine/scene/map_config.h"
 
 namespace pop {
 
@@ -20,9 +21,25 @@ Snapshot SpaceChannel::snapshot() const {
   return m_snapshot;
 }
 
-void SpaceChannel::publish(const Snapshot& snapshot) {
+std::optional<ObserverView> SpaceChannel::observe(EntityBinding binding) const {
+  std::shared_ptr<const ObservationFrame> frame;
+  Tick tick;
+  {
+    std::lock_guard lock(m_mutex);
+    frame = m_frame;
+    tick = m_snapshot.m_tick;
+  }
+  if (!tick) {
+    return ObserverView{.m_tick = 0, .m_entities = {}, .m_busy = true};
+  }
+  return frame ? frame->observe(binding, tick) : std::nullopt;
+}
+
+void SpaceChannel::publish(const Snapshot& snapshot,
+                           std::shared_ptr<const ObservationFrame> frame) {
   std::lock_guard lock(m_mutex);
   m_snapshot = snapshot;
+  m_frame = std::move(frame);
 }
 
 SceneShard::SceneShard(Dispatch dispatch) : m_dispatch(std::move(dispatch)) {}
@@ -35,19 +52,36 @@ void SceneShard::addSpace(SpaceChannel& channel, TimePoint now,
   if (!insertion.second) {
     throw std::logic_error("duplicate Space on Scene shard");
   }
+  if (channel.m_config.m_scene) {
+    for (const auto& spawn : channel.m_config.m_scene->m_spawns) {
+      if (bindEntity(insertion.first->second, spawn.m_binding) !=
+          RequestStatus::Completed) {
+        throw std::invalid_argument("could not install configured entity");
+      }
+    }
+  }
 }
 
 RequestStatus SceneShard::bindEntity(Space& space, EntityBinding binding) {
-  auto [it, inserted] =
-      space.m_entities.try_emplace(binding.m_entity, Entity{binding});
+  auto it = space.m_entities.find(binding.m_entity);
+  if (it == space.m_entities.end()) {
+    if (space.m_simulation && !space.m_simulation->bind(binding)) {
+      return RequestStatus::UnknownEntity;
+    }
+    space.m_entities.emplace(binding.m_entity, Entity{binding});
+    return RequestStatus::Completed;
+  }
   const auto& current = it->second.m_binding;
-  if (inserted || current == binding) {
+  if (current == binding) {
     return RequestStatus::Completed;
   }
   if (binding.m_generation < current.m_generation ||
       (binding.m_generation == current.m_generation &&
        binding.m_sessionEpoch < current.m_sessionEpoch)) {
     return RequestStatus::StaleBinding;
+  }
+  if (space.m_simulation && !space.m_simulation->bind(binding)) {
+    return RequestStatus::UnknownEntity;
   }
 
   // 同一实体重绑会话时延续状态版本，并清除旧序号、控制和待提交任务。
@@ -82,6 +116,8 @@ void SceneShard::receiveResults(Space& space, TimePoint now) {
       reason = "no_pending_task";
     } else if (key.m_version != it->second.m_version) {
       reason = "version_mismatch";
+    } else if (key.m_resourceVersion != space.m_simulation->resourceVersion()) {
+      reason = "resource_mismatch";
     } else if (key != *it->second.m_pending) {
       reason = "task_mismatch";
     }
@@ -127,6 +163,14 @@ std::vector<std::pair<InputReply, InputResult>> SceneShard::receiveInputs(
       continue;
     }
 
+    if (space.m_simulation &&
+        !space.m_simulation->acceptsInput(input.m_state)) {
+      if (item.m_message.m_inputReply) {
+        replies.emplace_back(std::move(item.m_message.m_inputReply),
+                             InputResult::Invalid);
+      }
+      continue;
+    }
     auto& entity = it->second;
     entity.m_inputSeq = input.m_seq;
     ++entity.m_version;
@@ -183,10 +227,12 @@ void SceneShard::advanceEntities(Space& space, TimePoint now) {
         .m_version = entity.m_version,
         .m_entity = id,
         .m_generation = entity.m_binding.m_generation,
+        .m_resourceVersion = space.m_simulation->resourceVersion(),
     };
     auto status = m_dispatch(
         space.m_channel,
-        {key, std::move(request.m_snapshot), request.m_compute}, now);
+        {key, std::move(request.m_snapshot), std::move(request.m_compute)},
+        now);
     if (status == Admission::Accepted) {
       entity.m_pending = key;
       ++space.m_state.m_dispatched;
@@ -218,7 +264,9 @@ void SceneShard::step(Space& space, TimePoint now) {
   advanceEntities(space, now);
 
   state.m_entities = space.m_entities.size();
-  channel.publish(state);
+  channel.publish(state, space.m_simulation
+                             ? space.m_simulation->observationFrame()
+                             : nullptr);
   for (const auto& [reply, result] : input_replies) {
     NotifyInput(reply, result, state.m_tick);
   }

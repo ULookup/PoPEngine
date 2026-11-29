@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace pop {
 
@@ -52,10 +53,14 @@ struct EntityBinding {
   bool operator==(const EntityBinding&) const = default;
 };
 
+// 可选的地图资源与出生点配置。
+struct MapConfig;
+
 // 本地 Space 的放置配置；实体由所属分片在运行期间绑定。
 struct SpaceConfig {
   SpaceId m_id;      // 待创建的 Space 标识。
   unsigned m_shard;  // 推进此 Space 的 Scene 分片下标，从 0 开始。
+  std::shared_ptr<const MapConfig> m_scene{};  // 空值表示沿用空载运行时。
 };
 
 // Scene 分片在每次提交后发布的运行统计，可由其他线程读取副本。

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "engine/runtime/mailbox.h"
+#include "engine/scene/observer_view.h"
 #include "engine/scene/space_simulation.h"
 
 namespace pop {
@@ -28,13 +29,19 @@ class SpaceChannel {
   // 在锁内复制最近发布的状态，调用方可在锁外读取该副本。
   Snapshot snapshot() const;
 
+  // 从同一发布点读取观察者可见实体，读者在快照锁外计算可见集合。
+  std::optional<ObserverView> observe(EntityBinding binding) const;
+
  private:
   friend class SceneShard;
 
   // 由所属 Scene 分片在提交点替换已发布快照。
-  void publish(const Snapshot& snapshot);
+  void publish(const Snapshot& snapshot,
+               std::shared_ptr<const ObservationFrame> frame);
 
   mutable std::mutex m_mutex;  // 保护快照的复制与替换。
+  std::shared_ptr<const ObservationFrame>
+      m_frame;                 // 与统计同时发布的空间索引。
   Snapshot m_snapshot;         // 供其他线程读取的最近一次已提交状态。
 };
 

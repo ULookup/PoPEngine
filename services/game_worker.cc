@@ -19,6 +19,7 @@
 
 #include "engine/core/log.h"
 #include "engine/runtime/execution_shard.h"
+#include "engine/scene/map_simulation.h"
 #include "engine/scene/scene_shard.h"
 
 namespace pop {
@@ -153,8 +154,8 @@ class GameWorker::Runtime {
     for (unsigned i = 0; i < config.m_sceneShards; ++i) {
       m_threads.push_back(StartExecutionShard(
           "SceneService", i,
-          [this, i, create_simulation] {
-            return initializeScene(i, create_simulation);
+          [this, i, create_simulation](lua_State* vm) {
+            return initializeScene(i, create_simulation, vm);
           },
           failed));
     }
@@ -185,6 +186,13 @@ class GameWorker::Runtime {
       return std::nullopt;
     }
     return it->second->snapshot();
+  }
+
+  // 从不可变的路由表找到观察者所在场的已发布索引。
+  std::optional<ObserverView> observe(SpaceId space_id,
+                                      EntityBinding binding) const {
+    const auto it = m_channels.find(space_id);
+    return it == m_channels.end() ? std::nullopt : it->second->observe(binding);
   }
 
   // 完成停机，并将分片保存的异常重新抛给进程入口。
@@ -228,18 +236,34 @@ class GameWorker::Runtime {
 
   // 在分片 index 的线程上绑定所属 Space，返回持有该分片状态的步进回调。
   ShardStep initializeScene(unsigned index,
-                            const SimulationFactory& create_simulation) {
+                            const SimulationFactory& create_simulation,
+                            lua_State* vm) {
     // 所有在本轮装配的 Space 从同一时刻计时，scene 最终由步进回调持有。
     auto scene = std::make_shared<SceneShard>(
         [this](SpaceChannel& channel, Work work, TimePoint now) {
           return m_compute->submit(channel, std::move(work), now);
         });
-    auto now = Clock::now();
+    std::vector<std::pair<SpaceChannel*, std::unique_ptr<SpaceSimulation>>>
+        prepared;
     for (auto& [id, channel] : m_channels) {
-      if (channel->m_config.m_shard == index) {
-        scene->addSpace(*channel, now,
-                        create_simulation ? create_simulation(id) : nullptr);
+      if (channel->m_config.m_shard != index) {
+        continue;
       }
+      auto simulation = create_simulation ? create_simulation(id) : nullptr;
+      if (channel->m_config.m_scene) {
+        if (simulation) {
+          throw std::invalid_argument(
+              "duplicate simulation for configured scene");
+        }
+        simulation = CreateMapSimulation(vm, id, *channel->m_config.m_scene);
+      }
+      prepared.emplace_back(channel.get(), std::move(simulation));
+    }
+
+    // 烘焙资源全部就绪后再设置该分片的首个截止时间，启动 I/O 不产生追帧债务。
+    const auto now = Clock::now();
+    for (auto& [channel, simulation] : prepared) {
+      scene->addSpace(*channel, now, std::move(simulation));
     }
 
     return [scene = std::move(scene)](TimePoint now) mutable {
@@ -267,6 +291,11 @@ GameWorker::~GameWorker() = default;
 
 std::optional<Snapshot> GameWorker::snapshot(SpaceId space_id) const {
   return m_runtime->snapshot(space_id);
+}
+
+std::optional<ObserverView> GameWorker::observe(SpaceId space_id,
+                                                EntityBinding binding) const {
+  return m_runtime->observe(space_id, binding);
 }
 
 void GameWorker::stop() {

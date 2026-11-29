@@ -8,6 +8,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -58,7 +59,8 @@ enum class InputResult {
   Expired,     // 本步处理了已过期输入。
   Stale,       // 绑定或序号已经失效。
   Superseded,  // 在队列中已被较新输入覆盖。
-  Cancelled    // 停机清理了仍在排队的输入。
+  Cancelled,   // 停机清理了仍在排队的输入。
+  Invalid      // 模拟模块拒绝无法解释的输入。
 };
 
 // 仅做有界非阻塞投递。Tick 为零表示消息在 Scene 采样前即已结束。
@@ -73,7 +75,8 @@ enum class RequestStatus {
   Completed,     // Scene 分片已在 Tick 中处理请求。
   Expired,       // 请求被取出时已达到队列年龄上限。
   StaleBinding,  // 请求的实体或会话代次已被更新。
-  Cancelled      // 关闭期间，仍在排队的请求被取消。
+  Cancelled,     // 关闭期间，仍在排队的请求被取消。
+  UnknownEntity  // 地图未配置该实体的出生点。
 };
 
 // 要求 Scene 分片确认处理状态的控制请求，每个请求有独立回执。
@@ -91,6 +94,19 @@ struct BindEntity {
 // 计算函数只接收任务自有的只读快照，返回独立的结果数据。
 using ComputeFunction = Bytes (*)(std::span<const std::byte> snapshot);
 
+// 由固定版本资源支持的只读查询。所有在途任务完成前共享持有同一实例。
+class ResourceQuery {
+ public:
+  // 最后一个场景或任务释放引用后回收只读资源。
+  virtual ~ResourceQuery() = default;
+  // 在计算线程上读取快照，不访问权威分片或其他任务的工作内存。
+  virtual Bytes compute(std::span<const std::byte> snapshot) const = 0;
+};
+
+// 队列条目只拥有固定大小的函数指针或资源引用，以及独立计费的快照。
+using QueryFunction =
+    std::variant<ComputeFunction, std::shared_ptr<const ResourceQuery>>;
+
 // 标识一次快照计算的来源，用于阻止旧结果写入当前场景或新实体。
 struct WorkKey {
   SpaceId m_space;  // 生成快照的 Space。
@@ -101,6 +117,8 @@ struct WorkKey {
   Id m_entity;      // 参与计算的实体标识。
   Id m_generation;  // 派发时该实体的生命周期代次。
 
+  Id m_resourceVersion = 0;  // 查询固定的地图资源版本，零表示无地图依赖。
+
   // 逐字段比较任务身份，提交方据此识别待提交的那次计算。
   bool operator==(const WorkKey&) const = default;
 };
@@ -109,7 +127,7 @@ struct WorkKey {
 struct Work {
   WorkKey m_key;              // 任务身份，将原样带回结果。
   Bytes m_snapshot;           // 派发时复制或移交的只读阶段数据。
-  ComputeFunction m_compute;  // 计算线程在快照上执行的函数。
+  QueryFunction m_compute;    // 计算线程在快照上执行的只读查询。
 };
 
 // 计算线程回投的候选结果，由所属 Scene 分片决定能否提交。

@@ -8,6 +8,7 @@
 
 #include "engine/core/config.h"
 #include "engine/runtime/mailbox.h"
+#include "engine/scene/observer_view.h"
 #include "engine/scene/space_simulation.h"
 
 namespace pop {
@@ -31,6 +32,10 @@ class GameWorker {
 
   // 复制目标 Space 最近一次发布的整步统计，未知 Space 返回空值。
   std::optional<Snapshot> snapshot(SpaceId space_id) const;
+
+  // 按可信观察者绑定读取该场最近发布的可见集合，未知或失效返回空值。
+  std::optional<ObserverView> observe(SpaceId space_id,
+                                      EntityBinding binding) const;
 
   // 停止处理新工作并回收线程，分片的运行异常在此报告给调用方。
   void stop();

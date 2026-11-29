@@ -40,11 +40,12 @@ add_library(pop_runtime
   engine/runtime/mailbox.cc
   engine/runtime/execution_shard.cc
   engine/script/lua_vm.cc
+  engine/scene/map_simulation.cc
   engine/scene/scene_shard.cc
   services/game_worker.cc)
 target_include_directories(pop_runtime PUBLIC ${PROJECT_SOURCE_DIR} PRIVATE ${LUA_INCLUDE_DIR})
 target_link_libraries(pop_runtime PUBLIC Threads::Threads spdlog::spdlog
-  PRIVATE yaml-cpp::yaml-cpp ${LUA_LIBRARIES})
+  PRIVATE pop_spatial yaml-cpp::yaml-cpp ${LUA_LIBRARIES})
 add_subdirectory(engine/script)
 target_compile_options(pop_runtime PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -71,6 +72,10 @@ foreach(role IN ITEMS gateway game_worker platform control)
   add_executable(${role} apps/${role}/main.cc)
   target_link_libraries(${role} PRIVATE pop_apps)
 endforeach()
+
+configure_file(configs/courtyard_worker.yaml.in
+  "${PROJECT_BINARY_DIR}/courtyard_worker.yaml" @ONLY)
+add_dependencies(game_worker courtyard_resource)
 
 option(POP_BUILD_DATA "构建阶段三持久化、可靠消息与缓存模块" OFF)
 if(POP_BUILD_DATA)

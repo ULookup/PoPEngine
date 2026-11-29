@@ -4,10 +4,13 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <filesystem>
 #include <limits>
 #include <set>
 #include <stdexcept>
 #include <utility>
+
+#include "engine/scene/map_config.h"
 
 namespace pop {
 namespace {
@@ -72,6 +75,45 @@ FixtureBinding ReadBinding(const YAML::Node& node) {
           {.m_entity = Identifier(node, "entity_id"),
            .m_generation = Identifier(node, "entity_generation"),
            .m_sessionEpoch = Identifier(node, "session_epoch")}};
+}
+
+// 读取每场资源组合。相对路径以进程 YAML 所在目录为基准。
+std::shared_ptr<const MapConfig> ReadMap(const YAML::Node& node,
+                                         const std::filesystem::path& base) {
+  if (!node.IsMap()) {
+    throw std::runtime_error("scene must be a mapping");
+  }
+  auto file = [&](const char* key) {
+    const auto name = node[key].as<std::string>("");
+    if (name.empty()) {
+      throw std::runtime_error(std::string("missing scene.") + key);
+    }
+    return (base / name).lexically_normal().string();
+  };
+  auto map = std::make_shared<MapConfig>();
+  map->m_mapFile = file("map_file");
+  map->m_ruleConfigFile = file("rule_config_file");
+  map->m_rulesFile = file("rules_file");
+  map->m_viewRadius = node["view_radius_meters"].as<float>();
+  const auto entities = node["entities"];
+  if (!entities.IsSequence()) {
+    throw std::runtime_error("scene.entities must be a sequence");
+  }
+  std::set<Id> ids;
+  for (const auto& spawn : entities) {
+    const EntityBinding binding{
+        .m_entity = Identifier(spawn, "entity_id"),
+        .m_generation = Identifier(spawn, "entity_generation"),
+        .m_sessionEpoch = Identifier(spawn, "session_epoch"),
+    };
+    if (!ids.insert(binding.m_entity).second) {
+      throw std::runtime_error("duplicate scene entity_id");
+    }
+    map->m_spawns.push_back({binding,
+                             {spawn["x"].as<float>(), spawn["y"].as<float>(),
+                              spawn["z"].as<float>()}});
+  }
+  return map;
 }
 
 // 按进程角色加载所需端点，缺少 network 段时沿用空载启动契约。
@@ -184,7 +226,10 @@ Config LoadConfig(const std::string& path, const std::string& role) {
     if (space.m_shard >= config.m_sceneShards) {
       throw std::runtime_error("scene_shard outside scene_shards");
     }
-    config.m_spaces.push_back(space);
+    if (const auto scene = node["scene"]) {
+      space.m_scene = ReadMap(scene, std::filesystem::path(path).parent_path());
+    }
+    config.m_spaces.push_back(std::move(space));
   }
   return config;
 }

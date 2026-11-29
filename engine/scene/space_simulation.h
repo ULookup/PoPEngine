@@ -10,6 +10,7 @@
 #include <span>
 
 #include "engine/runtime/mailbox.h"
+#include "engine/scene/observer_view.h"
 
 namespace pop {
 
@@ -17,7 +18,7 @@ namespace pop {
 struct WorkRequest {
   Id m_stage;                 // 模块用于区分计算阶段的标识。
   Bytes m_snapshot;           // 独立的实体阶段快照，受后台通道字节预算约束。
-  ComputeFunction m_compute;  // 仅依赖快照内容的计算函数。
+  QueryFunction m_compute;    // 仅依赖快照内容的计算函数。
 };
 
 // 一次实体步进对版本和后台队列的影响。
@@ -31,6 +32,20 @@ class SpaceSimulation {
  public:
   // 随所属 Space 释放模块状态。
   virtual ~SpaceSimulation() = default;
+
+  // 在所属分片安装已校验代次的绑定；有出生点约束的模块可拒绝未知实体。
+  virtual bool bind(EntityBinding) { return true; }
+
+  // 当前只读地图版本，空载或不依赖地图的模块使用零。
+  virtual Id resourceVersion() const { return 0; }
+
+  // 取得提交点的不可变空间索引。没有观察者状态的模块返回空指针。
+  virtual std::shared_ptr<const ObservationFrame> observationFrame() {
+    return {};
+  }
+
+  // 检查输入是否为此模拟支持的完整载荷；旧模块继续自行解释字节。
+  virtual bool acceptsInput(std::span<const std::byte>) const { return true; }
 
   // 按一个固定步长推进绑定实体；input 仅在调用期间可借用，空值表示停止输入。
   virtual EntityStep advance(EntityBinding binding, Tick tick,
