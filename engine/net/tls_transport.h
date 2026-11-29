@@ -22,6 +22,9 @@ class TlsClient {
   // 结束连接，不把旧连接上的待写消息重放到新会话。
   virtual ~TlsClient() = default;
 
+  // 后台会话安装等待到指定单调时钟截止点，握手完成后返回 true。
+  virtual bool waitReady(TimePoint deadline) = 0;
+
   // 向已握手的连接投递帧；未连接返回 Closed，满载返回 Full 并继续发送已受理帧。
   virtual SendStatus send(
       WireBytes payload,

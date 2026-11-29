@@ -1,0 +1,10 @@
+# 在 Compose 项目的专用卷中保存交接跨度，接受 Collector 的私网 OTLP gRPC。
+server: {http_listen_port: 3200}
+distributor:
+  receivers:
+    otlp: {protocols: {grpc: {endpoint: "0.0.0.0:4317"}}}
+storage:
+  trace:
+    backend: local
+    wal: {path: /var/tempo/wal}
+    local: {path: /var/tempo/blocks}

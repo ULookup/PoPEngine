@@ -1,0 +1,32 @@
+// 保存阶段五样例 Space 的完整已提交状态，用于检查点与整场搬迁。
+syntax = "proto3";
+package pop.checkpoint;
+
+message EntityImage {
+  uint64 entity_id = 1;
+  uint64 generation = 2;
+  uint64 session_epoch = 3;
+  uint64 version = 4;
+  uint64 input_seq = 5;
+  bytes input = 6;
+  int64 input_expires_unix_ms = 7;
+  optional float x = 8;
+  optional float y = 9;
+  optional float z = 10;
+}
+
+message SpaceImage {
+  uint32 schema = 1;
+  uint64 space_id = 2;
+  uint64 owner_epoch = 3;
+  uint64 tick = 4;
+  uint64 ruleset_id = 5;
+  uint64 config_id = 6;
+  uint64 resource_id = 7;
+  sint64 rule_state = 8;
+  repeated EntityImage entities = 9;
+  uint64 inputs = 10;
+  uint64 dispatched = 11;
+  uint64 result_commits = 12;
+  uint64 decision_seq = 13;  // 已安装的持久规则发布水位，缺省表示初始规则。
+}

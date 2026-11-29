@@ -1,0 +1,22 @@
+# 为每个服务选择已发布的镜像和配置。传入与镜像对应的唯一发布标识。
+image: popengine:phase5
+artifact: popengine-phase5
+pullPolicy: IfNotPresent
+world: sample
+workers: 2
+backendSecret: pop-world
+workerBackendSecret: pop-worker-world
+# 各角色可另挂后端 CA 与客户端身份，路径固定为 /etc/pop/backend。
+backendTlsSecrets: {}
+tlsSecrets:
+  control: pop-coordinator-tls
+  gateway: pop-gateway-tls
+  game_worker: pop-worker-tls
+# 可传入完整的 YAML 文本替换对应角色的配置。
+config: {}
+# 已有的只读资源 PVC。自定义 Worker 配置可引用 /opt/pop/resources 下的文件。
+workerResourcesClaim: ""
+otlpEndpoint: ""
+resources:
+  requests: {cpu: 100m, memory: 96Mi}
+  limits: {cpu: "2", memory: 512Mi}

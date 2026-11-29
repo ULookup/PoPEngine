@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "engine/script/space_rules.h"
+#include "space_checkpoint.pb.h"
 
 namespace pop {
 namespace {
@@ -140,7 +141,10 @@ class MapSimulation final : public SpaceSimulation {
                 std::shared_ptr<const SpatialMap> map, const RulePackage& rules)
       : m_map(std::move(map)),
         m_query(std::make_shared<MapQuery>(m_map)),
-        m_rules(vm, space_id, rules),
+        m_vm(vm),
+        m_spaceId(space_id),
+        m_radius(config.m_viewRadius),
+        m_rules(std::make_unique<SpaceRules>(vm, space_id, rules)),
         m_frame(std::make_shared<MapFrame>(m_map->cellSize(),
                                            config.m_viewRadius)) {
     if (!std::isfinite(config.m_viewRadius) || config.m_viewRadius <= 0) {
@@ -158,15 +162,25 @@ class MapSimulation final : public SpaceSimulation {
 
   // 同代换会话保留位置；标识进入新代时从配置的出生点重新开始。
   bool bind(EntityBinding binding) override {
+    const auto it = m_frame->m_actors.find(binding.m_entity);
+    if (it != m_frame->m_actors.end() &&
+        it->second.m_binding.m_generation == binding.m_generation) {
+      const auto position = it->second.m_position;
+      writableFrame().place(binding, position);
+      return true;
+    }
     const auto spawn = m_spawns.find(binding.m_entity);
     if (spawn == m_spawns.end()) {
       return false;
     }
-    auto position = spawn->second;
-    const auto it = m_frame->m_actors.find(binding.m_entity);
-    if (it != m_frame->m_actors.end() &&
-        it->second.m_binding.m_generation == binding.m_generation) {
-      position = it->second.m_position;
+    writableFrame().place(binding, spawn->second);
+    return true;
+  }
+
+  // 显式入场和配置出生点使用同一地图的导航约束，失败时保留原有位姿。
+  bool bindAt(EntityBinding binding, Position position) override {
+    if (m_map->findPath(position, position).empty()) {
+      return false;
     }
     writableFrame().place(binding, position);
     return true;
@@ -174,6 +188,63 @@ class MapSimulation final : public SpaceSimulation {
 
   // 将任务的资源标识固定在这份不可变地图上。
   Id resourceVersion() const override { return m_map->version(); }
+
+  // 返回此刻活动的规则包与配置。
+  std::pair<Id, Id> ruleVersions() const override {
+    return {m_rules->rulesetId(), m_rules->configId()};
+  }
+
+  // 快照只携带数值与配置标识，空间索引在接管时重建。
+  void save(checkpoint::SpaceImage& image) const override {
+    image.set_resource_id(m_map->version());
+    image.set_ruleset_id(m_rules->rulesetId());
+    image.set_config_id(m_rules->configId());
+    image.set_rule_state(m_rules->state());
+    for (auto& entity : *image.mutable_entities()) {
+      const auto& actor = m_frame->m_actors.at(entity.entity_id());
+      entity.set_x(actor.m_position.m_x);
+      entity.set_y(actor.m_position.m_y);
+      entity.set_z(actor.m_position.m_z);
+    }
+  }
+
+  // 先校验全部位姿并建立私有索引，再替换本场的规则和实体。
+  void restore(const checkpoint::SpaceImage& image,
+               const RulePackage* rules) override {
+    auto next_rules = rules ? compile(*rules) : nullptr;
+    const auto& selected = next_rules ? next_rules : m_rules;
+    if (image.resource_id() != m_map->version() ||
+        image.ruleset_id() != selected->rulesetId() ||
+        image.config_id() != selected->configId()) {
+      throw std::invalid_argument("checkpoint map or rules mismatch");
+    }
+    auto next = std::make_shared<MapFrame>(m_map->cellSize(), m_radius);
+    for (const auto& entity : image.entities()) {
+      Position position{entity.x(), entity.y(), entity.z()};
+      if (!entity.has_x() || !entity.has_y() || !entity.has_z() ||
+          !m_map->contains(position)) {
+        throw std::invalid_argument("invalid checkpoint actor position");
+      }
+      next->place({.m_entity = entity.entity_id(),
+                   .m_generation = entity.generation(),
+                   .m_sessionEpoch = entity.session_epoch()},
+                  position);
+    }
+    selected->restoreState(image.rule_state());
+    if (next_rules) {
+      m_rules = std::move(next_rules);
+    }
+    m_frame = std::move(next);
+  }
+
+  // 候选规则只影响本场，编译或配置校验失败时保留活动引用。
+  void prepareRules(const RulePackage& rules, bool install) override {
+    auto next = compile(rules);
+    if (install) {
+      next->restoreState(m_rules->state());
+      m_rules = std::move(next);
+    }
+  }
 
   // 交出本步的只读引用，静止场景跨 Tick 复用空间索引。
   std::shared_ptr<const ObservationFrame> observationFrame() override {
@@ -204,7 +275,7 @@ class MapSimulation final : public SpaceSimulation {
     const bool navigate = action == 'n';
     const double dx = (action == 'x' || navigate) - (action == 'X');
     const double dz = (action == 'z') - (action == 'Z');
-    const auto move = m_rules.move(binding, tick, dx, dz);
+    const auto move = m_rules->move(binding, tick, dx, dz);
     if (!move) {
       return {};
     }
@@ -232,6 +303,15 @@ class MapSimulation final : public SpaceSimulation {
   }
 
  private:
+  // 在本场所在线程的 VM 内验证候选包，规则不能引用另一版地图。
+  std::unique_ptr<SpaceRules> compile(const RulePackage& rules) const {
+    if (rules.m_resourceId != m_map->version()) {
+      throw std::invalid_argument(
+          "rule package and map resource versions differ");
+    }
+    return std::make_unique<SpaceRules>(m_vm, m_spaceId, rules);
+  }
+
   // 解码只在显式装配的样例地图中采用的寻路意图。
   static Position NavTarget(std::span<const std::byte> state) {
     return {static_cast<float>(std::to_integer<unsigned>(state[1])), 0,
@@ -248,7 +328,10 @@ class MapSimulation final : public SpaceSimulation {
 
   std::shared_ptr<const SpatialMap> m_map;       // 此场的固定地图资源。
   std::shared_ptr<const ResourceQuery> m_query;  // 工作线程共享的只读查询入口。
-  SpaceRules m_rules;                            // 分片 VM 内独立的本场规则。
+  lua_State* m_vm;                               // 仅由所属分片访问的 Lua VM。
+  SpaceId m_spaceId;                             // 出现在规则回调中的本场身份。
+  float m_radius;                       // 重建空间索引使用的观察半径（米）。
+  std::unique_ptr<SpaceRules> m_rules;  // 分片 VM 内独立的本场规则。
   std::shared_ptr<MapFrame> m_frame;             // 当前整步的实体与空间索引。
   std::map<Id, Position> m_spawns;               // 已配置实体的出生位置。
 };

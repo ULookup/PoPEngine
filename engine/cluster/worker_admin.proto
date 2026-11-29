@@ -1,0 +1,47 @@
+// 定义协调器至已预热 Worker 的内部管理 RPC，命令绑定单次进程 UUID。
+syntax = "proto3";
+
+package pop.cluster;
+
+service WorkerAdmin {
+  rpc Apply(Command) returns (Result);
+}
+
+message Command {
+  enum Action {
+    STATUS = 0;
+    ACTIVATE = 1;
+    CHECKPOINT = 2;
+    CONFIRM_CHECKPOINT = 3;
+    FREEZE = 4;
+    RESTORE = 5;
+    VALIDATE_RULES = 6;
+    SWITCH_RULES = 7;
+    DRAIN = 8;
+    RESUME = 9;  // operation 指向已取消的持久交接。
+  }
+  Action action = 1;
+  string instance = 2;
+  uint64 space = 3;
+  uint64 epoch = 4;
+  bytes checkpoint = 5;
+  uint64 tick = 6;
+  string package = 7;
+  string operation = 8;
+  uint64 ruleset = 9;
+  uint64 config = 10;
+  uint64 decision_seq = 11;  // SWITCH_RULES 的持久发布序号。
+}
+
+message Result {
+  string instance = 1;
+  string artifact = 2;
+  bool draining = 3;
+  uint64 tick = 4;
+  uint64 epoch = 5;
+  bytes checkpoint = 6;
+  uint64 ruleset = 7;
+  uint64 config = 8;
+  repeated uint64 serving = 9;
+  uint64 decision_seq = 10;  // 本场已安装的持久发布水位。
+}

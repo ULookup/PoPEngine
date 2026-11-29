@@ -1,0 +1,100 @@
+# 在同一 Compose 私网上运行四类进程，两名 Worker 以空放置列表完成注册。
+x-app: &app
+  image: ${POP_IMAGE:-popengine:phase5-local}
+  read_only: true
+  tmpfs: [/tmp:mode=1777]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+x-db: &db
+  POP_DB_HOST: mysql
+  POP_DB_NAME: pop_world
+  POP_DB_USER: pop
+  POP_DB_PASSWORD: ${POP_DB_PASSWORD}
+  POP_ETCD_ENDPOINT: http://etcd:2379
+  POP_METRICS_LISTEN: 0.0.0.0:9464
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${POP_OTLP_ENDPOINT:-}
+x-worker: &worker
+  <<: *app
+  depends_on:
+    mysql: {condition: service_healthy}
+    etcd: {condition: service_healthy}
+  environment:
+    <<: *db
+    POP_WORKER_READY_FILE: /tmp/worker.ready
+  entrypoint: [/usr/bin/python3, /opt/pop/tools/worker_node.py]
+  volumes:
+    - ./helm/popengine/files/game_worker.yaml:/etc/pop/game_worker.yaml:ro
+    - ${POP_LOCAL_DIR:?run prepare_local.py}/worker:/etc/pop/tls:ro
+  healthcheck:
+    test: [CMD, /usr/bin/python3, -c, "from pathlib import Path; assert Path('/tmp/worker.ready').is_file()"]
+    interval: 3s
+    timeout: 3s
+    retries: 12
+services:
+  worker-a:
+    <<: *worker
+    networks: {default: {aliases: [worker]}}
+    command: [--worker, /opt/pop/bin/game_worker, --config, /etc/pop/game_worker.yaml, --endpoint, "worker-a:7400", --scene-endpoint, "worker-a:7401", --artifact, popengine-phase5]
+  worker-b:
+    <<: *worker
+    command: [--worker, /opt/pop/bin/game_worker, --config, /etc/pop/game_worker.yaml, --endpoint, "worker-b:7400", --scene-endpoint, "worker-b:7401", --artifact, popengine-phase5]
+  bucket:
+    <<: *app
+    depends_on: {minio: {condition: service_healthy}}
+    entrypoint: [/opt/pop/bin/cluster_store]
+    command: [s3, init]
+    environment: &s3
+      POP_S3_ENDPOINT: http://minio:9000
+      POP_S3_BUCKET: pop-checkpoints
+      AWS_ACCESS_KEY_ID: popengine
+      AWS_SECRET_ACCESS_KEY: ${POP_S3_SECRET}
+      AWS_REGION: us-east-1
+  control:
+    <<: *app
+    entrypoint: [/usr/bin/python3, /opt/pop/tools/space_manager.py]
+    command: [serve, --control, /opt/pop/bin/control, --config, /etc/pop/control.yaml, --socket, /tmp/pop/control.sock]
+    healthcheck:
+      test: [CMD, /usr/bin/python3, -c, "from pathlib import Path; assert Path('/tmp/pop/control.sock').is_socket()"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    depends_on:
+      mysql: {condition: service_healthy}
+      etcd: {condition: service_healthy}
+      bucket: {condition: service_completed_successfully}
+    environment:
+      <<: [*db, *s3]
+      POP_CLUSTER_CA: /etc/pop/tls/ca.crt
+      POP_CLUSTER_CERT: /etc/pop/tls/tls.crt
+      POP_CLUSTER_KEY: /etc/pop/tls/tls.key
+      POP_CLUSTER_SERVER_NAME: worker
+    volumes:
+      - ./helm/popengine/files/control.yaml:/etc/pop/control.yaml:ro
+      - ${POP_LOCAL_DIR}/coordinator:/etc/pop/tls:ro
+  gateway:
+    <<: *app
+    entrypoint: [/opt/pop/bin/gateway]
+    command: [--config, /etc/pop/gateway.yaml]
+    healthcheck:
+      test: [CMD, /usr/bin/python3, -c, "import socket; socket.create_connection(('127.0.0.1', 7443), 2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 8
+    ports:
+      - "127.0.0.1::7443/tcp"
+      - "127.0.0.1::7443/udp"
+    volumes:
+      - ./helm/popengine/files/gateway.yaml:/etc/pop/gateway.yaml:ro
+      - ${POP_LOCAL_DIR}/gateway:/etc/pop/tls:ro
+  platform:
+    <<: *app
+    entrypoint: [/opt/pop/bin/platform]
+    command: [--config, /etc/pop/platform.yaml]
+    healthcheck:
+      test: [CMD, /usr/bin/python3, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/healthz',timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports: ["127.0.0.1::8080"]
+    volumes:
+      - ./helm/popengine/files/platform.yaml:/etc/pop/platform.yaml:ro

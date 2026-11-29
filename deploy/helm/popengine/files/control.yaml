@@ -1,0 +1,6 @@
+# 提供控制 gRPC 和协调器进程的生命周期。本地管理经 Unix 套接字执行。
+role: control
+log_entries: 1024
+network:
+  rpc: {host: 0.0.0.0, port: 7410}
+  tls: {ca: /etc/pop/tls/ca.crt, certificate: /etc/pop/tls/tls.crt, key: /etc/pop/tls/tls.key, peer_name: platform}

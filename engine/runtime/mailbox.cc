@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "engine/core/log.h"
+#include "engine/scene/space_management.h"
 
 namespace pop {
 namespace {
@@ -87,6 +88,10 @@ std::size_t Message::bytes() const {
   if (const auto* result = std::get_if<WorkResult>(&m_payload)) {
     return base + result->m_output.capacity();
   }
+  if (auto* request =
+          std::get_if<std::shared_ptr<SpaceManagement>>(&m_payload)) {
+    return base + (*request)->m_bytes;
+  }
   return base;
 }
 
@@ -121,6 +126,11 @@ Admission Mailbox::post(Message message, TimePoint now) {
       bind && !bind->m_binding.valid()) {
     return reject(Admission::Invalid);
   }
+  if (const auto* request =
+          std::get_if<std::shared_ptr<SpaceManagement>>(&message.m_payload);
+      request && !*request) {
+    return reject(Admission::Invalid);
+  }
   if (const auto* work = std::get_if<Work>(&message.m_payload);
       work && !std::visit([](const auto& query) { return bool(query); },
                           work->m_compute)) {
@@ -135,7 +145,8 @@ Admission Mailbox::post(Message message, TimePoint now) {
     for (auto& queued : items) {
       // prev 是待替换的控制状态；不同实体或会话绑定各自保留输入。
       const auto& prev = std::get<ControlInput>(queued.m_payload);
-      if (input->m_binding != prev.m_binding) {
+      if (input->m_ownerEpoch != prev.m_ownerEpoch ||
+          input->m_binding != prev.m_binding) {
         continue;
       }
       if (input->m_seq <= prev.m_seq) {
@@ -238,6 +249,10 @@ std::size_t Mailbox::cancelRemaining() {
       }
       if (auto* request = std::get_if<Inspect>(&item.m_payload)) {
         request->m_reply.set_value(RequestStatus::Cancelled);
+      }
+      if (auto* admin =
+              std::get_if<std::shared_ptr<SpaceManagement>>(&item.m_payload)) {
+        (*admin)->m_reply.set_value({.m_error = "cancelled"});
       }
       if (auto* bind = std::get_if<BindEntity>(&item.m_payload)) {
         bind->m_reply.set_value(RequestStatus::Cancelled);

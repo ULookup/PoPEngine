@@ -11,9 +11,19 @@
 
 输入和执行回执走关键消息连接，已发布状态走另一条 mTLS 长连接。普通状态的隔离样例读取 Scene 已发布的 Tick、实体数和输入计数，向 QUIC 连接发送 DATAGRAM，向 TCP 连接发送可覆盖帧。实体基线、增量和可见性序号属于阶段 4。[实时消息定义](../proto/realtime.proto)
 
+## 正式会话接入
+
+启用会话服务并配置 Auth 与 Player 端点后，客户端经 HTTPS 登录，将取得的 32 字节票据原文放入 `BIND_CONNECTION`（11）。成功后，在同一连接发送 `ENTER_WORLD`（12）或 `RECONNECT`（13），携带稳定的请求号、角色和 Space。TCP/TLS 使用长度前缀，QUIC 使用客户端发起的可靠流。Gateway 在后台消费票据并请求 Player 接入，按返回的 Worker 实例和实时端点共享内网通道。[协议定义](../proto/realtime.proto)
+
+`SESSION_RESULT`（14）可靠返回原请求号。认证成功表示本连接绑定到账号。入场或重连成功表示 Scene 已发布该实体绑定且 Gateway 已安装路由，此时返回角色、实体代次、会话代次与 Scene Tick。`SESSION_BUSY` 表示此次提交未获受理。`SESSION_RETRY` 和 `SESSION_UNKNOWN` 分别表示流程暂未就绪和结果未知。入场与重连重试须沿用原请求号和参数，票据消费失败或不确定时重新认证。
+
+Gateway 以入场或重连的请求号作为首次 `REPLICA_BLOCK` 采样号，主动发送完整基线。客户端安装本人基线后通过 `REPLICA_POLL`（16）反馈实体、可见性序号和快照号，再用新的采样号读取更新。采样繁忙时客户端可发起下一次采样。Gateway 处理匹配本连接、本人实体代次及已发送基线的确认后开放 `PLAYER_INPUT`（15）。QUIC 的连续输入使用 DATAGRAM，TCP/TLS 的连续输入仍使用长度前缀。两者均以 `INPUT_RECEIPT` 返回实际执行结果。重连使用新的物理连接、票据和请求号，此连接重新建立基线。旧连接仍携带旧会话代次，Scene 会拒绝在新绑定发布后到达的旧输入。
+
+原有编号 1 至 10 和字段编号继续生效。回环样例使用显式配置的身份和独立的观察者水位。[TCP/TLS 与 QUIC 入口](../engine/net/realtime_gateway.cc)
+
 ## 连接、预算与配置
 
-每个 TCP 帧以四字节网络序长度开头，长度仅计信封，取值为 1 至 65536 字节。QUIC 使用 ALPN `pop-rt-1`，数据报发送上限取 1000 字节与 MsQuic 协商上限的较小值。可靠执行回执在单向流中使用长度前缀。协议驱动遇到未协商 DATAGRAM 的连接时，经 TCP/TLS 兼容入口提交同一输入。
+每个 TCP 帧以四字节网络序长度开头，长度仅计信封，取值为 1 至 65536 字节。QUIC 使用 ALPN `pop-rt-1`，数据报发送上限取 1000 字节与 MsQuic 协商上限的较小值。握手后，双方各可打开一条单向可靠流。客户端发起的流向 Gateway 发送可靠请求，Gateway 发起的流向客户端发送执行回执和可靠复制块。两个方向沿用 TCP 的四字节前缀与信封长度上限，单条流可依次发送多帧。两类 QUIC 通道共用本连接的观察者状态。连续输入经 DATAGRAM 提交，在可靠流上提交会收到拒绝回执。协议驱动遇到未协商 DATAGRAM 的连接时，经 TCP/TLS 兼容入口提交同一输入。
 
 进程配置的 `network` 段按角色装配。端点写作 `{host, port}`，证书字段均填写 PEM 文件路径。内部 TLS 的 `peer_name` 是期望出现在对端证书 SAN 中的服务身份。
 
@@ -26,7 +36,7 @@
 
 可选的 `network.limits` 包含 `max_connections`、`queue_entries`、`queue_bytes` 和 `timeout_ms`。默认分别为 64、64、262144 字节和 3000 ms。TLS 的在途写占用发送预算。普通状态可按键替换，可靠回执积压超限时关闭该连接，出站内网拨号失败后按带抖动的退避重连。gRPC 使用自身的运行时，限制每连接并发流数和整个服务的内存预算。
 
-隔离用例为每次运行生成临时 CA、不同角色的证书和 32 字节随机凭据。只有显式装配 `isolated_fixture` 的回环配置才提供样例身份。用例从 Worker 的就绪日志取得本次实例 ID，再启动 Gateway。旧 YAML 可继续空载启动；账号登录和正式玩家会话按计划在阶段 6 接入。[可运行的配置样例](../tests/realtime_integration.py) · [Nginx 模板](../deploy/nginx/platform.conf.in)
+隔离用例为每次运行生成临时 CA、不同角色的证书和 32 字节随机凭据。只有显式装配 `isolated_fixture` 的回环配置才提供样例身份。用例从 Worker 的就绪日志取得本次实例 ID，再启动 Gateway。旧 YAML 可继续空载启动；账号登录和正式玩家会话按计划在阶段 6 接入。[可运行的配置样例](../tests/realtime_integration.py) · [Nginx 模板](../tests/fixtures/network/platform.conf.in)
 
 ## 本地验收
 

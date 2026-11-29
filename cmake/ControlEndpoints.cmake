@@ -9,6 +9,7 @@ else()
 endif()
 
 add_library(pop_control_endpoints
+  engine/net/grpc_tls.cc
   engine/net/platform_health.cc
   engine/net/control_endpoints.cc)
 target_include_directories(pop_control_endpoints PUBLIC ${PROJECT_SOURCE_DIR})
@@ -24,17 +25,18 @@ if(BUILD_TESTING)
   endif()
 
   set(control_proto_dir "${CMAKE_CURRENT_BINARY_DIR}/control_proto")
+  set(network_fixtures "${PROJECT_SOURCE_DIR}/tests/fixtures/network")
   add_custom_command(
     OUTPUT "${control_proto_dir}/control.pb.cc"
            "${control_proto_dir}/control.pb.h"
            "${control_proto_dir}/control.grpc.pb.cc"
            "${control_proto_dir}/control.grpc.pb.h"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${control_proto_dir}"
-    COMMAND $<TARGET_FILE:pop_protoc> "-I${PROJECT_SOURCE_DIR}/proto"
+    COMMAND $<TARGET_FILE:pop_protoc> "-I${network_fixtures}"
             "--cpp_out=${control_proto_dir}" "--grpc_out=${control_proto_dir}"
             "--plugin=protoc-gen-grpc=${control_plugin}"
-            "${PROJECT_SOURCE_DIR}/proto/control.proto"
-    DEPENDS "${PROJECT_SOURCE_DIR}/proto/control.proto" pop_protoc
+            "${network_fixtures}/control.proto"
+    DEPENDS "${network_fixtures}/control.proto" pop_protoc
     VERBATIM)
   add_executable(control_driver tests/control_driver.cc
     "${control_proto_dir}/control.pb.cc"
@@ -52,7 +54,7 @@ if(BUILD_TESTING)
   add_test(NAME PlatformHttpsHealth COMMAND Python3::Interpreter -B
     "${PROJECT_SOURCE_DIR}/tests/control_integration.py" http
     $<TARGET_FILE:platform> "${POP_NGINX_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/deploy/nginx/platform.conf.in")
+    "${network_fixtures}/platform.conf.in")
   set_tests_properties(PlatformHttpsHealth PROPERTIES
     TIMEOUT 20 SKIP_RETURN_CODE 77)
 endif()

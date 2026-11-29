@@ -13,7 +13,9 @@
 
 #include "engine/runtime/mailbox.h"
 #include "engine/scene/observer_view.h"
+#include "engine/scene/space_command.h"
 #include "engine/scene/space_simulation.h"
+#include "engine/spatial/spatial_map.h"
 
 namespace pop {
 
@@ -29,19 +31,27 @@ class SpaceChannel {
   // 在锁内复制最近发布的状态，调用方可在锁外读取该副本。
   Snapshot snapshot() const;
 
+  // 校验发布代次后取统计，供来自某个已路由会话的查询使用。
+  std::optional<Snapshot> routedSnapshot(Id epoch) const;
+
+  // 返回可接收游戏消息的承载代次，只读或冻结时为零。
+  Id ownerEpoch() const;
+
   // 从同一发布点读取观察者可见实体，读者在快照锁外计算可见集合。
-  std::optional<ObserverView> observe(EntityBinding binding) const;
+  std::optional<ObserverView> observe(EntityBinding binding,
+                                      Id epoch = 0) const;
 
  private:
   friend class SceneShard;
 
   // 由所属 Scene 分片在提交点替换已发布快照。
-  void publish(const Snapshot& snapshot,
+  void publish(const Snapshot& snapshot, Id active_epoch,
                std::shared_ptr<const ObservationFrame> frame);
 
   mutable std::mutex m_mutex;  // 保护快照的复制与替换。
   std::shared_ptr<const ObservationFrame>
       m_frame;                 // 与统计同时发布的空间索引。
+  Id m_ownerEpoch = 0;         // 与这份统计同时发布的活动承载代次。
   Snapshot m_snapshot;         // 供其他线程读取的最近一次已提交状态。
 };
 
@@ -56,7 +66,8 @@ class SceneShard {
 
   // 接管 channel 对应的 Space；首步在 now 加一个固定步长后到期。
   void addSpace(SpaceChannel& channel, TimePoint now,
-                std::unique_ptr<SpaceSimulation> simulation = {});
+                std::unique_ptr<SpaceSimulation> simulation = {},
+                bool standby = false);
 
   // 在 now 推进各场已到期的步，返回所有 Space 中最早的下一截止点。
   TimePoint advance(TimePoint now);
@@ -71,6 +82,14 @@ class SceneShard {
     std::optional<WorkKey> m_pending{};     // 本实体上一 Tick 成功派发的任务。
   };
 
+  // 单进程实例上每场的运行资格，仅 Active 可以接收输入和提交。
+  enum class Placement {
+    Standby,   // 启动并预热了资源，尚未确定归属。
+    Prepared,  // 已恢复指定的新代次，等待持久归属确认。
+    Active,    // 当前代次可以推进。
+    Frozen     // 冻结证据已形成；原代次仅在持久取消后恢复。
+  };
+
   // 分片独占的一场模拟，场内实体共享时钟，各自拥有输入和任务状态。
   struct Space {
     SpaceChannel& m_channel;                        // 消息入口和快照发布位置。
@@ -79,11 +98,30 @@ class SceneShard {
 
     std::map<Id, Entity> m_entities{};  // 按实体标识排序的权威状态。
     Snapshot m_state{};                 // 本场已提交的运行统计。
+    Placement m_placement = Placement::Active;  // 当前运行资格。
+    Id m_epoch = INITIAL_SPACE_OWNER_EPOCH;     // 当前加载的承载代次。
+    bool m_managed = false;                     // 启用持久检查点保护。
+    Tick m_savedTick = 0;                       // 已确认可恢复的水位。
+    Id m_decisionSeq = 0;                       // 该场最新已安装的持久发布序号。
+    Tick m_capturedTick = 0;                    // 最近完整导出的水位。
+    std::shared_ptr<const checkpoint::SpaceImage>
+        m_frozenImage{};                // 冻结证据。
     Id m_droppedResults = 0;            // 本场丢弃的回投总数。
   };
 
   // 安装到期的控制绑定，接收结果和输入，推进模块并发布此步统计。
   void step(Space& space, TimePoint now);
+
+  // 在前一步结果提交窗口关闭后处理本地控制动作，异常只拒绝该请求。
+  void manage(Space& space, SpaceManagement& request, TimePoint now);
+
+  // 收集当前完整状态与有效输入；不在 Tick 内执行序列化或 I/O。
+  std::shared_ptr<const checkpoint::SpaceImage> capture(const Space& space,
+                                                        TimePoint now) const;
+
+  // 检查恢复包所有实体并原子替换运行态，目标保持只读。
+  void restore(Space& space, const checkpoint::SpaceImage& image,
+               const RulePackage* rules, Id new_epoch, TimePoint now);
 
   // 在当前结果窗口按派发顺序提交匹配项，一项最多提交一次。
   void receiveResults(Space& space, TimePoint now);
@@ -93,7 +131,8 @@ class SceneShard {
                                                                 TimePoint now);
 
   // 安装由可信控制方提交的绑定，新实体或更高代次开始新的输入序列。
-  RequestStatus bindEntity(Space& space, EntityBinding binding);
+  RequestStatus bindEntity(Space& space, EntityBinding binding,
+                           std::optional<Position> spawn = {});
 
   // 推进一场的实体状态，只派发场景模块在本步实际请求的任务。
   void advanceEntities(Space& space, TimePoint now);

@@ -49,6 +49,15 @@ class SpaceRules {
   std::optional<RuleMove> move(EntityBinding binding, Tick tick, double input_x,
                                double input_z);
 
+  // 在已验证的同一脚本状态 Schema 上安装快照水位。
+  void restoreState(std::int64_t state) { m_state = state; }
+
+  // 当前规则集合的不可变制品标识。
+  Id rulesetId() const { return m_rulesetId; }
+
+  // 当前规则读取的不可变配置标识。
+  Id configId() const { return m_configId; }
+
   // 返回本场最近一次成功规则调用提交的样例整数状态。
   std::int64_t state() const { return m_state; }
 

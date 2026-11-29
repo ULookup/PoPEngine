@@ -13,7 +13,7 @@ import time
 
 from network_fixture import (
     connect, framed, free_port, issue_certificates, quoted, read_exact,
-    run_quic, running_role,
+    quic_session, run_quic, running_role,
 )
 from process_lifecycle import worker_config
 from state_channel_check import verify_state
@@ -164,6 +164,14 @@ def verify_public(root, port, token, protocol, driver):
         )
         require(transport == "TCP/TLS", f"missing DATAGRAM chose {transport}")
         expect(fallback, 4, "APPLIED")
+        # 连续输入只走 QUIC 数据报。错误通道返回拒绝，序号仍可正确提交。
+        with quic_session(driver, port, root / "ca.crt") as peer:
+            request = protocol.sample(5, token)
+            for path, status in ((b"S", "REJECTED"), (b"D", "APPLIED")):
+                peer.send(path, request)
+                response_path, response = peer.read()
+                require(response_path == b"S", "输入回执没有通过可靠流返回")
+                expect(protocol.receipt(response), 5, status)
         print(f"TCP/TLS seq=1 tick={first['server_tick']}, "
               f"QUIC seq=2 tick={second['server_tick']}, space={SPACE}")
 

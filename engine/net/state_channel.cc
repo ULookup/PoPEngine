@@ -31,8 +31,13 @@ class SnapshotChannel final : public StateChannel {
             config.m_scene, config.m_internalTls, limits,
             [this](WireBytes bytes, SendFrame) { receive(bytes); })) {}
 
+  // 与输入通道共用入场流程的单调时钟截止点。
+  bool waitReady(TimePoint deadline) override {
+    return m_client->waitReady(deadline);
+  }
+
   // 入队前先关联发起连接，处理断线或满载时只向该观察者返回状态。
-  void query(Id query_id, const FixtureRoute& route, SendFrame reply) override {
+  void query(Id query_id, const SceneRoute& route, SendFrame reply) override {
     const auto space = route.m_target.m_space;
     const auto ticket = m_pending.reserve(query_id, space, reply);
     if (!ticket) {
@@ -43,7 +48,7 @@ class SnapshotChannel final : public StateChannel {
     wire::StateQuery query;
     query.set_query_id(ticket);
     query.set_space_id(space);
-    query.set_space_owner_epoch(INITIAL_SPACE_OWNER_EPOCH);
+    query.set_space_owner_epoch(route.m_ownerEpoch);
     query.set_worker_instance_id(route.m_worker);
     auto admission = m_client->send(
         EncodeFrame(wire::STATE_QUERY, query.SerializeAsString()), ticket);
@@ -56,16 +61,15 @@ class SnapshotChannel final : public StateChannel {
     }
   }
 
-  void replicate(wire::SampleReplicaPoll poll, const FixtureRoute& route,
+  void replicate(ReplicationRequest request, const SceneRoute& route,
                  std::shared_ptr<ObserverReplication> observer,
                  SendFrame reply) override {
-    const auto query_id = poll.query_id();
+    const auto query_id = request.m_queryId;
     const auto space = route.m_target.m_space;
-    poll.clear_fixture_token();
-    poll.DiscardUnknownFields();
-    auto process = [observer = std::move(observer), poll = std::move(poll),
+    auto process = [observer = std::move(observer),
+                    request = std::move(request),
                     reply](const wire::ObserverView& view) {
-      observer->publish(poll, view, reply);
+      observer->publish(request, view, reply);
     };
     const auto ticket =
         m_views.reserve(query_id, space, reply, std::move(process));
@@ -78,7 +82,7 @@ class SnapshotChannel final : public StateChannel {
     query.set_query_id(ticket);
     query.set_space_id(space);
     query.set_worker_instance_id(route.m_worker);
-    query.set_space_owner_epoch(INITIAL_SPACE_OWNER_EPOCH);
+    query.set_space_owner_epoch(route.m_ownerEpoch);
     query.set_entity_id(binding.m_entity);
     query.set_entity_generation(binding.m_generation);
     query.set_session_epoch(binding.m_sessionEpoch);
@@ -155,7 +159,7 @@ void ReplyStateStatus(const SendFrame& reply, Id query_id, SpaceId space,
 
 void ServeStateQuery(const wire::Envelope& envelope,
                      const std::string& instance,
-                     const std::optional<FixtureBinding>& fixture,
+                     const std::optional<SceneBinding>& fixture,
                      const GameWorker& worker, const SendFrame& send) {
   wire::StateQuery query;
   const bool parsed = query.ParseFromString(envelope.payload());
@@ -166,9 +170,11 @@ void ServeStateQuery(const wire::Envelope& envelope,
       query.space_id() != fixture->m_space) {
     state.set_status(wire::STATE_REJECTED);
   } else if (query.worker_instance_id() != instance ||
-             query.space_owner_epoch() != INITIAL_SPACE_OWNER_EPOCH) {
+             !query.space_owner_epoch() ||
+             query.space_owner_epoch() != worker.ownerEpoch(query.space_id())) {
     state.set_status(wire::STATE_STALE_ROUTE);
-  } else if (auto snapshot = worker.snapshot(query.space_id())) {
+  } else if (auto snapshot =
+                 worker.snapshot(query.space_id(), query.space_owner_epoch())) {
     state.set_status(wire::STATE_AVAILABLE);
     state.set_server_tick(snapshot->m_tick);
     state.set_entities(snapshot->m_entities);
@@ -195,9 +201,11 @@ void ServeObserverQuery(const wire::Envelope& envelope,
   if (!parsed || !query.query_id() || !binding.valid()) {
     view.set_status(wire::STATE_REJECTED);
   } else if (query.worker_instance_id() != instance ||
-             query.space_owner_epoch() != INITIAL_SPACE_OWNER_EPOCH) {
+             !query.space_owner_epoch() ||
+             query.space_owner_epoch() != worker.ownerEpoch(query.space_id())) {
     view.set_status(wire::STATE_STALE_ROUTE);
-  } else if (auto sampled = worker.observe(query.space_id(), binding)) {
+  } else if (auto sampled = worker.observe(query.space_id(), binding,
+                                           query.space_owner_epoch())) {
     if (sampled->m_busy || sampled->m_entities.size() > MAX_OBSERVER_BLOCKS) {
       view.set_status(wire::STATE_BUSY);
     } else {

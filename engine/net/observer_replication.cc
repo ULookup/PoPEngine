@@ -10,12 +10,12 @@ namespace pop {
 namespace {
 
 // 单块完整基线与移除走可靠流，增量在同一连接内按实体替换。
-void SendBlock(const SendFrame& send, const wire::ReplicaBlock& block) {
+SendStatus SendBlock(const SendFrame& send, const wire::ReplicaBlock& block) {
   std::optional<Id> key;
   if (block.kind() == wire::BLOCK_DELTA) {
     key = block.entity_id();
   }
-  send(EncodeFrame(wire::REPLICA_BLOCK, block.SerializeAsString()), key);
+  return send(EncodeFrame(wire::REPLICA_BLOCK, block.SerializeAsString()), key);
 }
 
 }  // namespace
@@ -30,8 +30,8 @@ void ReplyReplicaStatus(const SendFrame& send, Id query, SpaceId space,
   SendBlock(send, block);
 }
 
-void ObserverReplication::acceptFeedback(const wire::SampleReplicaPoll& poll) {
-  for (const auto& ack : poll.feedback()) {
+void ObserverReplication::acceptFeedback(const ReplicationRequest& request) {
+  for (const auto& ack : request.m_feedback) {
     auto it = m_slots.find(ack.entity_id());
     if (it == m_slots.end() ||
         it->second.m_visibility != ack.visibility_seq()) {
@@ -43,9 +43,10 @@ void ObserverReplication::acceptFeedback(const wire::SampleReplicaPoll& poll) {
       if (slot.m_installed && !slot.m_removed &&
           ack.snapshot_id() == slot.m_snapshot) {
         slot.m_snapshot = 0;
+        slot.m_sent = false;
         slot.m_installed = false;
       }
-    } else if (slot.m_snapshot && ack.snapshot_id() == slot.m_snapshot) {
+    } else if (slot.m_sent && ack.snapshot_id() == slot.m_snapshot) {
       if (slot.m_removed) {
         m_slots.erase(it);
       } else {
@@ -55,21 +56,21 @@ void ObserverReplication::acceptFeedback(const wire::SampleReplicaPoll& poll) {
   }
 }
 
-void ObserverReplication::publish(const wire::SampleReplicaPoll& poll,
+void ObserverReplication::publish(const ReplicationRequest& request,
                                   const wire::ObserverView& view,
                                   const SendFrame& send) {
   if (view.status() != wire::STATE_AVAILABLE) {
-    ReplyReplicaStatus(send, poll.query_id(), view.space_id(), view.status());
+    ReplyReplicaStatus(send, request.m_queryId, view.space_id(), view.status());
     return;
   }
   if (!view.server_tick() || view.server_tick() < m_tick ||
       view.poses_size() > MAX_OBSERVER_BLOCKS) {
-    ReplyReplicaStatus(send, poll.query_id(), view.space_id(),
+    ReplyReplicaStatus(send, request.m_queryId, view.space_id(),
                        wire::STATE_BUSY);
     return;
   }
   m_tick = view.server_tick();
-  acceptFeedback(poll);
+  acceptFeedback(request);
 
   std::map<Id, const wire::VisiblePose*> visible;
   for (const auto& pose : view.poses()) {
@@ -96,14 +97,19 @@ void ObserverReplication::publish(const wire::SampleReplicaPoll& poll,
     }
   }
 
+  const auto own = m_slots.find(m_owner.m_entity);
+  m_controlReady =
+      own != m_slots.end() && visible.contains(m_owner.m_entity) &&
+      own->second.m_base.entity_generation() == m_owner.m_generation &&
+      own->second.m_installed;
   if (m_slots.empty()) {
-    ReplyReplicaStatus(send, poll.query_id(), view.space_id(),
+    ReplyReplicaStatus(send, request.m_queryId, view.space_id(),
                        wire::STATE_AVAILABLE, m_tick);
     return;
   }
   for (auto& [id, slot] : m_slots) {
     wire::ReplicaBlock block;
-    block.set_query_id(poll.query_id());
+    block.set_query_id(request.m_queryId);
     block.set_space_id(view.space_id());
     block.set_status(wire::STATE_AVAILABLE);
     block.set_server_tick(m_tick);
@@ -115,6 +121,7 @@ void ObserverReplication::publish(const wire::SampleReplicaPoll& poll,
     if (current == visible.end()) {
       if (!slot.m_removed) {
         slot.m_removed = true;
+        slot.m_sent = false;
         slot.m_installed = false;
         slot.m_snapshot = ++m_sequence;
       }
@@ -135,7 +142,10 @@ void ObserverReplication::publish(const wire::SampleReplicaPoll& poll,
       block.set_y(pose.y() - slot.m_base.y());
       block.set_z(pose.z() - slot.m_base.z());
     }
-    SendBlock(send, block);
+    const auto status = SendBlock(send, block);
+    if (block.kind() != wire::BLOCK_DELTA && status == SendStatus::Queued) {
+      slot.m_sent = true;
+    }
   }
 }
 

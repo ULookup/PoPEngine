@@ -10,12 +10,14 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <variant>
 #include <vector>
 
 #include "engine/core/types.h"
+#include "engine/spatial/spatial_map.h"
 
 namespace pop {
 
@@ -51,6 +53,7 @@ struct ControlInput {
   Id m_seq;                 // 当前绑定内递增的输入序号，从正数开始。
   Bytes m_state;            // 由生产者编码、场景模块解释的完整状态。
   TimePoint m_validUntil;   // 单调时钟截止点，到达此刻就停止沿用输入。
+  Id m_ownerEpoch = INITIAL_SPACE_OWNER_EPOCH;  // 网关受理时的承载代次。
 };
 
 // 连续输入在 Scene 提交或队列中终止的原因。
@@ -72,11 +75,12 @@ void NotifyInput(const InputReply& reply, InputResult result,
 
 // 已受理的控制请求最终向发起方报告的处理结果。
 enum class RequestStatus {
-  Completed,     // Scene 分片已在 Tick 中处理请求。
-  Expired,       // 请求被取出时已达到队列年龄上限。
-  StaleBinding,  // 请求的实体或会话代次已被更新。
-  Cancelled,     // 关闭期间，仍在排队的请求被取消。
-  UnknownEntity  // 地图未配置该实体的出生点。
+  Completed,      // 请求已处理。实体绑定在回执对应的发布点可用。
+  Expired,        // 请求被取出时已达到队列年龄上限。
+  StaleBinding,   // 请求的实体或会话代次已被更新。
+  Cancelled,      // 关闭期间，仍在排队的请求被取消。
+  UnknownEntity,  // 模拟模块无法在给定或配置的出生点绑定实体。
+  Unavailable     // 此承载不能确认可用绑定；调用方按原身份查询或重试。
 };
 
 // 要求 Scene 分片确认处理状态的控制请求，每个请求有独立回执。
@@ -89,6 +93,10 @@ struct Inspect {
 struct BindEntity {
   EntityBinding m_binding;              // 要安装的实体和控制会话代次。
   std::promise<RequestStatus> m_reply;  // 返回完成、陈旧、过期或取消。
+  // 带路由的调用必须给出取得席位时的承载代次。本机调用可省略。
+  std::optional<Id> m_ownerEpoch{};
+  // 可信入场方选定的出生位置（米）；仅创建新的实体生命周期时使用。
+  std::optional<Position> m_spawn{};
 };
 
 // 计算函数只接收任务自有的只读快照，返回独立的结果数据。
@@ -139,9 +147,12 @@ struct WorkResult {
 // 在快照上执行任务指定的计算，并保留全部原任务身份。
 WorkResult Compute(const Work& work);
 
+// 由分片处理的一次集群管理请求。
+struct SpaceManagement;
+
 // 消息的实际类型决定入队通道；绑定与查询共用控制预算。
-using Payload =
-    std::variant<Inspect, BindEntity, ControlInput, WorkResult, Work>;
+using Payload = std::variant<Inspect, BindEntity, ControlInput, WorkResult,
+                             Work, std::shared_ptr<SpaceManagement>>;
 
 // 跨线程投递的一条值消息；目标 Space 由投递时选中的邮箱确定。
 struct Message {

@@ -1,0 +1,6 @@
+# 给 Grafana Explore 配置此隔离部署的三个查询后端。
+apiVersion: 1
+datasources:
+  - {name: Prometheus, type: prometheus, uid: pop-metrics, access: proxy, url: "http://prometheus:9090", isDefault: true}
+  - {name: Loki, type: loki, uid: pop-logs, access: proxy, url: "http://loki:3100"}
+  - {name: Tempo, type: tempo, uid: pop-traces, access: proxy, url: "http://tempo:3200"}

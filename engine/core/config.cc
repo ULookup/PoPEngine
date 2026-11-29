@@ -62,6 +62,34 @@ TlsFiles ReadTls(const YAML::Node& node, bool mutual) {
   };
 }
 
+// 会话 RPC 使用独立的双向 TLS 端点，角色决定可用的服务边界。
+SessionEndpoint ReadSessionEndpoint(const YAML::Node& node) {
+  return {ReadEndpoint(node), ReadTls(node["tls"], true)};
+}
+
+// 固定的 Player 端点序列用于按角色标识选择分片。
+SessionConfig ReadSessions(const YAML::Node& node, const std::string& role) {
+  SessionConfig config;
+  if (role == "gateway") {
+    config.m_auth = ReadSessionEndpoint(node["auth"]);
+    const auto players = node["players"];
+    if (!players.IsSequence() || !players.size()) {
+      throw std::runtime_error("sessions.players requires at least one shard");
+    }
+    for (const auto& player : players) {
+      config.m_players.push_back(ReadSessionEndpoint(player));
+    }
+  } else {
+    config.m_listen = ReadSessionEndpoint(node["listen"]);
+    if (role == "game_worker") {
+      config.m_attachListen = ReadSessionEndpoint(node["attach_listen"]);
+      config.m_control = ReadSessionEndpoint(node["control"]);
+      config.m_attachTls = ReadTls(node["attach_tls"], true);
+    }
+  }
+  return config;
+}
+
 // 验收身份只允许装配在明确的回环地址上，避免 DNS 变化扩大信任范围。
 void RequireLoopback(const Endpoint& endpoint) {
   if (endpoint.m_host != "127.0.0.1" && endpoint.m_host != "::1") {
@@ -70,7 +98,7 @@ void RequireLoopback(const Endpoint& endpoint) {
 }
 
 // 验收绑定从配置读取，网关无需信任客户端声称的归属信息。
-FixtureBinding ReadBinding(const YAML::Node& node) {
+SceneBinding ReadBinding(const YAML::Node& node) {
   return {Identifier(node, "space_id"),
           {.m_entity = Identifier(node, "entity_id"),
            .m_generation = Identifier(node, "entity_generation"),
@@ -136,17 +164,23 @@ NetworkConfig ReadNetwork(const YAML::Node& net, const std::string& role) {
 
   const auto fixture = net["isolated_fixture"];
   if (role == "gateway") {
-    GatewayNetwork gateway{ReadEndpoint(net["ingress"]),
-                           ReadEndpoint(net["scene"]),
-                           ReadTls(net["public_tls"], false),
-                           ReadTls(net["tls"], true),
-                           {}};
+    GatewayNetwork gateway{
+        ReadEndpoint(net["ingress"]),
+        net["scene"] ? ReadEndpoint(net["scene"]) : Endpoint{},
+        ReadTls(net["public_tls"], false),
+        ReadTls(net["tls"], true),
+        {}};
     if (fixture) {
       RequireLoopback(gateway.m_ingress);
       RequireLoopback(gateway.m_scene);
-      gateway.m_route = FixtureRoute{
-          ReadBinding(fixture), RequiredText(fixture, "worker_instance_id"),
-          RequiredText(fixture, "token_file")};
+      gateway.m_fixture = FixtureRoute{
+          .m_route = {.m_target = ReadBinding(fixture),
+                      .m_worker = RequiredText(fixture, "worker_instance_id"),
+                      .m_ownerEpoch =
+                          fixture["space_owner_epoch"]
+                              ? Identifier(fixture, "space_owner_epoch")
+                              : INITIAL_SPACE_OWNER_EPOCH},
+          .m_tokenFile = RequiredText(fixture, "token_file")};
     }
     config.m_service = std::move(gateway);
   } else if (role == "game_worker") {
@@ -181,10 +215,41 @@ Config LoadConfig(const std::string& path, const std::string& role) {
 
   config.m_logEntries = Number(yaml, "log_entries");
   config.m_network = ReadNetwork(yaml["network"], role);
+  if (const auto sessions = yaml["sessions"]) {
+    if (!yaml["network"] || yaml["network"]["isolated_fixture"]) {
+      throw std::runtime_error("sessions requires a dedicated service network");
+    }
+    config.m_sessions = ReadSessions(sessions, role);
+  }
+  if (role == "gateway" && yaml["network"] && !config.m_sessions &&
+      !yaml["network"]["scene"]) {
+    throw std::runtime_error("missing network.scene");
+  }
   if (role != "game_worker") {
     return config;
   }
 
+  if (const auto cluster = yaml["cluster"]) {
+    WorkerClusterConfig settings{ReadEndpoint(cluster["rpc"]),
+                                 ReadTls(cluster["tls"], true),
+                                 RequiredText(cluster, "artifact"),
+                                 {}};
+    const auto base = std::filesystem::path(path).parent_path();
+    const auto releases = cluster["releases"];
+    if (releases && !releases.IsMap()) {
+      throw std::runtime_error("cluster.releases must be a mapping");
+    }
+    for (const auto& item : releases) {
+      const auto files =
+          std::make_pair(base / RequiredText(item.second, "rule_config_file"),
+                         base / RequiredText(item.second, "rules_file"));
+      if (!settings.m_releases.emplace(item.first.as<std::string>(), files)
+               .second) {
+        throw std::runtime_error("duplicate cluster release package");
+      }
+    }
+    config.m_cluster = std::move(settings);
+  }
   config.m_playerShards = Number(yaml, "player_shards");
   config.m_sceneShards = Number(yaml, "scene_shards");
   config.m_computeThreads = Number(yaml, "compute_threads");

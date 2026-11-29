@@ -9,6 +9,7 @@
 
 #include "engine/core/log.h"
 #include "engine/scene/map_config.h"
+#include "engine/scene/space_management.h"
 
 namespace pop {
 
@@ -21,11 +22,28 @@ Snapshot SpaceChannel::snapshot() const {
   return m_snapshot;
 }
 
-std::optional<ObserverView> SpaceChannel::observe(EntityBinding binding) const {
+std::optional<Snapshot> SpaceChannel::routedSnapshot(Id epoch) const {
+  std::lock_guard lock(m_mutex);
+  if (!epoch || epoch != m_ownerEpoch) {
+    return std::nullopt;
+  }
+  return m_snapshot;
+}
+
+Id SpaceChannel::ownerEpoch() const {
+  std::lock_guard lock(m_mutex);
+  return m_ownerEpoch;
+}
+
+std::optional<ObserverView> SpaceChannel::observe(EntityBinding binding,
+                                                  Id epoch) const {
   std::shared_ptr<const ObservationFrame> frame;
   Tick tick;
   {
     std::lock_guard lock(m_mutex);
+    if (!m_ownerEpoch || (epoch && epoch != m_ownerEpoch)) {
+      return std::nullopt;
+    }
     frame = m_frame;
     tick = m_snapshot.m_tick;
   }
@@ -35,9 +53,10 @@ std::optional<ObserverView> SpaceChannel::observe(EntityBinding binding) const {
   return frame ? frame->observe(binding, tick) : std::nullopt;
 }
 
-void SpaceChannel::publish(const Snapshot& snapshot,
+void SpaceChannel::publish(const Snapshot& snapshot, Id active_epoch,
                            std::shared_ptr<const ObservationFrame> frame) {
   std::lock_guard lock(m_mutex);
+  m_ownerEpoch = active_epoch;
   m_snapshot = snapshot;
   m_frame = std::move(frame);
 }
@@ -45,12 +64,19 @@ void SpaceChannel::publish(const Snapshot& snapshot,
 SceneShard::SceneShard(Dispatch dispatch) : m_dispatch(std::move(dispatch)) {}
 
 void SceneShard::addSpace(SpaceChannel& channel, TimePoint now,
-                          std::unique_ptr<SpaceSimulation> simulation) {
+                          std::unique_ptr<SpaceSimulation> simulation,
+                          bool standby) {
   const auto insertion =
       m_spaces.emplace(channel.m_config.m_id,
                        Space{channel, now + TICK_STEP, std::move(simulation)});
   if (!insertion.second) {
     throw std::logic_error("duplicate Space on Scene shard");
+  }
+  auto& space = insertion.first->second;
+  if (standby) {
+    space.m_placement = Placement::Standby;
+    space.m_epoch = 0;
+    space.m_managed = true;
   }
   if (channel.m_config.m_scene) {
     for (const auto& spawn : channel.m_config.m_scene->m_spawns) {
@@ -60,35 +86,47 @@ void SceneShard::addSpace(SpaceChannel& channel, TimePoint now,
       }
     }
   }
+  channel.publish(space.m_state, space.m_epoch, {});
 }
 
-RequestStatus SceneShard::bindEntity(Space& space, EntityBinding binding) {
+RequestStatus SceneShard::bindEntity(Space& space, EntityBinding binding,
+                                     std::optional<Position> spawn) {
+  const auto& map = space.m_channel.m_config.m_scene;
+  if (spawn && map && std::ranges::any_of(map->m_spawns, [&](const auto& seed) {
+        return seed.m_binding.m_entity == binding.m_entity;
+      })) {
+    // 动态角色与地图预置实体共享标识空间，撞号不能取得预置实体的控制权。
+    return RequestStatus::UnknownEntity;
+  }
   auto it = space.m_entities.find(binding.m_entity);
-  if (it == space.m_entities.end()) {
-    if (space.m_simulation && !space.m_simulation->bind(binding)) {
+  Id version = 1;
+  if (it != space.m_entities.end()) {
+    const auto& current = it->second.m_binding;
+    if (current == binding) {
+      return RequestStatus::Completed;
+    }
+    if (binding.m_generation < current.m_generation ||
+        (binding.m_generation == current.m_generation &&
+         binding.m_sessionEpoch < current.m_sessionEpoch)) {
+      return RequestStatus::StaleBinding;
+    }
+    // 重连延续此生命周期的位姿和状态版本。重新提交出生位置不能移动它。
+    if (binding.m_generation == current.m_generation) {
+      spawn.reset();
+      version = it->second.m_version + 1;
+    }
+  }
+
+  if (spawn) {
+    if (!space.m_simulation || !space.m_simulation->bindAt(binding, *spawn)) {
       return RequestStatus::UnknownEntity;
     }
-    space.m_entities.emplace(binding.m_entity, Entity{binding});
-    return RequestStatus::Completed;
-  }
-  const auto& current = it->second.m_binding;
-  if (current == binding) {
-    return RequestStatus::Completed;
-  }
-  if (binding.m_generation < current.m_generation ||
-      (binding.m_generation == current.m_generation &&
-       binding.m_sessionEpoch < current.m_sessionEpoch)) {
-    return RequestStatus::StaleBinding;
-  }
-  if (space.m_simulation && !space.m_simulation->bind(binding)) {
+  } else if (space.m_simulation && !space.m_simulation->bind(binding)) {
     return RequestStatus::UnknownEntity;
   }
 
-  // 同一实体重绑会话时延续状态版本，并清除旧序号、控制和待提交任务。
-  const Id version = binding.m_generation == current.m_generation
-                         ? it->second.m_version + 1
-                         : 1;
-  it->second = Entity{binding, version};
+  // 只有模拟模块采纳绑定后才清除旧会话的序号、控制和待提交任务。
+  space.m_entities.insert_or_assign(binding.m_entity, Entity{binding, version});
   return RequestStatus::Completed;
 }
 
@@ -148,7 +186,8 @@ std::vector<std::pair<InputReply, InputResult>> SceneShard::receiveInputs(
        channel.m_mailbox.take(Lane::Input, now, space.m_nextTick)) {
     auto& input = std::get<ControlInput>(item.m_message.m_payload);
     auto it = space.m_entities.find(input.m_binding.m_entity);
-    if (it == space.m_entities.end() ||
+    if (space.m_placement != Placement::Active ||
+        input.m_ownerEpoch != space.m_epoch || it == space.m_entities.end() ||
         it->second.m_binding != input.m_binding ||
         input.m_seq <= it->second.m_inputSeq) {
       LOG_INFO(
@@ -218,10 +257,10 @@ void SceneShard::advanceEntities(Space& space, TimePoint now) {
     }
 
     auto& request = *update.m_work;
-    // 本地静态放置的首次承载代次为 1；任务只在本进程内流转。
+    // 任务身份固定于派发时的承载代次，回流时只匹配该代窗口。
     WorkKey key{
         .m_space = config.m_id,
-        .m_ownerEpoch = INITIAL_SPACE_OWNER_EPOCH,
+        .m_ownerEpoch = space.m_epoch,
         .m_tick = space.m_state.m_tick,
         .m_stage = request.m_stage,
         .m_version = entity.m_version,
@@ -250,23 +289,64 @@ void SceneShard::step(Space& space, TimePoint now) {
   auto& state = space.m_state;
 
   auto controls = channel.m_mailbox.take(Lane::Control, now, space.m_nextTick);
+  std::vector<std::pair<BindEntity*, RequestStatus>> bind_replies;
   for (auto& item : controls) {
     if (auto* bind = std::get_if<BindEntity>(&item.m_message.m_payload)) {
-      bind->m_reply.set_value(item.m_expired
-                                  ? RequestStatus::Expired
-                                  : bindEntity(space, bind->m_binding));
+      RequestStatus status = RequestStatus::Expired;
+      if (!item.m_expired) {
+        const bool new_admission =
+            !space.m_entities.contains(bind->m_binding.m_entity);
+        constexpr Tick MAX_CHECKPOINT_LAG = std::chrono::seconds(10) / TICK_STEP;
+        const bool lagged = state.m_tick - space.m_savedTick > MAX_CHECKPOINT_LAG;
+        const Id epoch = bind->m_ownerEpoch.value_or(INITIAL_SPACE_OWNER_EPOCH);
+        status = space.m_placement == Placement::Active &&
+                         space.m_epoch == epoch &&
+                         !(space.m_managed && lagged && new_admission)
+                     ? bindEntity(space, bind->m_binding, bind->m_spawn)
+                     : RequestStatus::Unavailable;
+      }
+      bind_replies.emplace_back(bind, status);
     }
   }
 
   receiveResults(space, now);
-  ++state.m_tick;
+  for (auto& item : controls) {
+    if (auto* request = std::get_if<std::shared_ptr<SpaceManagement>>(
+            &item.m_message.m_payload)) {
+      if (item.m_expired) {
+        (*request)->m_reply.set_value({.m_error = "expired"});
+      } else {
+        manage(space, **request, now);
+      }
+    }
+  }
+  const bool active = space.m_placement == Placement::Active;
+  if (active) {
+    ++state.m_tick;
+  }
   auto input_replies = receiveInputs(space, now);
-  advanceEntities(space, now);
+  if (active) {
+    advanceEntities(space, now);
+  }
 
   state.m_entities = space.m_entities.size();
-  channel.publish(state, space.m_simulation
-                             ? space.m_simulation->observationFrame()
-                             : nullptr);
+  channel.publish(
+      state, active ? space.m_epoch : 0,
+      space.m_simulation ? space.m_simulation->observationFrame() : nullptr);
+  // 同批后续重绑或冻结可能使早先采纳的绑定失效。只对发布点的有效绑定确认。
+  for (auto [bind, status] : bind_replies) {
+    if (status == RequestStatus::Completed) {
+      if (!active ||
+          bind->m_ownerEpoch.value_or(INITIAL_SPACE_OWNER_EPOCH) !=
+              space.m_epoch) {
+        status = RequestStatus::Unavailable;
+      } else if (space.m_entities.at(bind->m_binding.m_entity).m_binding !=
+                 bind->m_binding) {
+        status = RequestStatus::StaleBinding;
+      }
+    }
+    bind->m_reply.set_value(status);
+  }
   for (const auto& [reply, result] : input_replies) {
     NotifyInput(reply, result, state.m_tick);
   }
@@ -281,7 +361,7 @@ void SceneShard::step(Space& space, TimePoint now) {
   }
 
   space.m_nextTick += TICK_STEP;
-  if (state.m_tick == 1 || state.m_tick % 20 == 0) {
+  if (active && (state.m_tick == 1 || state.m_tick % 20 == 0)) {
     // lag 是相对预定截止点的调度迟到量，elapsed 是本步已耗费的执行时间。
     auto lag = std::chrono::duration_cast<Milliseconds>(std::max(
         now - (space.m_nextTick - TICK_STEP), Clock::duration::zero()));
@@ -289,10 +369,12 @@ void SceneShard::step(Space& space, TimePoint now) {
         Clock::now() - start);
     LOG_INFO(
         "event=tick shard={} space={} tick={} entities={} inputs={} "
-        "dispatched={} commits={} dropped_results={} tick_lag_ms={} tick_us={}",
+        "dispatched={} commits={} dropped_results={} tick_lag_ms={} tick_us={} "
+        "checkpoint_lag_ticks={}",
         config.m_shard, config.m_id, state.m_tick, state.m_entities,
         state.m_inputs, state.m_dispatched, state.m_resultCommits,
-        space.m_droppedResults, lag.count(), elapsed.count());
+        space.m_droppedResults, lag.count(), elapsed.count(),
+        space.m_managed ? state.m_tick - space.m_savedTick : 0);
 
     for (Lane lane :
          {Lane::Control, Lane::Input, Lane::Result, Lane::Background}) {

@@ -319,6 +319,57 @@ void WorkerIngress() {
         "stopped worker accepted input");
 }
 
+// 阻塞一个角色分片的业务 I/O 时，同分片有界拒绝，另一分片仍可回投结果。
+void PlayerQueuePressure() {
+  Config config{};
+  config.m_playerShards = 2;
+  config.m_sceneShards = 1;
+  config.m_computeThreads = 1;
+  config.m_budgets = Limits();
+  config.m_budgets[static_cast<std::size_t>(Lane::Control)].m_entries = 1;
+  config.m_sessions.emplace();
+  GameWorker worker(config);
+  AdmissionRequest request{.m_account = 1,
+                           .m_character = 2,
+                           .m_space = 3,
+                           .m_request = 4,
+                           .m_connection = std::string(32, 'a'),
+                           .m_reconnect = false};
+  std::promise<void> started;
+  auto running = started.get_future();
+  std::promise<void> release;
+  auto signal = release.get_future().share();
+  auto blocked = std::make_shared<const PlayerOperation>([&](const auto&) {
+    started.set_value();
+    if (signal.wait_for(2s) != std::future_status::ready) {
+      return AdmissionOutcome{AdmissionCode::Unknown, "test_timeout"};
+    }
+    return AdmissionOutcome{AdmissionCode::Ready};
+  });
+  auto quick = std::make_shared<const PlayerOperation>(
+      [](const auto&) { return AdmissionOutcome{AdmissionCode::Ready}; });
+  auto first = std::async(std::launch::async, [&] {
+    return worker.enterPlayer(request, blocked, Clock::now() + 3s);
+  });
+  Check(running.wait_for(2s) == std::future_status::ready,
+        "Player shard did not dispatch the first request");
+  const auto same = worker.enterPlayer(request, quick, Clock::now() + 1s);
+  auto other = request;
+  ++other.m_character;
+  const auto independent = worker.enterPlayer(other, quick, Clock::now() + 1s);
+  release.set_value();
+  const auto completed = first.get();
+  Check(
+      same.m_code == AdmissionCode::Retry &&
+          same.m_reason == "player_queue_busy" &&
+          independent.m_code == AdmissionCode::Ready &&
+          completed.m_code == AdmissionCode::Ready,
+      "in-flight admission escaped budget or blocked a different Player shard");
+  const auto again = worker.enterPlayer(request, quick, Clock::now() + 1s);
+  Check(again.m_code == AdmissionCode::Ready,
+        "completed request leaked Player budget");
+}
+
 // 验证邮箱在合并、满载、过期及停机时的占用变化和请求回执。
 void MailboxLimits() {
   auto budgets = Limits();
@@ -420,6 +471,7 @@ int main(int argc, char** argv) {
       pop::WorkResults();
     } else if (scenario == "WorkerIngress") {
       pop::WorkerIngress();
+      pop::PlayerQueuePressure();
     } else if (scenario == "MailboxLimits") {
       pop::MailboxLimits();
     } else {

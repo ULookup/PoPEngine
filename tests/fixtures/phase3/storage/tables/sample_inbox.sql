@@ -1,0 +1,10 @@
+-- 按样例事件号登记消费事实与应用状态，供重复投递时查询。
+
+CREATE TABLE IF NOT EXISTS sample_inbox (
+  event_id BIGINT UNSIGNED PRIMARY KEY,
+  aggregate_id BIGINT UNSIGNED NOT NULL,
+  version BIGINT UNSIGNED NOT NULL,
+  value BIGINT UNSIGNED NOT NULL,
+  committed_at_ms BIGINT UNSIGNED NOT NULL,
+  applied TINYINT UNSIGNED NOT NULL DEFAULT 0
+) ENGINE=InnoDB;

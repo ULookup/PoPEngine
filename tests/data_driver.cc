@@ -1,4 +1,4 @@
-// 通过正式数据接口验证隔离计数操作，故障时序由外部隔离驱动控制。
+// 通过阶段三数据夹具验证隔离计数操作，故障时序由外部隔离驱动控制。
 
 #include <chrono>
 #include <cstdlib>
@@ -10,10 +10,10 @@
 #include <string>
 #include <thread>
 
-#include "engine/cache/sample_read_view.h"
-#include "messaging/sample_messaging.h"
 #include "services/game_worker.h"
-#include "storage/database_executor.h"
+#include "tests/fixtures/phase3/cache/sample_read_view.h"
+#include "tests/fixtures/phase3/messaging/sample_messaging.h"
+#include "tests/fixtures/phase3/storage/database_executor.h"
 
 namespace pop {
 

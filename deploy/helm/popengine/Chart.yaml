@@ -1,0 +1,6 @@
+# 部署 Gateway、GameWorker、Platform 和 Control，数据服务由分片运维独立提供。
+apiVersion: v2
+name: popengine
+description: PopEngine 阶段五服务端
+version: 0.5.0
+type: application

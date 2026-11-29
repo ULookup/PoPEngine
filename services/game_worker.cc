@@ -21,6 +21,8 @@
 #include "engine/runtime/execution_shard.h"
 #include "engine/scene/map_simulation.h"
 #include "engine/scene/scene_shard.h"
+#include "engine/scene/space_management.h"
+#include "services/admission/player_queue.h"
 
 namespace pop {
 namespace {
@@ -123,7 +125,8 @@ class ComputePool {
 class GameWorker::Runtime {
  public:
   // 先建立全部 Space 通道，再启动计算池、Player 分片和 Scene 分片。
-  Runtime(const Config& config, const SimulationFactory& create_simulation) {
+  Runtime(const Config& config, const SimulationFactory& create_simulation,
+          bool standby) {
     // channels 只借用通道；每个新 channel 的所有权交给按标识索引的路由表。
     std::vector<SpaceChannel*> channels;
     for (const auto& space : config.m_spaces) {
@@ -147,6 +150,23 @@ class GameWorker::Runtime {
     };
 
     for (unsigned i = 0; i < config.m_playerShards; ++i) {
+      if (config.m_sessions) {
+        auto wake = std::make_shared<ShardWake>();
+        auto queue = std::make_unique<PlayerQueue>(
+            config.m_budgets[static_cast<std::size_t>(Lane::Control)], wake);
+        auto* inbox = queue.get();
+        m_players.push_back(std::move(queue));
+        m_threads.push_back(StartExecutionShard(
+            "PlayerService", i,
+            [inbox] {
+              return [inbox](TimePoint now) {
+                inbox->dispatch(now);
+                return TimePoint::max();
+              };
+            },
+            failed, std::move(wake)));
+        continue;
+      }
       m_threads.push_back(StartExecutionShard(
           "PlayerService", i, [] { return ShardStep{}; }, failed));
     }
@@ -154,11 +174,22 @@ class GameWorker::Runtime {
     for (unsigned i = 0; i < config.m_sceneShards; ++i) {
       m_threads.push_back(StartExecutionShard(
           "SceneService", i,
-          [this, i, create_simulation](lua_State* vm) {
-            return initializeScene(i, create_simulation, vm);
+          [this, i, create_simulation, standby](lua_State* vm) {
+            return initializeScene(i, create_simulation, vm, standby);
           },
           failed));
     }
+  }
+
+  // 入场请求按稳定的角色身份选择本机执行分片，工作线程释放外部资源后回投。
+  AdmissionOutcome enterPlayer(AdmissionRequest request,
+                               std::shared_ptr<const PlayerOperation> operation,
+                               TimePoint deadline) {
+    if (m_players.empty()) {
+      return {AdmissionCode::Retry, "player_unavailable"};
+    }
+    auto& shard = *m_players[request.m_character % m_players.size()];
+    return shard.submit(std::move(request), std::move(operation), deadline);
   }
 
   // 按只读 Space 路由表投递，以入口的单调时刻计量队列年龄。
@@ -180,19 +211,26 @@ class GameWorker::Runtime {
   }
 
   // 通道表在启动后只读，快照通道负责在锁内复制最近一次提交。
-  std::optional<Snapshot> snapshot(SpaceId space_id) const {
+  std::optional<Snapshot> snapshot(SpaceId space_id, Id epoch) const {
     const auto it = m_channels.find(space_id);
     if (it == m_channels.end()) {
       return std::nullopt;
     }
-    return it->second->snapshot();
+    return epoch ? it->second->routedSnapshot(epoch) : it->second->snapshot();
+  }
+
+  // 读取与最近发布状态一致的路由资格。
+  Id ownerEpoch(SpaceId space_id) const {
+    auto it = m_channels.find(space_id);
+    return it == m_channels.end() ? 0 : it->second->ownerEpoch();
   }
 
   // 从不可变的路由表找到观察者所在场的已发布索引。
-  std::optional<ObserverView> observe(SpaceId space_id,
-                                      EntityBinding binding) const {
+  std::optional<ObserverView> observe(SpaceId space_id, EntityBinding binding,
+                                      Id epoch) const {
     const auto it = m_channels.find(space_id);
-    return it == m_channels.end() ? std::nullopt : it->second->observe(binding);
+    return it == m_channels.end() ? std::nullopt
+                                  : it->second->observe(binding, epoch);
   }
 
   // 完成停机，并将分片保存的异常重新抛给进程入口。
@@ -208,6 +246,10 @@ class GameWorker::Runtime {
   void shutdown() {
     if (m_threads.empty()) {
       return;
+    }
+
+    for (auto& player : m_players) {
+      player->close();
     }
 
     for (auto& [id, channel] : m_channels) {
@@ -237,7 +279,7 @@ class GameWorker::Runtime {
   // 在分片 index 的线程上绑定所属 Space，返回持有该分片状态的步进回调。
   ShardStep initializeScene(unsigned index,
                             const SimulationFactory& create_simulation,
-                            lua_State* vm) {
+                            lua_State* vm, bool standby) {
     // 所有在本轮装配的 Space 从同一时刻计时，scene 最终由步进回调持有。
     auto scene = std::make_shared<SceneShard>(
         [this](SpaceChannel& channel, Work work, TimePoint now) {
@@ -263,7 +305,7 @@ class GameWorker::Runtime {
     // 烘焙资源全部就绪后再设置该分片的首个截止时间，启动 I/O 不产生追帧债务。
     const auto now = Clock::now();
     for (auto& [channel, simulation] : prepared) {
-      scene->addSpace(*channel, now, std::move(simulation));
+      scene->addSpace(*channel, now, std::move(simulation), standby);
     }
 
     return [scene = std::move(scene)](TimePoint now) mutable {
@@ -275,6 +317,7 @@ class GameWorker::Runtime {
   // 启动失败，已启动的线程也先退出，最后才释放被它们借用的通道。
   std::map<SpaceId, std::unique_ptr<SpaceChannel>> m_channels;
   std::unique_ptr<ComputePool> m_compute;  // 为各 Scene 分片服务的计算池。
+  std::vector<std::unique_ptr<PlayerQueue>> m_players;  // 配置启用的会话分片邮箱。
 
   std::mutex m_failureMutex;     // 串行化多个分片对运行异常的写入。
   std::exception_ptr m_failure;  // 分片记录的异常，等待线程结束后由 stop 报告。
@@ -284,18 +327,68 @@ class GameWorker::Runtime {
 };
 
 GameWorker::GameWorker(const Config& config,
-                       SimulationFactory create_simulation)
-    : m_runtime(std::make_unique<Runtime>(config, create_simulation)) {}
+                       SimulationFactory create_simulation, bool standby)
+    : m_runtime(std::make_unique<Runtime>(config, create_simulation, standby)) {
+}
 
 GameWorker::~GameWorker() = default;
 
-std::optional<Snapshot> GameWorker::snapshot(SpaceId space_id) const {
-  return m_runtime->snapshot(space_id);
+std::optional<Snapshot> GameWorker::snapshot(SpaceId space_id, Id epoch) const {
+  return m_runtime->snapshot(space_id, epoch);
 }
 
 std::optional<ObserverView> GameWorker::observe(SpaceId space_id,
-                                                EntityBinding binding) const {
-  return m_runtime->observe(space_id, binding);
+                                                EntityBinding binding,
+                                                Id epoch) const {
+  return m_runtime->observe(space_id, binding, epoch);
+}
+
+Id GameWorker::ownerEpoch(SpaceId space_id) const {
+  return m_runtime->ownerEpoch(space_id);
+}
+
+AdmissionOutcome GameWorker::enterPlayer(
+    AdmissionRequest request, std::shared_ptr<const PlayerOperation> operation,
+    TimePoint deadline) {
+  return m_runtime->enterPlayer(std::move(request), std::move(operation),
+                                deadline);
+}
+
+SpaceCommandResult GameWorker::manageSpace(SpaceId space_id,
+                                           SpaceCommand command) {
+  auto request = std::make_shared<SpaceManagement>();
+  if (command.m_action == SpaceAction::Restore) {
+    auto image = std::make_shared<checkpoint::SpaceImage>();
+    if (command.m_checkpoint.empty() ||
+        !image->ParseFromString(command.m_checkpoint)) {
+      return {.m_error = "invalid checkpoint encoding"};
+    }
+    request->m_bytes = image->SpaceUsedLong();
+    request->m_image = std::move(image);
+    std::string{}.swap(command.m_checkpoint);
+  } else if (!command.m_checkpoint.empty()) {
+    return {.m_error = "unexpected checkpoint"};
+  }
+  request->m_bytes += sizeof(SpaceManagement);
+  if (command.m_rules) {
+    request->m_bytes += command.m_rules->m_source.capacity();
+  }
+  request->m_command = std::move(command);
+  auto done = request->m_reply.get_future();
+  const auto admission = m_runtime->post(space_id, 0, request, {});
+  if (admission != Admission::Accepted) {
+    return {.m_error = Name(admission)};
+  }
+  if (done.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+    return {.m_error = "unknown"};
+  }
+  auto result = done.get();
+  if (result.m_ok && request->m_image &&
+      (request->m_command.m_action == SpaceAction::Checkpoint ||
+       request->m_command.m_action == SpaceAction::Freeze)) {
+    result.m_checkpoint = request->m_image->SerializeAsString();
+  }
+  return result;
 }
 
 void GameWorker::stop() {
@@ -303,12 +396,20 @@ void GameWorker::stop() {
 }
 
 Admission GameWorker::bindEntity(SpaceId space_id, BindEntity request) {
+  const Id epoch = ownerEpoch(space_id);
+  if (!epoch || (request.m_ownerEpoch && *request.m_ownerEpoch != epoch)) {
+    return Admission::UnknownSpace;
+  }
+  request.m_ownerEpoch = epoch;
   const auto source = request.m_binding.m_entity;
   return m_runtime->post(space_id, source, std::move(request), {});
 }
 
 Admission GameWorker::postInput(SpaceId space_id, ControlInput input,
                                 std::string trace, InputReply reply) {
+  if (!input.m_ownerEpoch || input.m_ownerEpoch != ownerEpoch(space_id)) {
+    return Admission::UnknownSpace;
+  }
   const auto source = input.m_binding.m_entity;
   return m_runtime->post(space_id, source, std::move(input), std::move(trace),
                          std::move(reply));

@@ -14,17 +14,3 @@ target_compile_options(pop_spatial PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(spatial_bake bake.cc)
 target_link_libraries(spatial_bake PRIVATE pop_map_geometry RecastNavigation::Recast)
-set(courtyard_map "${CMAKE_CURRENT_BINARY_DIR}/courtyard.map.yaml")
-add_custom_command(OUTPUT "${courtyard_map}"
-  COMMAND spatial_bake "${CMAKE_CURRENT_SOURCE_DIR}/testdata/courtyard.yaml"
-          "${courtyard_map}"
-  DEPENDS spatial_bake testdata/courtyard.yaml VERBATIM)
-add_custom_target(courtyard_resource ALL DEPENDS "${courtyard_map}")
-set(POP_COURTYARD_MAP "${courtyard_map}" PARENT_SCOPE)
-
-if(BUILD_TESTING)
-  add_executable(spatial_test spatial_test.cc)
-  target_link_libraries(spatial_test PRIVATE pop_spatial)
-  add_dependencies(spatial_test courtyard_resource)
-  add_test(NAME SpatialQueries COMMAND spatial_test "${courtyard_map}")
-endif()

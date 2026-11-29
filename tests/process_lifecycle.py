@@ -110,12 +110,13 @@ def check_lifecycle(commands, expect_ticks):
 
 
 def run_processes(binaries, configs):
-    """启动交付配置中的四个角色，检查空场运行与有序退出。"""
+    """用验收配置放置两个空场，连同其余三个角色检查运行与有序退出。"""
     roles = ("gateway", "game_worker", "platform", "control")
     commands = {
         role: [binaries / role, "--config", configs / f"{role}.yaml"]
         for role in roles
     }
+    commands["game_worker"][-1] = Path(__file__).parent / "fixtures/runtime/two_spaces.yaml"
     check_lifecycle(commands, expect_ticks=True)
 
 
@@ -139,15 +140,12 @@ def worker_config(spaces):
     }
 
 
-def unassigned_worker(binaries, _configs):
-    """通过配置入口启动没有分配任何 Space 的 Worker，核对就绪和停机。"""
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "standby.yaml"
-        path.write_text(json.dumps(worker_config([])))
-        check_lifecycle(
-            {"game_worker": [binaries / "game_worker", "--config", path]},
-            expect_ticks=False,
-        )
+def unassigned_worker(binaries, configs):
+    """通过默认配置启动尚未分配 Space 的 Worker，核对就绪和停机。"""
+    check_lifecycle(
+        {"game_worker": [binaries / "game_worker", "--config", configs / "game_worker.yaml"]},
+        expect_ticks=False,
+    )
 
 
 def invalid_configs(binaries, _configs):

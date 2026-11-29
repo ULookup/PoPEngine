@@ -29,6 +29,9 @@ void Check(bool condition, const char* message) {
 // 捕获实际编码的帧。首批占住发送线程，下一窗口由用例显式开放。
 class BatchSink final : public TlsClient {
  public:
+  // 内存接收器装配后即可接收批次。
+  bool waitReady(TimePoint) override { return true; }
+
   // 暂停第一个批次；模拟 Space 51 满载，以及 Space 52 在转交时失去结果。
   SendStatus send(WireBytes bytes, std::optional<Id>) override {
     const auto envelope = DecodeFrame(bytes);

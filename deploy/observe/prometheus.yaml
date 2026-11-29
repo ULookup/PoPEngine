@@ -1,0 +1,6 @@
+# 每五秒采集协调器与两个 Worker 的私网指标端点。
+global: {scrape_interval: 5s}
+scrape_configs:
+  - job_name: popengine
+    static_configs:
+      - targets: ["control:9464", "worker-a:9464", "worker-b:9464"]

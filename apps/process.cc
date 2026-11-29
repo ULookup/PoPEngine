@@ -14,6 +14,14 @@
 #include <variant>
 #include <vector>
 
+#ifdef POP_BUILD_CLUSTER
+#include "engine/cluster/worker_admin.h"
+#endif
+#ifdef POP_BUILD_SESSIONS
+#include "engine/session/endpoints.h"
+#include "services/auth/auth_backend.h"
+#include "services/auth/auth_http.h"
+#endif
 #include "engine/core/config.h"
 #include "engine/core/log.h"
 #include "engine/net/control_endpoints.h"
@@ -75,20 +83,69 @@ int RunProcess(Role role, int argc, char** argv) {
     logging_ready = true;
 
     std::unique_ptr<GameWorker> worker;
+    std::unique_ptr<NetworkListener> admin;
     if (role == Role::GameWorker) {
-      worker = std::make_unique<GameWorker>(config);
+      if (config.m_cluster) {
+#ifdef POP_BUILD_CLUSTER
+        LOG_INFO("event=worker_warming artifact={}",
+                 config.m_cluster->m_artifact);
+        worker =
+            std::make_unique<GameWorker>(config, SimulationFactory{}, true);
+        admin = StartWorkerAdmin(config, instance, *worker);
+#else
+        throw std::runtime_error("cluster config requires POP_BUILD_CLUSTER");
+#endif
+      } else {
+        worker = std::make_unique<GameWorker>(config);
+      }
     }
 
     const auto& network = config.m_network;
+    std::shared_ptr<GatewaySessionService> sessions;
+    std::vector<std::unique_ptr<NetworkListener>> session_listeners;
+#ifdef POP_BUILD_SESSIONS
+    std::shared_ptr<AuthBackend> auth;
+    if (config.m_sessions) {
+      const auto& settings = *config.m_sessions;
+      switch (role) {
+        case Role::Platform:
+          auth = std::make_shared<AuthBackend>();
+          session_listeners.push_back(
+              ListenAuth(settings, network.m_limits, auth));
+          break;
+        case Role::Gateway:
+          sessions = CreateGatewaySessions(settings);
+          break;
+        case Role::Control:
+          session_listeners.push_back(
+              ListenAdmissionControl(settings, network.m_limits, instance));
+          break;
+        case Role::GameWorker:
+          session_listeners.push_back(
+              ListenScene(settings, network.m_limits, instance, *worker));
+          session_listeners.push_back(
+              ListenPlayer(settings, network.m_limits, *worker));
+          break;
+      }
+    }
+#else
+    if (config.m_sessions)
+      throw std::runtime_error("sessions requires POP_BUILD_SESSIONS");
+#endif
     const auto& service_config = network.m_service;
     std::unique_ptr<NetworkListener> listener;
     if (const auto* gateway = std::get_if<GatewayNetwork>(&service_config)) {
-      listener = StartRealtimeGateway(*gateway, network.m_limits);
+      listener = StartRealtimeGateway(*gateway, network.m_limits, sessions);
     } else if (const auto* scene = std::get_if<SceneNetwork>(&service_config)) {
-      listener = StartSceneIngress(*scene, network.m_limits, instance, *worker);
+      listener = StartSceneIngress(*scene, network.m_limits, instance, *worker,
+                                   config.m_cluster.has_value());
     } else if (const auto* platform =
                    std::get_if<PlatformNetwork>(&service_config)) {
+#ifdef POP_BUILD_SESSIONS
+      listener = StartPlatformHealth(platform->m_http, network.m_limits, auth);
+#else
       listener = StartPlatformHealth(platform->m_http, network.m_limits);
+#endif
     } else if (const auto* control =
                    std::get_if<ControlNetwork>(&service_config)) {
       listener =
@@ -106,6 +163,8 @@ int RunProcess(Role role, int argc, char** argv) {
     }
 
     listener.reset();
+    session_listeners.clear();
+    admin.reset();
     if (worker) {
       worker->stop();
     }

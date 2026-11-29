@@ -21,6 +21,11 @@ find_package(MsQuic REQUIRED)
 find_package(Protobuf REQUIRED)
 add_executable(pop_protoc ALIAS protobuf::protoc)
 add_library(pop_protobuf ALIAS protobuf::libprotobuf)
+option(POP_BUILD_SESSIONS "构建正式登录、角色会话和席位服务" OFF)
+option(POP_BUILD_CLUSTER "构建集群协调、存储和 Worker 管理端点" OFF)
+if(POP_BUILD_SESSIONS)
+  set(POP_BUILD_CLUSTER ON)
+endif()
 include(cmake/ControlEndpoints.cmake)
 
 set(realtime_proto "${PROJECT_SOURCE_DIR}/proto/realtime.proto")
@@ -33,6 +38,7 @@ add_custom_command(
   VERBATIM)
 
 add_subdirectory(engine/spatial)
+add_subdirectory(services/auth)
 
 add_library(pop_runtime
   engine/core/config.cc
@@ -42,11 +48,13 @@ add_library(pop_runtime
   engine/script/lua_vm.cc
   engine/scene/map_simulation.cc
   engine/scene/scene_shard.cc
+  services/admission/player_queue.cc
   services/game_worker.cc)
 target_include_directories(pop_runtime PUBLIC ${PROJECT_SOURCE_DIR} PRIVATE ${LUA_INCLUDE_DIR})
 target_link_libraries(pop_runtime PUBLIC Threads::Threads spdlog::spdlog
   PRIVATE pop_spatial yaml-cpp::yaml-cpp ${LUA_LIBRARIES})
 add_subdirectory(engine/script)
+add_subdirectory(engine/scene)
 target_compile_options(pop_runtime PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pop_net
@@ -59,6 +67,8 @@ add_library(pop_net
   engine/net/input_forwarder.cc
   engine/net/observer_replication.cc
   engine/net/state_channel.cc
+  engine/net/gateway_admission.cc
+  engine/net/gateway_worker_link.cc
   engine/net/realtime_gateway.cc
   "${CMAKE_CURRENT_BINARY_DIR}/realtime.pb.cc")
 target_include_directories(pop_net PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -69,27 +79,36 @@ target_compile_options(pop_net PRIVATE -Wall -Wextra -Wpedantic)
 add_library(pop_apps apps/process.cc)
 target_link_libraries(pop_apps PUBLIC pop_net pop_control_endpoints)
 
+if(POP_BUILD_CLUSTER)
+  add_subdirectory(engine/cluster)
+  add_subdirectory(tools/cluster)
+  target_compile_definitions(pop_apps PRIVATE POP_BUILD_CLUSTER)
+  target_link_libraries(pop_apps PRIVATE pop_worker_admin)
+endif()
+
+if(POP_BUILD_SESSIONS)
+  target_compile_definitions(pop_control_endpoints PRIVATE POP_BUILD_SESSIONS)
+  target_link_libraries(pop_control_endpoints PRIVATE pop_auth_backend)
+  add_subdirectory(services/admission)
+  add_subdirectory(engine/session)
+  target_compile_definitions(pop_apps PRIVATE POP_BUILD_SESSIONS)
+  target_link_libraries(pop_apps PRIVATE pop_sessions pop_auth_backend)
+endif()
+
 foreach(role IN ITEMS gateway game_worker platform control)
   add_executable(${role} apps/${role}/main.cc)
   target_link_libraries(${role} PRIVATE pop_apps)
 endforeach()
 
-configure_file(configs/courtyard_worker.yaml.in
-  "${PROJECT_BINARY_DIR}/courtyard_worker.yaml" @ONLY)
-add_dependencies(game_worker courtyard_resource)
-
-option(POP_BUILD_DATA "构建阶段三持久化、可靠消息与缓存模块" OFF)
-if(POP_BUILD_DATA)
-  add_subdirectory(storage)
-  add_subdirectory(messaging)
-  add_subdirectory(engine/cache)
-  if(BUILD_TESTING)
-    add_executable(data_driver tests/data_driver.cc tests/data_messaging_edges.cc)
-    target_link_libraries(data_driver PRIVATE pop_runtime pop_cache pop_messaging)
-    add_test(NAME DataRecovery COMMAND Python3::Interpreter -B
-      "${PROJECT_SOURCE_DIR}/tests/data_recovery.py" $<TARGET_FILE:data_driver>)
-    set_tests_properties(DataRecovery PROPERTIES TIMEOUT 240)
-  endif()
+option(POP_BUILD_DATA "构建 DataRecovery 的阶段三隔离数据夹具" OFF)
+if(BUILD_TESTING AND POP_BUILD_DATA)
+  add_subdirectory(tests/fixtures/phase3)
+  add_executable(data_driver tests/data_driver.cc tests/data_messaging_edges.cc)
+  target_link_libraries(data_driver PRIVATE pop_runtime
+    pop_phase3_cache pop_phase3_messaging)
+  add_test(NAME DataRecovery COMMAND Python3::Interpreter -B
+    "${PROJECT_SOURCE_DIR}/tests/data_recovery.py" $<TARGET_FILE:data_driver>)
+  set_tests_properties(DataRecovery PROPERTIES TIMEOUT 240)
 endif()
 
 if(BUILD_TESTING)
@@ -113,11 +132,19 @@ if(BUILD_TESTING)
     $<TARGET_FILE:game_worker> $<TARGET_FILE:gateway>
     $<TARGET_FILE:pop_protoc> $<TARGET_FILE:quic_driver>)
   set_tests_properties(SceneReplication PROPERTIES TIMEOUT 45)
-  add_executable(map_commit_test tests/map_commit_test.cc)
-  target_link_libraries(map_commit_test PRIVATE pop_runtime)
-  add_dependencies(map_commit_test courtyard_resource)
-  add_test(NAME SceneMapCommit COMMAND map_commit_test
-    "${PROJECT_BINARY_DIR}/courtyard_worker.yaml")
+  include(tests/scene.cmake)
+  if(POP_BUILD_SESSIONS)
+    add_test(NAME SessionAdmission COMMAND Python3::Interpreter -B
+      "${PROJECT_SOURCE_DIR}/tests/session_admission.py"
+      $<TARGET_FILE_DIR:game_worker> $<TARGET_FILE:pop_protoc> "${POP_NGINX_EXECUTABLE}")
+    set_tests_properties(SessionAdmission PROPERTIES TIMEOUT 240)
+  endif()
+  if(POP_BUILD_CLUSTER)
+    add_test(NAME ClusterHandoff COMMAND Python3::Interpreter -B
+      "${PROJECT_SOURCE_DIR}/tests/cluster_handoff.py"
+      $<TARGET_FILE_DIR:game_worker> $<TARGET_FILE:pop_protoc>)
+    set_tests_properties(ClusterHandoff PROPERTIES TIMEOUT 240)
+  endif()
   add_executable(runtime_test tests/runtime_test.cc)
   target_link_libraries(runtime_test PRIVATE pop_runtime)
   foreach(scenario IN ITEMS TwoSpaces WorkResults MailboxLimits WorkerIngress)

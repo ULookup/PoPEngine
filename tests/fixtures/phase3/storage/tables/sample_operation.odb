@@ -1,0 +1,8 @@
+// 将持久业务操作的成员映射到已发布的 sample_operation 表和列。
+#pragma db object(pop::SampleOperation) table("sample_operation")
+#pragma db member(pop::SampleOperation::m_operationId) id column("operation_id")
+#pragma db member(pop::SampleOperation::m_aggregateId) column("aggregate_id")
+#pragma db member(pop::SampleOperation::m_delta) column("delta")
+#pragma db member(pop::SampleOperation::m_version) column("version")
+#pragma db member(pop::SampleOperation::m_value) column("value")
+#pragma db member(pop::SampleOperation::m_committedAtMs) column("committed_at_ms")

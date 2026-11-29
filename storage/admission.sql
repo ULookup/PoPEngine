@@ -1,0 +1,173 @@
+-- 在已有控制守卫的世界分片安装游戏方的准入配置、角色席位和幂等预约过程。
+CREATE TABLE IF NOT EXISTS admission_space (
+  space_id BIGINT UNSIGNED PRIMARY KEY,
+  seat_limit BIGINT UNSIGNED NOT NULL,
+  spawn_x FLOAT NOT NULL,
+  spawn_y FLOAT NOT NULL,
+  spawn_z FLOAT NOT NULL,
+  require_grant BOOLEAN NOT NULL DEFAULT FALSE
+) ENGINE=InnoDB;
+
+-- 只有游戏配置为需授权的 Space 才读取此表。游戏使用自己的规则决定授权。
+CREATE TABLE IF NOT EXISTS admission_grant (
+  space_id BIGINT UNSIGNED NOT NULL,
+  character_id BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY(space_id,character_id),
+  FOREIGN KEY(space_id) REFERENCES admission_space(space_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS admission_seat (
+  character_id BIGINT UNSIGNED PRIMARY KEY,
+  space_id BIGINT UNSIGNED NOT NULL,
+  account_id BIGINT UNSIGNED NOT NULL,
+  request_id BIGINT UNSIGNED NOT NULL,
+  session_epoch BIGINT UNSIGNED NOT NULL,
+  connection_id CHAR(32) NOT NULL,
+  has_avatar BOOLEAN NOT NULL DEFAULT FALSE,
+  state ENUM('RESERVED','ACTIVE','CANCELLED') NOT NULL,
+  reason VARCHAR(96) NOT NULL DEFAULT '',
+  worker_instance_id VARCHAR(96) NOT NULL,
+  owner_epoch BIGINT UNSIGNED NOT NULL,
+  spawn_x FLOAT NOT NULL,
+  spawn_y FLOAT NOT NULL,
+  spawn_z FLOAT NOT NULL,
+  published_tick BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  INDEX(space_id,state)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin;
+
+DELIMITER //
+CREATE PROCEDURE IF NOT EXISTS pop_world_admission(
+  IN op VARCHAR(12), IN caller VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin,
+  IN acct BIGINT UNSIGNED, IN who BIGINT UNSIGNED, IN target BIGINT UNSIGNED,
+  IN rid BIGINT UNSIGNED, IN conn CHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
+  IN epoch_value BIGINT UNSIGNED, IN asked_instance VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin,
+  IN asked_owner BIGINT UNSIGNED, IN ack_tick BIGINT UNSIGNED,
+  IN candidate BIGINT UNSIGNED, IN expected_term BIGINT UNSIGNED)
+SQL SECURITY INVOKER
+proc: BEGIN
+  DECLARE holder, current_worker, last_id, pending_id, saved_worker
+    VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin;
+  DECLARE expiry DATETIME(6);
+  DECLARE db_candidate, db_term, current_epoch, capacity, previous_space, previous_epoch, previous_id,
+          previous_account, previous_owner, confirmed_tick BIGINT UNSIGNED;
+  DECLARE previous_conn CHAR(32) CHARACTER SET ascii COLLATE ascii_bin;
+  DECLARE previous_state VARCHAR(12);
+  DECLARE previous_reason VARCHAR(96);
+  DECLARE occupied, needs_grant, route_ready BOOLEAN;
+  DECLARE x,y,z FLOAT;
+  DECLARE result_code VARCHAR(12) DEFAULT 'ready';
+  DECLARE result_reason VARCHAR(96) DEFAULT '';
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
+  START TRANSACTION;
+  work: BEGIN
+    -- 控制持有者和承载行先于席位加锁。席位容量按目标 Space 串行统计。
+    SELECT holder_instance_id,expires_at,candidate_revision,control_term
+      INTO holder,expiry,db_candidate,db_term FROM control_guard
+      WHERE shard_id=1 FOR SHARE;
+    SELECT worker_instance_id,owner_epoch,last_transfer,pending_transfer
+      INTO current_worker,current_epoch,last_id,pending_id FROM space_guard
+      WHERE space_id=target FOR UPDATE;
+    SELECT seat_limit,spawn_x,spawn_y,spawn_z,require_grant INTO capacity,x,y,z,needs_grant
+      FROM admission_space WHERE space_id=target FOR SHARE;
+    SELECT space_id,session_epoch,request_id,account_id,connection_id,state,has_avatar,
+           worker_instance_id,owner_epoch,published_tick,reason INTO previous_space,previous_epoch,
+           previous_id,previous_account,previous_conn,previous_state,occupied,
+           saved_worker,previous_owner,confirmed_tick,previous_reason
+      FROM admission_seat WHERE character_id=who FOR UPDATE;
+    IF NOT(holder <=> caller) OR NOT(db_term <=> expected_term) OR
+       NOT(db_candidate <=> candidate) OR NOT(candidate>0 AND expected_term>0) OR
+       expiry IS NULL OR expiry<=SYSDATE(6) THEN
+      SET result_code='retry',result_reason='control_fenced'; LEAVE work;
+    END IF;
+    SET route_ready=NOT(current_worker IS NULL OR pending_id IS NOT NULL OR
+       (current_epoch<>1 AND last_id IS NULL) OR
+       (last_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM space_transfer
+         WHERE transfer_id=last_id AND state='ACTIVATED' AND space_id=target
+           AND new_epoch=current_epoch AND target_instance=current_worker)));
+    IF previous_epoch>epoch_value OR
+       (epoch_value=previous_epoch AND (previous_id<>rid OR previous_conn<>conn
+          OR previous_space<>target OR previous_account<>acct)) THEN
+      SET result_code='rejected',result_reason='session_superseded'; LEAVE work;
+    END IF;
+    IF op='reserve' THEN
+      IF previous_epoch=epoch_value THEN
+        IF previous_state='CANCELLED' THEN
+          SET result_code='rejected',result_reason=previous_reason; LEAVE work;
+        END IF;
+        IF NOT route_ready THEN
+          SET result_code='retry',result_reason='space_unavailable'; LEAVE work;
+        END IF;
+        -- 同一席位重查采用当前已激活的 Worker，出生点使用首次预约值。
+        SELECT spawn_x,spawn_y,spawn_z INTO x,y,z FROM admission_seat WHERE character_id=who;
+        IF saved_worker<>current_worker OR previous_owner<>current_epoch THEN
+          SET confirmed_tick=0;
+          UPDATE admission_seat SET worker_instance_id=current_worker,
+            owner_epoch=current_epoch,published_tick=0 WHERE character_id=who;
+        END IF;
+      ELSE
+        IF previous_space<>target AND (occupied OR previous_state='RESERVED') THEN
+          SET result_code='rejected',result_reason='already_in_other_space'; LEAVE work;
+        END IF;
+        IF IFNULL(occupied,FALSE) THEN
+          -- 已占用的席位允许重绑；地图的准入设置仅约束第一次占位。
+          SELECT spawn_x,spawn_y,spawn_z INTO x,y,z
+            FROM admission_seat WHERE character_id=who;
+        ELSEIF capacity IS NULL THEN
+          SET result_code='rejected',result_reason='space_not_admitted';
+        ELSEIF needs_grant AND NOT EXISTS(SELECT 1 FROM admission_grant
+          WHERE space_id=target AND character_id=who FOR SHARE) THEN
+          SET result_code='rejected',result_reason='space_grant_required';
+        ELSEIF
+           (SELECT COUNT(*) FROM admission_seat WHERE space_id=target
+            AND (has_avatar OR state='RESERVED'))>=capacity THEN
+          SET result_code='rejected',result_reason='space_full';
+        END IF;
+        IF result_code='ready' AND NOT route_ready THEN
+          SET result_code='retry',result_reason='space_unavailable'; LEAVE work;
+        END IF;
+        SET confirmed_tick=0;
+        INSERT INTO admission_seat(character_id,space_id,account_id,request_id,session_epoch,
+          connection_id,state,reason,worker_instance_id,owner_epoch,spawn_x,spawn_y,spawn_z)
+          VALUES(who,target,acct,rid,epoch_value,conn,IF(result_code='ready','RESERVED','CANCELLED'),
+            result_reason,IFNULL(current_worker,''),IFNULL(current_epoch,0),IFNULL(x,0),IFNULL(y,0),IFNULL(z,0))
+          ON DUPLICATE KEY UPDATE space_id=target,account_id=acct,request_id=rid,
+            session_epoch=epoch_value,connection_id=conn,
+            state=IF(result_code='ready','RESERVED','CANCELLED'),reason=result_reason,
+            worker_instance_id=IFNULL(current_worker,''),owner_epoch=IFNULL(current_epoch,0),
+            spawn_x=IFNULL(x,0),spawn_y=IFNULL(y,0),spawn_z=IFNULL(z,0),published_tick=0;
+      END IF;
+    ELSE
+      IF NOT route_ready THEN
+        SET result_code='retry',result_reason='space_unavailable'; LEAVE work;
+      END IF;
+      IF previous_epoch IS NULL OR previous_epoch<>epoch_value THEN
+        SET result_code='rejected',result_reason='unknown_reservation'; LEAVE work;
+      END IF;
+      IF current_worker<>asked_instance OR current_epoch<>asked_owner OR
+         saved_worker<>current_worker OR previous_owner<>current_epoch THEN
+        SET result_code='retry',result_reason='owner_changed'; LEAVE work;
+      END IF;
+      SELECT spawn_x,spawn_y,spawn_z INTO x,y,z FROM admission_seat WHERE character_id=who;
+      IF op='cancel' THEN
+        IF previous_state='ACTIVE' THEN
+          SET result_code='retry',result_reason='query_active_session'; LEAVE work;
+        END IF;
+        -- 重连被拒绝时保留原 Avatar 的席位，首次入场拒绝后归还容量。
+        UPDATE admission_seat SET state='CANCELLED',reason='reservation_cancelled' WHERE character_id=who;
+      ELSEIF op='finish' AND ack_tick>0 THEN
+        IF previous_state='CANCELLED' THEN
+          SET result_code='rejected',result_reason=previous_reason; LEAVE work;
+        END IF;
+        IF confirmed_tick=0 THEN SET confirmed_tick=ack_tick; END IF;
+        UPDATE admission_seat SET state='ACTIVE',has_avatar=TRUE,published_tick=confirmed_tick
+          WHERE character_id=who;
+      ELSE
+        SET result_code='rejected',result_reason='invalid_completion'; LEAVE work;
+      END IF;
+    END IF;
+  END;
+  COMMIT;
+  SELECT JSON_OBJECT('code',result_code,'reason',result_reason,'instance',current_worker,
+    'owner',current_epoch,'x',x,'y',y,'z',z,'tick',IFNULL(confirmed_tick,0));
+END//
+DELIMITER ;

@@ -48,8 +48,8 @@ wire::InputStatus Refusal(Admission admission) {
 }
 
 // 将消息中的截止时间转换为本机单调时刻，然后通过正式入口投递。
-void PostInput(GameWorker& worker, SpaceId space, const wire::RoutedInput& item,
-               const SendFrame& send) {
+void PostInput(GameWorker& worker, SpaceId space, Id epoch,
+               const wire::RoutedInput& item, const SendFrame& send) {
   const auto request = item.request_id();
   const auto sequence = item.input_seq();
   const EntityBinding binding{
@@ -79,6 +79,7 @@ void PostInput(GameWorker& worker, SpaceId space, const wire::RoutedInput& item,
       .m_seq = sequence,
       .m_state = std::move(state),
       .m_validUntil = local_now + remaining,
+      .m_ownerEpoch = epoch,
   };
   const auto admission = worker.postInput(
       space, std::move(input), std::to_string(request),
@@ -94,8 +95,12 @@ void PostInput(GameWorker& worker, SpaceId space, const wire::RoutedInput& item,
 std::unique_ptr<NetworkListener> StartSceneIngress(const SceneNetwork& config,
                                                    NetLimits limits,
                                                    const std::string& instance,
-                                                   GameWorker& worker) {
-  if (config.m_fixture) {
+                                                   GameWorker& worker,
+                                                   bool standby) {
+  if (config.m_fixture && !worker.snapshot(config.m_fixture->m_space)) {
+    throw std::runtime_error("unknown fixture Space");
+  }
+  if (config.m_fixture && !standby) {
     BindEntity request{config.m_fixture->m_binding, {}};
     auto ready = request.m_reply.get_future();
     if (worker.bindEntity(config.m_fixture->m_space, std::move(request)) !=
@@ -132,11 +137,14 @@ std::unique_ptr<NetworkListener> StartSceneIngress(const SceneNetwork& config,
         }
         for (const auto& item : batch.inputs()) {
           if (batch.worker_instance_id() != instance ||
-              batch.space_owner_epoch() != INITIAL_SPACE_OWNER_EPOCH) {
+              !batch.space_owner_epoch() ||
+              batch.space_owner_epoch() !=
+                  worker.ownerEpoch(batch.space_id())) {
             ReplyToInput(send, item.request_id(), item.input_seq(),
                          batch.space_id(), 0, wire::STALE_ROUTE);
           } else {
-            PostInput(worker, batch.space_id(), item, send);
+            PostInput(worker, batch.space_id(), batch.space_owner_epoch(), item,
+                      send);
           }
         }
       });

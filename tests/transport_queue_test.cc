@@ -1,4 +1,4 @@
-// 验证一条慢 TLS 连接合并待发位姿并向可靠生产者背压，另一连接可继续写。
+// 验证可靠帧分段交付、慢连接发送背压与独立连接的可用性。
 #include <array>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
@@ -7,11 +7,14 @@
 #include <exception>
 #include <future>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "engine/net/send_queue.h"
+#include "engine/net/stream_frame_reader.h"
 #include "engine/net/tls_transport.h"
 
 namespace pop {
@@ -27,6 +30,33 @@ void Check(bool ok, const char* reason) {
   if (!ok) {
     throw std::runtime_error(reason);
   }
+}
+
+// 前缀和正文分次到达时只交付完整帧，同一批的下一条帧保留原顺序。
+void StreamBoundaries() {
+  StreamFrameReader reader;
+  std::vector<WireBytes> frames;
+  const auto collect = [&](WireBytes frame) {
+    frames.push_back(std::move(frame));
+  };
+  const WireBytes wire{0, 0, 0, 2, 11, 12, 0, 0, 0, 1, 13};
+  auto bytes = std::span(wire);
+  reader.read(bytes.first(2), collect);
+  reader.read(bytes.subspan(2, 3), collect);
+  Check(frames.empty() && reader.incomplete(), "delivered a partial frame");
+  reader.read(bytes.subspan(5), collect);
+  Check(
+      frames == std::vector<WireBytes>{{11, 12}, {13}} && !reader.incomplete(),
+      "fragmented or coalesced stream frames changed order");
+
+  const WireBytes oversized{0, 1, 0, 1};
+  bool rejected = false;
+  try {
+    reader.read(oversized, collect);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  Check(rejected && frames.size() == 2, "accepted stream frame over 64 KiB");
 }
 
 // 由测试显式完成在途写，确定性地控制慢连接何时释放预算。
@@ -170,6 +200,7 @@ int main(int argc, char** argv) {
   try {
     if (argc == 1) {
       pop::SlowWriter();
+      pop::StreamBoundaries();
     } else if (argc == 6) {
       const auto port = static_cast<std::uint16_t>(std::stoul(argv[1]));
       const pop::TlsFiles server{"", argv[2], argv[3], ""};

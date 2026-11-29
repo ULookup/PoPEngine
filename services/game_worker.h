@@ -9,7 +9,9 @@
 #include "engine/core/config.h"
 #include "engine/runtime/mailbox.h"
 #include "engine/scene/observer_view.h"
+#include "engine/scene/space_command.h"
 #include "engine/scene/space_simulation.h"
+#include "services/admission/admission.h"
 
 namespace pop {
 
@@ -18,24 +20,36 @@ class GameWorker {
  public:
   // 按 config 创建通道、计算池和分片，在各分片上装配可选的模拟模块。
   explicit GameWorker(const Config& config,
-                      SimulationFactory create_simulation = {});
+                      SimulationFactory create_simulation = {},
+                      bool standby = false);
 
   // 释放 Worker 的运行资源，回收尚在运行的线程。
   ~GameWorker();
 
-  // 可信控制方向目标 Space 安装绑定。成功入队后从请求回执取得终态。
+  // 安装可信绑定，核对请求指定的 Space 代次。成功回执后可读该步观察帧。
   Admission bindEntity(SpaceId space_id, BindEntity request);
+
+  // RPC 线程将请求送入角色所属的有界 Player 分片，最多等待到单调时钟截止。
+  AdmissionOutcome enterPlayer(AdmissionRequest request,
+                               std::shared_ptr<const PlayerOperation> operation,
+                               TimePoint deadline);
 
   // 按目标 Space 投递完整输入，保留调用方的有效期与可选跟踪标识。
   Admission postInput(SpaceId space_id, ControlInput input,
                       std::string trace = {}, InputReply reply = {});
 
+  // 在所属分片的安全点执行已授权命令。二进制编解码留在调用线程。
+  SpaceCommandResult manageSpace(SpaceId space_id, SpaceCommand command);
+
+  // 返回本机活动的承载代次，未知、预热或冻结时为零。
+  Id ownerEpoch(SpaceId space_id) const;
+
   // 复制目标 Space 最近一次发布的整步统计，未知 Space 返回空值。
-  std::optional<Snapshot> snapshot(SpaceId space_id) const;
+  std::optional<Snapshot> snapshot(SpaceId space_id, Id epoch = 0) const;
 
   // 按可信观察者绑定读取该场最近发布的可见集合，未知或失效返回空值。
-  std::optional<ObserverView> observe(SpaceId space_id,
-                                      EntityBinding binding) const;
+  std::optional<ObserverView> observe(SpaceId space_id, EntityBinding binding,
+                                      Id epoch = 0) const;
 
   // 停止处理新工作并回收线程，分片的运行异常在此报告给调用方。
   void stop();

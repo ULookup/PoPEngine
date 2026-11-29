@@ -1,4 +1,4 @@
-// MsQuic 回调将完整输入数据报交给 Gateway；每连接独立限制在途和待发字节。
+// MsQuic 回调将可靠流帧和完整数据报交给 Gateway；每连接独立限制在途和待发字节。
 #include "engine/net/quic_transport.h"
 
 #include <msquic.h>
@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "engine/net/quic_context.h"
+#include "engine/net/stream_frame_reader.h"
 
 namespace pop {
 namespace {
@@ -34,7 +35,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
  public:
   // 借用所属注册的 API 和接收入口，连接预算在终止回调时归还。
   Peer(const QUIC_API_TABLE* api, HQUIC connection, const NetLimits& limits,
-       const ReceiveFrame& receive, std::atomic_size_t& active)
+       const ReceiveQuicFrame& receive, std::atomic_size_t& active)
       : m_api(api),
         m_connection(connection),
         m_limits(limits),
@@ -115,12 +116,21 @@ class Peer : public std::enable_shared_from_this<Peer> {
           abortConnection();
           break;
         }
-        m_receive(
-            WireBytes(buffer.Buffer, buffer.Buffer + buffer.Length),
-            [peer = weak_from_this()](WireBytes bytes, std::optional<Id> key) {
-              auto self = peer.lock();
-              return self ? self->send(bytes, key) : SendStatus::Closed;
-            });
+        deliver(WireBytes(buffer.Buffer, buffer.Buffer + buffer.Length),
+                QuicChannel::Datagram);
+        break;
+      }
+      case QUIC_CONNECTION_EVENT_PEER_STREAM_STARTED: {
+        const auto& incoming = event.PEER_STREAM_STARTED;
+        m_api->SetCallbackHandler(incoming.Stream,
+                                  reinterpret_cast<void*>(OnRequest), this);
+        if (!m_stream || m_requestStream ||
+            !(incoming.Flags & QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL) ||
+            (incoming.Flags & QUIC_STREAM_OPEN_FLAG_0_RTT)) {
+          abortConnection();
+        } else {
+          m_requestStream = incoming.Stream;
+        }
         break;
       }
       case QUIC_CONNECTION_EVENT_DATAGRAM_SEND_STATE_CHANGED:
@@ -132,6 +142,63 @@ class Peer : public std::enable_shared_from_this<Peer> {
       default:
         break;
     }
+  }
+
+  // 同一连接的两种输入都回到同一个 Gateway 上下文及弱引用回送入口。
+  void deliver(WireBytes bytes, QuicChannel channel) {
+    m_receive(
+        std::move(bytes),
+        [peer = weak_from_this()](WireBytes reply, std::optional<Id> key) {
+          auto self = peer.lock();
+          return self ? self->send(reply, key) : SendStatus::Closed;
+        },
+        channel);
+  }
+
+  // 客户端单向流只传送已握手的完整帧，截断或中途重置的流使绑定失效。
+  static QUIC_STATUS QUIC_API OnRequest(HQUIC stream, void* context,
+                                        QUIC_STREAM_EVENT* event) {
+    auto& peer = *static_cast<Peer*>(context);
+    try {
+      switch (event->Type) {
+        case QUIC_STREAM_EVENT_RECEIVE: {
+          const auto& received = event->RECEIVE;
+          if (peer.m_requestStream != stream ||
+              (received.Flags & QUIC_RECEIVE_FLAG_0_RTT)) {
+            peer.abortConnection();
+            break;
+          }
+          for (unsigned i = 0; i < received.BufferCount; ++i) {
+            const auto& buffer = received.Buffers[i];
+            peer.m_reader.read(
+                {buffer.Buffer, buffer.Length}, [&peer](WireBytes frame) {
+                  peer.deliver(std::move(frame), QuicChannel::Stream);
+                });
+          }
+          break;
+        }
+        case QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN:
+          if (peer.m_reader.incomplete()) {
+            peer.abortConnection();
+          }
+          break;
+        case QUIC_STREAM_EVENT_PEER_SEND_ABORTED:
+          peer.abortConnection();
+          break;
+        case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE:
+          if (peer.m_requestStream == stream) {
+            peer.m_requestStream = nullptr;
+          }
+          peer.m_api->StreamClose(stream);
+          break;
+        default:
+          break;
+      }
+    } catch (...) {
+      peer.m_requestStream = nullptr;
+      peer.abortConnection();
+    }
+    return QUIC_STATUS_SUCCESS;
   }
 
   // 可靠流只承载服务器回执。发送完成后才复用连接级字节预算。
@@ -263,11 +330,14 @@ class Peer : public std::enable_shared_from_this<Peer> {
     }
   }
 
-  const QUIC_API_TABLE* m_api;    // 注册存活期间有效的 API 表。
-  HQUIC m_connection;             // 连接关闭回调将其置空。
-  const NetLimits m_limits;       // 本连接收发预算。
-  ReceiveFrame m_receive;         // 此连接独立持有 Gateway 复制上下文。
-  std::atomic_size_t& m_active;   // 监听器握手与已接入的连接总数。
+  const QUIC_API_TABLE* m_api;   // 注册存活期间有效的 API 表。
+  HQUIC m_connection;            // 连接关闭回调将其置空。
+  const NetLimits m_limits;      // 本连接收发预算。
+  ReceiveQuicFrame m_receive;    // 此连接独立持有 Gateway 复制上下文。
+  std::atomic_size_t& m_active;  // 监听器握手与已接入的连接总数。
+
+  HQUIC m_requestStream = nullptr;  // 当前已握手客户端的单向请求流。
+  StreamFrameReader m_reader;       // 连接线程独占的可靠上行帧接收器。
 
   std::mutex m_mutex;        // 串行化跨线程入队和传输回调。
   HQUIC m_stream = nullptr;  // 发送可靠回执的单向流。
@@ -284,7 +354,7 @@ class Listener final : public NetworkListener {
  public:
   // 装配服务器证书，完成监听后工厂才返回。
   Listener(const Endpoint& endpoint, const TlsFiles& files, NetLimits limits,
-           ReceiveFrame receive)
+           ReceiveQuicFrame receive)
       : m_limits(limits), m_receive(std::move(receive)) {
     QUIC_CERTIFICATE_FILE certificate{files.m_key.c_str(),
                                       files.m_certificate.c_str()};
@@ -351,7 +421,7 @@ class Listener final : public NetworkListener {
   }
 
   NetLimits m_limits;                         // 握手与每连接的预算。
-  ReceiveFrame m_receive;                     // 所有连接共用的投递入口。
+  ReceiveQuicFrame m_receive;                     // 所有连接共用的投递入口。
   std::atomic_size_t m_active{0};             // 含握手中与等待回收的连接。
   std::unique_ptr<quic::Context> m_context;   // 库、注册与配置。
   quic::Handle m_listener{nullptr, nullptr};  // 绑定在本地 UDP 端口的监听器。
@@ -362,7 +432,7 @@ class Listener final : public NetworkListener {
 std::unique_ptr<NetworkListener> StartQuicListener(Endpoint endpoint,
                                                    TlsFiles files,
                                                    NetLimits limits,
-                                                   ReceiveFrame receive) {
+                                                   ReceiveQuicFrame receive) {
   return std::make_unique<Listener>(endpoint, files, limits,
                                     std::move(receive));
 }

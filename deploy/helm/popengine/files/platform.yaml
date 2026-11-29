@@ -1,0 +1,5 @@
+# 提供内网 Beast 健康查询，供 HTTPS 前端或集群探针调用。
+role: platform
+log_entries: 512
+network:
+  http: {host: 0.0.0.0, port: 8080}

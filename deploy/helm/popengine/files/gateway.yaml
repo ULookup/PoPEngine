@@ -1,0 +1,8 @@
+# 启动公网 QUIC、TCP/TLS 监听器，并配置通往场景进程的内部服务身份。
+role: gateway
+log_entries: 1024
+network:
+  ingress: {host: 0.0.0.0, port: 7443}
+  scene: {host: worker, port: 7401}
+  public_tls: {certificate: /etc/pop/tls/tls.crt, key: /etc/pop/tls/tls.key}
+  tls: {ca: /etc/pop/tls/ca.crt, certificate: /etc/pop/tls/tls.crt, key: /etc/pop/tls/tls.key, peer_name: worker}

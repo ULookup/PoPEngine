@@ -8,11 +8,20 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <utility>
 
 #include "engine/runtime/mailbox.h"
 #include "engine/scene/observer_view.h"
+#include "engine/script/space_rules.h"
+#include "engine/spatial/spatial_map.h"
 
 namespace pop {
+
+namespace checkpoint {
+// 持久恢复包的私有 Protobuf 格式。
+class SpaceImage;
+}  // namespace checkpoint
 
 // 场景模块对一个实体的阶段快照发起的一次只读计算。
 struct WorkRequest {
@@ -36,8 +45,29 @@ class SpaceSimulation {
   // 在所属分片安装已校验代次的绑定；有出生点约束的模块可拒绝未知实体。
   virtual bool bind(EntityBinding) { return true; }
 
+  // 在可信入场方给定的坐标创建生命周期；没有地图位置的模块拒绝此请求。
+  virtual bool bindAt(EntityBinding, Position) { return false; }
+
   // 当前只读地图版本，空载或不依赖地图的模块使用零。
   virtual Id resourceVersion() const { return 0; }
+
+  // 本场模拟的规则与配置标识，未装配规则时为零。
+  virtual std::pair<Id, Id> ruleVersions() const { return {}; }
+
+  // 在分片线程拷贝已提交的模块状态；未声明恢复能力的模块拒绝交接。
+  virtual void save(checkpoint::SpaceImage&) const {
+    throw std::logic_error("simulation does not support checkpoints");
+  }
+
+  // 校验并一次性安装模块状态及匹配规则，失败时保留旧状态。
+  virtual void restore(const checkpoint::SpaceImage&, const RulePackage*) {
+    throw std::logic_error("simulation does not support recovery");
+  }
+
+  // 在本场编译同资源的候选规则；install 决定是否切换活动引用。
+  virtual void prepareRules(const RulePackage&, bool) {
+    throw std::logic_error("simulation does not support rule releases");
+  }
 
   // 取得提交点的不可变空间索引。没有观察者状态的模块返回空指针。
   virtual std::shared_ptr<const ObservationFrame> observationFrame() {

@@ -1,17 +1,20 @@
-// 无界面 QUIC 协议驱动，用真实数据报请求场景执行回执或普通状态。
+// 无界面 QUIC 协议驱动，以真实的持久连接收发数据报和可靠帧。
 #include <arpa/inet.h>
 #include <openssl/x509v3.h>
 
 #include <array>
 #include <charconv>
 #include <chrono>
-#include <future>
+#include <condition_variable>
+#include <deque>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "engine/net/quic_context.h"
+#include "engine/net/stream_frame_reader.h"
 
 namespace {
 using Bytes = std::vector<std::uint8_t>;
@@ -21,6 +24,7 @@ using namespace std::chrono_literals;
 enum class Mode {
   Receipt,    // 在单向可靠流读取权威回执。
   State,      // 在数据报读取可替换的普通状态。
+  Session,    // 通过管道在同一连接反复发送、读取两类帧。
   NoDatagram  // 握手不宣告数据报能力，验证兼容连接选择。
 };
 
@@ -63,14 +67,18 @@ Bytes ReadRequest() {
   return bytes;
 }
 
-// 用一个连接校验服务器证书并等待应用回执，超时后由连接所有者终止。
+// 验收驱动接收到的一帧及其实际通道。
+struct Received {
+  char m_channel;  // S 为可靠流，D 为数据报。
+  Bytes m_bytes;   // 完整信封。
+};
+
+// 网络回调按序交付收到的帧，测试线程在有界等待内推进交互。
 class Driver {
  public:
-  // 配置受信 CA 并准备一份保持到连接关闭的数据报缓冲。
-  Driver(const char* ca, Bytes input, Mode mode)
-      : m_mode(mode),
-        m_input(std::move(input)),
-        m_buffer{static_cast<std::uint32_t>(m_input.size()), m_input.data()} {
+  // 配置受信 CA 和本次驱动需要协商的数据报能力。
+  Driver(const char* ca, std::string host, Mode mode)
+      : m_host(std::move(host)), m_mode(mode) {
     QUIC_CREDENTIAL_CONFIG credentials{};
     credentials.Type = QUIC_CREDENTIAL_TYPE_NONE;
     credentials.Flags = QUIC_CREDENTIAL_FLAG_CLIENT |
@@ -82,20 +90,20 @@ class Driver {
                                                      mode != Mode::NoDatagram);
   }
 
-  // 连接关闭与所有回调完成后，才释放注册和读写缓冲。
+  // 等待连接关闭后释放请求流和所有在途缓冲。
   ~Driver() {
     if (m_started) {
       m_context->api()->ConnectionShutdown(
           m_connection.get(), QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
-      m_stopped.get_future().wait_for(1s);
+      std::unique_lock lock(m_mutex);
+      m_changed.wait_for(lock, 1s, [this] { return m_stopped; });
     }
+    m_request.reset();
     m_connection.reset();
   }
 
-  // 真实握手后发一条连续输入，仅在收到完整可靠流回执时返回。
-  Bytes run(const char* host, std::uint16_t port) {
-    m_host = host;
-    auto answer = m_reply.get_future();
+  // 握手后等待路径报告具体的数据报尺寸，服务端名称与本次连接目标一致。
+  void connect(std::uint16_t port) {
     HQUIC conn = nullptr;
     auto* api = m_context->api();
     pop::quic::Check(api->ConnectionOpen(m_context->registration(),
@@ -104,17 +112,99 @@ class Driver {
     m_connection = pop::quic::Handle(conn, api->ConnectionClose);
     pop::quic::Check(
         api->ConnectionStart(conn, m_context->configuration(),
-                             QUIC_ADDRESS_FAMILY_UNSPEC, host, port),
+                             QUIC_ADDRESS_FAMILY_UNSPEC, m_host.c_str(), port),
         "ConnectionStart");
     m_started = true;
-    if (answer.wait_for(5s) != std::future_status::ready) {
-      throw std::runtime_error("timeout waiting for Scene receipt");
+    wait([this] {
+      return m_mode != Mode::NoDatagram && m_connected && m_maxDatagram != 0;
+    });
+  }
+
+  // 所有提交来自测试线程；缓冲直到库通知释放方可用于下一次发送。
+  void send(char channel, Bytes frame) {
+    auto* api = m_context->api();
+    {
+      std::lock_guard lock(m_mutex);
+      if (channel == 'D' && frame.size() > m_maxDatagram) {
+        throw std::runtime_error("request exceeds negotiated DATAGRAM length");
+      }
+      m_sent = true;
+      m_sendComplete = false;
     }
-    return answer.get();
+    m_output =
+        channel == 'D' ? std::move(frame) : pop::EncodeStreamFrame(frame);
+    m_buffer = {static_cast<std::uint32_t>(m_output.size()), m_output.data()};
+    if (channel == 'D') {
+      pop::quic::Check(api->DatagramSend(m_connection.get(), &m_buffer, 1,
+                                         QUIC_SEND_FLAG_NONE, nullptr),
+                       "DatagramSend");
+    } else {
+      if (!m_request) {
+        HQUIC stream = nullptr;
+        pop::quic::Check(api->StreamOpen(m_connection.get(),
+                                         QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL,
+                                         OnRequest, this, &stream),
+                         "StreamOpen");
+        m_request = pop::quic::Handle(stream, api->StreamClose);
+        pop::quic::Check(api->StreamStart(stream, QUIC_STREAM_START_FLAG_NONE),
+                         "StreamStart");
+      }
+      pop::quic::Check(api->StreamSend(m_request.get(), &m_buffer, 1,
+                                       QUIC_SEND_FLAG_NONE, nullptr),
+                       "StreamSend");
+    }
+    wait([this] { return m_sendComplete; });
+  }
+
+  // 返回一份已到达的应用帧，包括传输类别；断线与超时交给调用方。
+  Received read() {
+    auto lock = wait([this] { return !m_incoming.empty(); });
+    auto frame = std::move(m_incoming.front());
+    m_incoming.pop_front();
+    return frame;
   }
 
  private:
-  // 每个连接的事件串行处理，握手与能力协商都完成才可发包。
+  // 先消费已经完成的事件，未完成时带截止等待网络事件或异常。
+  template <typename Ready>
+  std::unique_lock<std::mutex> wait(const Ready& ready) {
+    std::unique_lock lock(m_mutex);
+    if (!m_changed.wait_for(lock, 5s, [&] { return ready() || m_error; })) {
+      throw std::runtime_error("timeout waiting for QUIC event");
+    }
+    if (!ready()) {
+      std::rethrow_exception(m_error);
+    }
+    return lock;
+  }
+
+  // 保存首次网络异常并唤醒正在等待事件的测试线程。
+  void fail() {
+    std::lock_guard lock(m_mutex);
+    if (!m_error) {
+      m_error = std::current_exception();
+    }
+    m_changed.notify_all();
+  }
+
+  // 将完整回包入队，超过驱动的等待预算立即结束本次验收。
+  void record(char channel, Bytes bytes) {
+    std::lock_guard lock(m_mutex);
+    if (m_incoming.size() >= 256) {
+      throw std::runtime_error("QUIC driver receive queue full");
+    }
+    m_incoming.push_back({channel, std::move(bytes)});
+    m_changed.notify_all();
+  }
+
+  // 通知测试线程可以重新使用上一次提交的缓冲区。
+  void sent() {
+    std::lock_guard lock(m_mutex);
+    m_sendComplete = true;
+    m_changed.notify_all();
+  }
+
+  // 握手完成后公开路径预算，并分别接收可靠回包与状态数据报。
   static QUIC_STATUS QUIC_API OnConnection(HQUIC conn, void* context,
                                            QUIC_CONNECTION_EVENT* event) {
     auto& driver = *static_cast<Driver*>(context);
@@ -136,16 +226,27 @@ class Driver {
           if (!enabled) {
             throw UseTcp();
           }
+          std::lock_guard lock(driver.m_mutex);
           driver.m_connected = true;
-          driver.trySend(conn);
+          driver.m_changed.notify_all();
           break;
         }
-        case QUIC_CONNECTION_EVENT_DATAGRAM_STATE_CHANGED:
+        case QUIC_CONNECTION_EVENT_DATAGRAM_STATE_CHANGED: {
+          const auto& state = event->DATAGRAM_STATE_CHANGED;
+          std::lock_guard lock(driver.m_mutex);
           driver.m_maxDatagram =
-              event->DATAGRAM_STATE_CHANGED.SendEnabled
-                  ? event->DATAGRAM_STATE_CHANGED.MaxSendLength
+              state.SendEnabled
+                  ? std::min<std::size_t>(state.MaxSendLength,
+                                          pop::quic::MAX_DATAGRAM_BYTES)
                   : 0;
-          driver.trySend(conn);
+          driver.m_changed.notify_all();
+          break;
+        }
+        case QUIC_CONNECTION_EVENT_DATAGRAM_SEND_STATE_CHANGED:
+          if (QUIC_DATAGRAM_SEND_STATE_IS_FINAL(
+                  event->DATAGRAM_SEND_STATE_CHANGED.State)) {
+            driver.sent();
+          }
           break;
         case QUIC_CONNECTION_EVENT_PEER_STREAM_STARTED:
           driver.m_context->api()->SetCallbackHandler(
@@ -153,28 +254,24 @@ class Driver {
               reinterpret_cast<void*>(OnReceipt), &driver);
           break;
         case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED: {
-          if (driver.m_done) {
-            break;
-          }
           const auto& data = *event->DATAGRAM_RECEIVED.Buffer;
-          if (driver.m_mode != Mode::State || !data.Length ||
-              data.Length > pop::quic::MAX_DATAGRAM_BYTES) {
-            throw std::runtime_error("unexpected state datagram");
+          if (!data.Length || data.Length > pop::quic::MAX_DATAGRAM_BYTES) {
+            throw std::runtime_error("invalid state datagram");
           }
-          driver.m_reply.set_value(
-              Bytes(data.Buffer, data.Buffer + data.Length));
-          driver.m_done = true;
+          driver.record('D', Bytes(data.Buffer, data.Buffer + data.Length));
           break;
         }
-        case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER:
-          if (!driver.m_sent && driver.m_connected &&
-              event->SHUTDOWN_INITIATED_BY_PEER.ErrorCode ==
-                  pop::quic::DATAGRAM_REQUIRED) {
+        case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER: {
+          std::lock_guard lock(driver.m_mutex);
+          if (!driver.m_sent && event->SHUTDOWN_INITIATED_BY_PEER.ErrorCode ==
+                                    pop::quic::DATAGRAM_REQUIRED) {
             throw UseTcp();
           }
           break;
+        }
         case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT: {
           const auto status = event->SHUTDOWN_INITIATED_BY_TRANSPORT.Status;
+          std::lock_guard lock(driver.m_mutex);
           if (!driver.m_connected && !driver.m_sent &&
               (status == QUIC_STATUS_UNREACHABLE ||
                status == QUIC_STATUS_CONNECTION_REFUSED ||
@@ -184,9 +281,12 @@ class Driver {
           throw std::runtime_error("QUIC transport closed: " +
                                    std::to_string(status));
         }
-        case QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE:
-          driver.m_stopped.set_value();
-          throw std::runtime_error("QUIC closed before a Scene receipt");
+        case QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE: {
+          std::lock_guard lock(driver.m_mutex);
+          driver.m_stopped = true;
+          driver.m_changed.notify_all();
+          throw std::runtime_error("QUIC connection closed");
+        }
         default:
           break;
       }
@@ -196,103 +296,100 @@ class Driver {
     return QUIC_STATUS_SUCCESS;
   }
 
-  // 在能力更新以后校验路径预算；发送完成只释放传输层借用。
-  void trySend(HQUIC conn) {
-    if (!m_connected || !m_maxDatagram || m_sent ||
-        m_mode == Mode::NoDatagram) {
-      return;
-    }
-    if (m_input.size() > m_maxDatagram) {
-      throw std::runtime_error("request exceeds negotiated DATAGRAM length");
-    }
-    pop::quic::Check(m_context->api()->DatagramSend(
-                         conn, &m_buffer, 1, QUIC_SEND_FLAG_NONE, nullptr),
-                     "DatagramSend");
-    m_sent = true;
-  }
-
-  // 可靠流可能分多次回调，按网络序长度前缀接收一个完整回执。
-  static QUIC_STATUS QUIC_API OnReceipt(HQUIC stream, void* context,
+  // 驱动持有自建请求流，回调仅归还发送缓冲。
+  static QUIC_STATUS QUIC_API OnRequest(HQUIC, void* context,
                                         QUIC_STREAM_EVENT* event) {
-    auto& driver = *static_cast<Driver*>(context);
-    if (event->Type == QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE) {
-      driver.m_context->api()->StreamClose(stream);
-      return QUIC_STATUS_SUCCESS;
-    }
-    if (event->Type == QUIC_STREAM_EVENT_RECEIVE && !driver.m_done) {
-      try {
-        if (driver.m_mode != Mode::Receipt) {
-          throw std::runtime_error(
-              "ordinary state arrived on a reliable stream");
-        }
-        if (event->RECEIVE.TotalBufferLength >
-            pop::MAX_REALTIME_FRAME_BYTES + 4 - driver.m_received.size()) {
-          throw std::runtime_error("QUIC receipt too large");
-        }
-        for (unsigned i = 0; i < event->RECEIVE.BufferCount; ++i) {
-          const auto& buffer = event->RECEIVE.Buffers[i];
-          driver.m_received.insert(driver.m_received.end(), buffer.Buffer,
-                                   buffer.Buffer + buffer.Length);
-        }
-        driver.readReceipt();
-      } catch (...) {
-        driver.fail();
-      }
+    if (event->Type == QUIC_STREAM_EVENT_SEND_COMPLETE) {
+      static_cast<Driver*>(context)->sent();
     }
     return QUIC_STATUS_SUCCESS;
   }
 
-  // 用已收到的前缀确定后续长度，完整时一次发布应用载荷。
-  void readReceipt() {
-    if (m_received.size() < 4) {
-      return;
+  // 一条服务器流可以返回多个独立回执，也允许头或正文跨接收回调到达。
+  static QUIC_STATUS QUIC_API OnReceipt(HQUIC stream, void* context,
+                                        QUIC_STREAM_EVENT* event) {
+    auto& driver = *static_cast<Driver*>(context);
+    try {
+      if (event->Type == QUIC_STREAM_EVENT_RECEIVE) {
+        for (unsigned i = 0; i < event->RECEIVE.BufferCount; ++i) {
+          const auto& data = event->RECEIVE.Buffers[i];
+          driver.m_reader.read(
+              {data.Buffer, data.Length},
+              [&driver](Bytes reply) { driver.record('S', std::move(reply)); });
+        }
+      } else if (event->Type == QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE) {
+        driver.m_context->api()->StreamClose(stream);
+        if (driver.m_reader.incomplete()) {
+          throw std::runtime_error("truncated QUIC receipt");
+        }
+      }
+    } catch (...) {
+      driver.fail();
     }
-    std::uint32_t size = 0;
-    for (unsigned i = 0; i < 4; ++i) {
-      size = (size << 8) | m_received[i];
-    }
-    if (!size || size > pop::MAX_REALTIME_FRAME_BYTES ||
-        m_received.size() > size + 4) {
-      throw std::runtime_error("invalid QUIC receipt frame");
-    }
-    if (m_received.size() == size + 4) {
-      m_reply.set_value(Bytes(m_received.begin() + 4, m_received.end()));
-      m_done = true;
-    }
+    return QUIC_STATUS_SUCCESS;
   }
 
-  // 将首个网络或协议错误交给等待方。
-  void fail() {
-    if (!m_done) {
-      m_reply.set_exception(std::current_exception());
-      m_done = true;
-    }
-  }
+  const std::string m_host;           // 校验证书所用的服务器名称。
+  const Mode m_mode;                  // 本次驱动选择的交互方式。
+  std::mutex m_mutex;                 // 保护以下线程间交付状态。
+  std::condition_variable m_changed;  // 握手、发送、接收或断线时唤醒驱动。
+  std::deque<Received> m_incoming;    // 已收齐且等待测试线程提取的回包。
+  std::exception_ptr m_error;         // 首次连接或协议异常。
+  std::size_t m_maxDatagram = 0;      // 当前路径可容纳的应用字节。
+  bool m_connected = false;           // 完成证书与握手协商。
+  bool m_stopped = false;             // 连接已完成关闭回调。
+  bool m_sent = false;                // 是否已经提交应用帧。
+  bool m_sendComplete = false;        // 最近一次发送的缓冲可释放。
 
-  Mode m_mode;                    // 当前用例选择的应答通道。
-  std::string m_host;             // 握手要求的证书名称或 IP。
-  Bytes m_input;                  // 在途数据报始终借用此内存。
-  QUIC_BUFFER m_buffer;           // MsQuic 的数据报视图。
-  Bytes m_received;               // 分片收到的可靠帧。
-  std::size_t m_maxDatagram = 0;  // 当前路径可发送的最大载荷。
-  bool m_connected = false;       // 已通过证书校验并完成握手。
-  bool m_sent = false;            // 已提交数据报。
-  bool m_done = false;            // 已报告回执或异常。
-  std::promise<Bytes> m_reply;    // 完整应用结果，仅由连接回调写入。
-  bool m_started = false;         // 主线程成功发起连接后，析构时等待关闭。
-  std::promise<void> m_stopped;   // 网络线程确认该连接已停止。
-
-  std::unique_ptr<pop::quic::Context> m_context;     // 客户端配置和注册。
-  pop::quic::Handle m_connection{nullptr, nullptr};  // 当前测试连接。
+  pop::StreamFrameReader m_reader;                // 流回调独占的回执收集器。
+  Bytes m_output;                                 // 当前异步发送的正文。
+  QUIC_BUFFER m_buffer{};                         // 库在发送完成前借用的视图。
+  bool m_started = false;                         // 主线程已启动本次连接。
+  std::unique_ptr<pop::quic::Context> m_context;  // 驱动的配置与注册。
+  pop::quic::Handle m_connection{nullptr, nullptr};  // 已打开的客户端连接。
+  pop::quic::Handle m_request{nullptr, nullptr};     // 可选的上行业务流。
 };
+
+// 同一连接的管道协议采用 S/D 加长度和正文发送；R 返回通道及完整帧。
+void Exchange(Driver& driver) {
+  for (char action; std::cin.get(action);) {
+    if (action == 'R') {
+      auto frame = driver.read();
+      auto bytes = pop::EncodeStreamFrame(frame.m_bytes);
+      std::cout.put(frame.m_channel);
+      std::cout.write(reinterpret_cast<const char*>(bytes.data()),
+                      bytes.size());
+      std::cout.flush();
+      continue;
+    }
+    if (action != 'S' && action != 'D') {
+      throw std::runtime_error("unknown QUIC session action");
+    }
+    std::array<unsigned char, 4> header{};
+    std::cin.read(reinterpret_cast<char*>(header.data()), header.size());
+    std::uint32_t size = 0;
+    for (auto octet : header) {
+      size = (size << 8) | octet;
+    }
+    if (!std::cin || !size || size > pop::MAX_REALTIME_FRAME_BYTES) {
+      throw std::runtime_error("invalid QUIC session frame length");
+    }
+    Bytes request(size);
+    if (!std::cin.read(reinterpret_cast<char*>(request.data()), size)) {
+      throw std::runtime_error("incomplete QUIC session request");
+    }
+    driver.send(action, std::move(request));
+  }
+}
+
 }  // namespace
 
-// 运行一份已编码请求，将完整二进制回执写入标准输出。
+// 单包模式保持原有驱动接口；session 提供一次握手后的多次收发。
 int main(int argc, char** argv) {
   try {
     if (argc < 4 || argc > 5) {
       throw std::invalid_argument(
-          "usage: quic_driver HOST PORT CA [datagram|no-datagram]");
+          "usage: quic_driver HOST PORT CA [datagram|no-datagram|session]");
     }
     const std::string_view port_text = argv[2];
     std::uint16_t port = 0;
@@ -309,13 +406,25 @@ int main(int argc, char** argv) {
         mode = Mode::State;
       } else if (option == "no-datagram") {
         mode = Mode::NoDatagram;
+      } else if (option == "session") {
+        mode = Mode::Session;
       } else {
         throw std::invalid_argument("unknown QUIC driver mode");
       }
     }
-    Driver driver(argv[3], ReadRequest(), mode);
-    const auto reply = driver.run(argv[1], port);
-    std::cout.write(reinterpret_cast<const char*>(reply.data()), reply.size());
+    Driver driver(argv[3], argv[1], mode);
+    driver.connect(port);
+    if (mode == Mode::Session) {
+      Exchange(driver);
+    } else {
+      driver.send('D', ReadRequest());
+      auto reply = driver.read();
+      if (reply.m_channel != (mode == Mode::State ? 'D' : 'S')) {
+        throw std::runtime_error("unexpected QUIC reply channel");
+      }
+      std::cout.write(reinterpret_cast<const char*>(reply.m_bytes.data()),
+                      reply.m_bytes.size());
+    }
     return 0;
   } catch (const UseTcp& reason) {
     std::cerr << reason.what() << '\n';

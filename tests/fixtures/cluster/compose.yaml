@@ -1,0 +1,16 @@
+# 与 deploy/compose.yaml、deploy/compose.apps.yaml 一起装配双 Worker 的场景验收数据。
+# 所有相对挂载路径以第一份 Compose 文件所在的 deploy/ 目录为基准。
+services:
+  worker-a: &scene
+    volumes:
+      - type: bind
+        source: ../tests/fixtures/cluster/game_worker.yaml
+        target: /etc/pop/game_worker.yaml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${POP_SCENE_FIXTURES:-../build/linux-gcc/tests/fixtures/scene}
+        target: /opt/pop/resources
+        read_only: true
+        bind: {create_host_path: false}
+  worker-b: *scene

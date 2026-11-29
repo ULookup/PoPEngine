@@ -1,0 +1,40 @@
+# 预热两个共分片的样例 Space。WorldCoordinator 在确认写权后逐场激活。
+role: game_worker
+log_entries: 1024
+player_shards: 1
+scene_shards: 1
+compute_threads: 2
+queues:
+  control: {max_entries: 16, max_bytes: 8192, max_age_ms: 1000, per_source: 4}
+  input: {max_entries: 32, max_bytes: 8192, max_age_ms: 250, per_source: 8}
+  result: {max_entries: 16, max_bytes: 8192, max_age_ms: 100, per_source: 4}
+  background: {max_entries: 16, max_bytes: 8192, max_age_ms: 100, per_source: 4}
+cluster:
+  artifact: popengine-phase5
+  rpc: {host: 0.0.0.0, port: 7400}
+  tls:
+    ca: /etc/pop/tls/ca.crt
+    certificate: /etc/pop/tls/tls.crt
+    key: /etc/pop/tls/tls.key
+    peer_name: coordinator
+  releases:
+    second: {rule_config_file: /opt/pop/resources/second_space.pb, rules_file: /opt/pop/resources/second_space.lua}
+network:
+  scene: {host: 0.0.0.0, port: 7401}
+  tls:
+    ca: /etc/pop/tls/ca.crt
+    certificate: /etc/pop/tls/tls.crt
+    key: /etc/pop/tls/tls.key
+    peer_name: gateway
+spaces:
+  - space_id: 101
+    scene_shard: 0
+    scene: &courtyard
+      map_file: /opt/pop/resources/courtyard.map.yaml
+      rule_config_file: /opt/pop/resources/movement.pb
+      rules_file: /opt/pop/resources/movement.lua
+      view_radius_meters: 3
+      entities:
+        - {entity_id: 83, entity_generation: 7, session_epoch: 2, x: 2, y: 0, z: 6}
+        - {entity_id: 84, entity_generation: 7, session_epoch: 2, x: 3, y: 0, z: 6}
+  - {space_id: 102, scene_shard: 0, scene: *courtyard}

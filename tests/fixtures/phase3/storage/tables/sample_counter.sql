@@ -1,0 +1,7 @@
+-- 保存阶段三样例聚合的计数值与提交版本。
+
+CREATE TABLE IF NOT EXISTS sample_counter (
+  aggregate_id BIGINT UNSIGNED PRIMARY KEY,
+  value BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  version BIGINT UNSIGNED NOT NULL DEFAULT 0
+) ENGINE=InnoDB;

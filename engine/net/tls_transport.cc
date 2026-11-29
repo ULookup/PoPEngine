@@ -11,6 +11,8 @@
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <functional>
 #include <memory>
 #include <random>
@@ -410,6 +412,14 @@ class Client final : public TlsClient {
     });
   }
 
+  // 仅会话编排线程等待握手，网络线程始终按 send 的即时结果执行。
+  bool waitReady(TimePoint deadline) override {
+    std::unique_lock lock(m_readyMutex);
+    return m_ready.wait_until(lock, deadline, [this] {
+      return static_cast<bool>(std::atomic_load(&m_outbound));
+    });
+  }
+
   // 原子取得当前会话独享的队列。重连期间拒绝新帧，旧队列永久关闭。
   SendStatus send(WireBytes payload, std::optional<Id> replace_key) override {
     auto queue = std::atomic_load(&m_outbound);
@@ -441,7 +451,11 @@ class Client final : public TlsClient {
           auto session = std::make_shared<Session>(
               Tcp::socket(m_loop.context()), m_context, m_limits, m_receive,
               [this](std::shared_ptr<SendQueue> queue) {
-                std::atomic_store(&m_outbound, std::move(queue));
+                {
+                  std::lock_guard lock(m_readyMutex);
+                  std::atomic_store(&m_outbound, std::move(queue));
+                }
+                m_ready.notify_all();
                 m_backoff = INITIAL_BACKOFF;
               },
               [this](Session*) {
@@ -487,6 +501,8 @@ class Client final : public TlsClient {
   std::shared_ptr<Session> m_session;  // 正在拨号或已经握手的连接。
   // 跨线程发布已握手会话的发送入口，断开时撤回。
   std::shared_ptr<SendQueue> m_outbound;
+  std::mutex m_readyMutex;          // 与握手完成通知同步的短期锁。
+  std::condition_variable m_ready;  // 通知等待可信出站连接的后台任务。
   Milliseconds m_backoff{INITIAL_BACKOFF};        // 当前重连间隔上限。
   std::mt19937 m_random{std::random_device{}()};  // 重连抖动源。
   bool m_stopping = false;                        // 停机后禁止重拨。

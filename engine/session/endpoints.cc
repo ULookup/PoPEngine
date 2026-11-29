@@ -1,0 +1,432 @@
+// 将四类会话服务接入双向认证 gRPC；阻塞的存储与跨服务调用只在业务线程执行。
+#include "engine/session/endpoints.h"
+
+#include <grpcpp/grpcpp.h>
+
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "engine/net/grpc_tls.h"
+#include "engine/session/directory.h"
+#include "services/admission/admission.h"
+#include "services/auth/auth_backend.h"
+#include "services/game_worker.h"
+#include "session_rpc.grpc.pb.h"
+
+namespace pop {
+namespace {
+
+// 每次跨服务调用单独设置截止点。超时后按同一业务请求号恢复。
+constexpr auto RPC_TIMEOUT = std::chrono::seconds(3);
+
+// gRPC 接受 host:port 和带方括号的 IPv6 地址。
+std::string Address(const Endpoint& endpoint) {
+  return (endpoint.m_host.find(':') == std::string::npos
+              ? endpoint.m_host
+              : "[" + endpoint.m_host + "]") +
+         ":" + std::to_string(endpoint.m_port);
+}
+
+// TLS 证书验证使用部署配置中的服务名，拨号 IP 可随承载实例变化。
+std::shared_ptr<grpc::Channel> Channel(const SessionEndpoint& remote) {
+  grpc::SslCredentialsOptions tls;
+  tls.pem_root_certs = ReadPem(remote.m_tls.m_ca);
+  tls.pem_private_key = ReadPem(remote.m_tls.m_key);
+  tls.pem_cert_chain = ReadPem(remote.m_tls.m_certificate);
+  grpc::ChannelArguments args;
+  args.SetSslTargetNameOverride(remote.m_tls.m_peerName);
+  return grpc::CreateCustomChannel(Address(remote.m_endpoint),
+                                   grpc::SslCredentials(tls), args);
+}
+
+// 从可信网关消息复制完整的请求身份。
+AdmissionRequest ReadEntry(const session::Entry& input) {
+  return {.m_account = input.account(),
+          .m_character = input.character(),
+          .m_space = input.space(),
+          .m_request = input.request(),
+          .m_connection = input.connection(),
+          .m_reconnect = input.reconnect()};
+}
+
+// 重试与逐跳调用沿用首次受理的全部身份字段。
+void WriteEntry(const AdmissionRequest& request, session::Entry* out) {
+  out->set_account(request.m_account);
+  out->set_character(request.m_character);
+  out->set_space(request.m_space);
+  out->set_request(request.m_request);
+  out->set_connection(request.m_connection);
+  out->set_reconnect(request.m_reconnect);
+}
+
+// 从持久席位及场景回执中还原目标承载、会话代次和出生位姿。
+AdmissionRoute ReadRoute(const session::Route& route) {
+  return {.m_instance = route.instance(),
+          .m_ownerEpoch = route.epoch(),
+          .m_binding = {.m_entity = route.entity(),
+                        .m_generation = route.generation(),
+                        .m_sessionEpoch = route.session_epoch()},
+          .m_spawn = {route.x(), route.y(), route.z()},
+          .m_tick = route.tick()};
+}
+
+// 只在内部受控消息上传递出生位置与承载实例身份。
+void WriteRoute(const AdmissionRoute& route, session::Route* out) {
+  out->set_instance(route.m_instance);
+  out->set_epoch(route.m_ownerEpoch);
+  out->set_entity(route.m_binding.m_entity);
+  out->set_generation(route.m_binding.m_generation);
+  out->set_session_epoch(route.m_binding.m_sessionEpoch);
+  out->set_x(route.m_spawn.m_x);
+  out->set_y(route.m_spawn.m_y);
+  out->set_z(route.m_spawn.m_z);
+  out->set_tick(route.m_tick);
+}
+
+// 非法或更新版本的结果枚举按未知结果恢复。
+AdmissionCode ReadCode(session::Outcome::Code code) {
+  switch (code) {
+    case session::Outcome::READY:
+      return AdmissionCode::Ready;
+    case session::Outcome::REJECTED:
+      return AdmissionCode::Rejected;
+    case session::Outcome::RETRY:
+      return AdmissionCode::Retry;
+    default:
+      return AdmissionCode::Unknown;
+  }
+}
+
+// 在线路上保留成功、确定拒绝、可重试和提交结果未知四种完成点。
+void WriteOutcome(const AdmissionOutcome& result, session::Outcome* out) {
+  switch (result.m_code) {
+    case AdmissionCode::Ready:
+      out->set_code(session::Outcome::READY);
+      break;
+    case AdmissionCode::Rejected:
+      out->set_code(session::Outcome::REJECTED);
+      break;
+    case AdmissionCode::Retry:
+      out->set_code(session::Outcome::RETRY);
+      break;
+    case AdmissionCode::Unknown:
+      out->set_code(session::Outcome::UNKNOWN);
+      break;
+  }
+  out->set_reason(result.m_reason);
+  WriteRoute(result.m_route, out->mutable_route());
+}
+
+// 使用专属同步 RPC 线程执行一个步骤。连接中断或超时保留未知状态。
+template <class Call>
+AdmissionOutcome CallStep(const AdmissionRequest& request,
+                          const AdmissionRoute& route, Call call) {
+  session::Step step;
+  WriteEntry(request, step.mutable_entry());
+  WriteRoute(route, step.mutable_route());
+  session::Outcome reply;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
+  if (!call(&context, step, &reply).ok()) return {};
+  return {ReadCode(reply.code()), reply.reason(), ReadRoute(reply.route())};
+}
+
+// 生命周期先关闭并等待 RPC，最后回收其借用的服务对象。
+template <class Service>
+class Listener final : public NetworkListener {
+ public:
+  // 不同服务边界各自占有线程限额、证书校验和消息大小限额。
+  template <class... Args>
+  Listener(const SessionEndpoint& local, NetLimits limits, Args&&... args)
+      : m_service(std::forward<Args>(args)...) {
+    grpc::ServerBuilder builder;
+    grpc::ResourceQuota quota;
+    quota.SetMaxThreads(
+        static_cast<int>(std::max<std::size_t>(2, limits.m_maxConnections)));
+    builder.SetResourceQuota(quota);
+    builder.SetMaxReceiveMessageSize(4096);
+    builder.SetSyncServerOption(grpc::ServerBuilder::MIN_POLLERS, 1);
+    builder.SetSyncServerOption(grpc::ServerBuilder::MAX_POLLERS, 4);
+    builder.AddListeningPort(Address(local.m_endpoint),
+                             ControlCredentials(local.m_tls));
+    builder.RegisterService(&m_service);
+    m_server = builder.BuildAndStart();
+    if (!m_server) throw std::runtime_error("cannot start session RPC");
+  }
+  // 阻止新调用进入，在业务对象释放前等待已开始的请求退出。
+  ~Listener() override {
+    m_server->Shutdown(std::chrono::system_clock::now());
+    m_server->Wait();
+  }
+
+ private:
+  Service m_service;                       // 按角色注册的业务入口。
+  std::unique_ptr<grpc::Server> m_server;  // 监听器及有界业务线程。
+};
+
+// Auth 使用持久消费结果建立账号身份。票据原文只在本次 RPC 存活。
+class AuthService final : public session::Auth::Service {
+ public:
+  // 与 HTTPS 签发入口共用认证后端。
+  explicit AuthService(std::shared_ptr<AuthBackend> backend)
+      : m_backend(std::move(backend)) {}
+  // 将验证过长度的票据编码为与 HTTPS 签发一致的摘要键输入。
+  grpc::Status Consume(grpc::ServerContext*, const session::Ticket* input,
+                       session::Identity* out) override {
+    if (input->value().size() != 32) {
+      return {grpc::StatusCode::UNAUTHENTICATED, "invalid ticket"};
+    }
+    constexpr char HEX[] = "0123456789abcdef";
+    std::string token;
+    token.reserve(64);
+    for (unsigned char c : input->value()) {
+      token += HEX[c >> 4];
+      token += HEX[c & 15];
+    }
+    try {
+      if (const auto id = m_backend->consume(token)) {
+        out->set_account(*id);
+        return grpc::Status::OK;
+      }
+      return {grpc::StatusCode::UNAUTHENTICATED, "invalid ticket"};
+    } catch (...) {
+      return {grpc::StatusCode::UNAVAILABLE, "ticket authority unavailable"};
+    }
+  }
+
+ private:
+  std::shared_ptr<AuthBackend> m_backend;  // 此监听器与 HTTP 各持有一份引用。
+};
+
+// Control 只接受 Player 凭据；每次变更由世界分片事务重检在任实例。
+class ControlService final : public session::Control::Service {
+ public:
+  // holder 为与同进程节点代理共享的 Control 实例 UUID。
+  explicit ControlService(std::string holder) : m_holder(std::move(holder)) {}
+  // 申请或重读稳定席位。
+  grpc::Status Reserve(grpc::ServerContext*, const session::Step* s,
+                       session::Outcome* out) override {
+    return apply(*s, out, true, false);
+  }
+  // 确认 Scene 已发布的绑定。
+  grpc::Status Finish(grpc::ServerContext*, const session::Step* s,
+                      session::Outcome* out) override {
+    return apply(*s, out, false, false);
+  }
+  // 按原预约条件取消确定失败的准备。
+  grpc::Status Cancel(grpc::ServerContext*, const session::Step* s,
+                      session::Outcome* out) override {
+    return apply(*s, out, false, true);
+  }
+
+ private:
+  // 权威结果无法确认时留给原操作号恢复，异常中不返回 SQL 参数。
+  grpc::Status apply(const session::Step& step, session::Outcome* out,
+                     bool reserve, bool cancel) {
+    try {
+      const auto entry = ReadEntry(step.entry());
+      const auto route = ReadRoute(step.route());
+      const auto revision = ReadControlCandidate(m_holder);
+      if (!revision) {
+        out->set_code(session::Outcome::RETRY);
+        return grpc::Status::OK;
+      }
+      auto result = reserve
+                        ? ReserveSeat(m_holder, entry, route, revision)
+                        : FinishSeat(m_holder, entry, route, cancel, revision);
+      WriteOutcome(result, out);
+      return grpc::Status::OK;
+    } catch (...) {
+      return {grpc::StatusCode::UNAVAILABLE, "seat result unavailable"};
+    }
+  }
+  std::string m_holder;  // 本次 Control 进程的 UUID。
+};
+
+// Scene 在受信的 Player 专用入口检查进程、承载和绑定，等待 Tick 发布。
+class SceneService final : public session::Scene::Service {
+ public:
+  // 调用期间 Worker 的生命周期由进程主线程保证。
+  SceneService(std::string instance, GameWorker& worker)
+      : m_instance(std::move(instance)), m_worker(worker) {}
+  // 空间线程在安全点决定结果，RPC 等待在专用线程中。
+  grpc::Status Attach(grpc::ServerContext*, const session::Step* s,
+                      session::Outcome* out) override {
+    try {
+      WriteOutcome(AttachScene(m_worker, m_instance, ReadEntry(s->entry()),
+                               ReadRoute(s->route())),
+                   out);
+      return grpc::Status::OK;
+    } catch (...) {
+      return {grpc::StatusCode::UNAVAILABLE, "binding result unavailable"};
+    }
+  }
+
+ private:
+  std::string m_instance;  // 当前 Worker 启动身份。
+  GameWorker& m_worker;    // 持有本机权威分片的进程组件。
+};
+
+// 为同一部署的 Player 队列创建可共享的业务操作，所有通道独立于 RPC 回调寿命。
+std::shared_ptr<const PlayerOperation> PlayerEntryOperation(
+    const SessionConfig& config) {
+  std::shared_ptr<session::Control::Stub> stub =
+      session::Control::NewStub(Channel(*config.m_control));
+  auto control = [stub](auto method) -> AdmissionCall {
+    return [stub, method](const AdmissionRequest& entry,
+                          const AdmissionRoute& route) {
+      return CallStep(entry, route,
+                      [&](auto* ctx, const auto& step, auto* reply) {
+                        return (stub.get()->*method)(ctx, step, reply);
+                      });
+    };
+  };
+  auto attach = [tls = *config.m_attachTls](const AdmissionRequest& entry,
+                                            const AdmissionRoute& route) {
+    auto endpoints = ResolveWorkerEndpoints(route.m_instance);
+    auto scene = session::Scene::NewStub(Channel({endpoints.m_attach, tls}));
+    return CallStep(entry, route,
+                    [&](auto* ctx, const auto& step, auto* reply) {
+                      return scene->Attach(ctx, step, reply);
+                    });
+  };
+  return std::make_shared<const PlayerOperation>(
+      [reserve = control(&session::Control::Stub::Reserve),
+       finish = control(&session::Control::Stub::Finish),
+       cancel = control(&session::Control::Stub::Cancel),
+       attach = std::move(attach)](const AdmissionRequest& request) {
+        return EnterPlayer(request, reserve, attach, finish, cancel);
+      });
+}
+
+// Player RPC 向角色所属分片投递，存储及远程等待在独立业务执行线程完成。
+class PlayerService final : public session::Player::Service {
+ public:
+  // 受理的工作共享通道，连接提前断开时仍可按原请求完成。
+  PlayerService(const SessionConfig& config, GameWorker& worker)
+      : m_worker(worker), m_enter(PlayerEntryOperation(config)) {}
+
+  // 返回角色分片回投的结果；写操作超时后只能凭原请求号查询。
+  grpc::Status Enter(grpc::ServerContext* context, const session::Entry* s,
+                     session::Outcome* out) override {
+    try {
+      const auto now = std::chrono::system_clock::now();
+      const auto deadline = std::min(context->deadline(), now + RPC_TIMEOUT);
+      if (deadline <= now) return grpc::Status::CANCELLED;
+      const auto outcome = m_worker.enterPlayer(
+          ReadEntry(*s), m_enter, Clock::now() + (deadline - now));
+      if (outcome.m_code == AdmissionCode::Ready) {
+        const auto endpoints =
+            ResolveWorkerEndpoints(outcome.m_route.m_instance);
+        out->set_scene_host(endpoints.m_scene.m_host);
+        out->set_scene_port(endpoints.m_scene.m_port);
+      }
+      WriteOutcome(outcome, out);
+      return grpc::Status::OK;
+    } catch (...) {
+      return {grpc::StatusCode::UNAVAILABLE, "enter result unavailable"};
+    }
+  }
+
+ private:
+  GameWorker& m_worker;  // 角色分片及其有界任务执行器。
+  std::shared_ptr<const PlayerOperation> m_enter;  // 入场事务和跨服务步骤。
+};
+
+// 一个 Gateway 按配置共享受信的 Auth 和角色分片通道，RPC 在其后台执行器运行。
+class GatewayClient final : public GatewaySessionService {
+ public:
+  // 同一角色在部署固定的目录中始终选中同一 Player 分片端点。
+  explicit GatewayClient(const SessionConfig& config)
+      : m_auth(session::Auth::NewStub(Channel(*config.m_auth))) {
+    for (const auto& remote : config.m_players) {
+      m_players.push_back(session::Player::NewStub(Channel(remote)));
+    }
+  }
+  // Auth 明确拒绝与提交结果未知分别向上返回。
+  TicketResult consume(std::string_view ticket) override {
+    session::Ticket input;
+    input.set_value(ticket.data(), ticket.size());
+    session::Identity out;
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
+    const auto status = m_auth->Consume(&context, input, &out);
+    if (status.ok() && out.account())
+      return {SessionStatus::Ready, out.account()};
+    return {status.error_code() == grpc::StatusCode::UNAUTHENTICATED
+                ? SessionStatus::Rejected
+                : SessionStatus::Unknown,
+            0};
+  }
+  // 绑定成功结果同时携带可信实体、承载代次和已核实的实际网络端点。
+  EnterResult enter(Id account, Id request_id, Id character, SpaceId space,
+                    std::string_view connection, bool reconnect) override {
+    session::Entry entry;
+    WriteEntry({.m_account = account,
+                .m_character = character,
+                .m_space = space,
+                .m_request = request_id,
+                .m_connection = std::string(connection),
+                .m_reconnect = reconnect},
+               &entry);
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
+    session::Outcome out;
+    auto& stub = m_players[character % m_players.size()];
+    if (!stub->Enter(&context, entry, &out).ok()) return {};
+    if (out.code() == session::Outcome::RETRY) return {SessionStatus::Retry};
+    if (out.code() == session::Outcome::REJECTED)
+      return {SessionStatus::Rejected};
+    if (out.code() != session::Outcome::READY || !out.scene_port() ||
+        out.scene_port() > 65535 || out.scene_host().empty())
+      return {};
+    auto route = ReadRoute(out.route());
+    return {
+        .m_status = SessionStatus::Ready,
+        .m_route = {.m_target = {space, route.m_binding},
+                    .m_worker = std::move(route.m_instance),
+                    .m_ownerEpoch = route.m_ownerEpoch,
+                    .m_endpoint = {out.scene_host(), static_cast<std::uint16_t>(
+                                                         out.scene_port())}},
+        .m_tick = route.m_tick};
+  }
+
+ private:
+  std::unique_ptr<session::Auth::Stub> m_auth;  // 登录票据消费。
+  std::vector<std::unique_ptr<session::Player::Stub>>
+      m_players;  // 按角色分片。
+};
+}  // namespace
+
+std::shared_ptr<GatewaySessionService> CreateGatewaySessions(
+    const SessionConfig& config) {
+  return std::make_shared<GatewayClient>(config);
+}
+std::unique_ptr<NetworkListener> ListenAuth(const SessionConfig& config,
+                                            NetLimits limits,
+                                            std::shared_ptr<AuthBackend> auth) {
+  return std::make_unique<Listener<AuthService>>(*config.m_listen, limits,
+                                                 std::move(auth));
+}
+std::unique_ptr<NetworkListener> ListenAdmissionControl(
+    const SessionConfig& config, NetLimits limits, std::string holder) {
+  return std::make_unique<Listener<ControlService>>(*config.m_listen, limits,
+                                                    std::move(holder));
+}
+std::unique_ptr<NetworkListener> ListenPlayer(const SessionConfig& config,
+                                              NetLimits limits,
+                                              GameWorker& worker) {
+  return std::make_unique<Listener<PlayerService>>(*config.m_listen, limits,
+                                                   config, worker);
+}
+std::unique_ptr<NetworkListener> ListenScene(const SessionConfig& config,
+                                             NetLimits limits,
+                                             const std::string& instance,
+                                             GameWorker& worker) {
+  return std::make_unique<Listener<SceneService>>(*config.m_attachListen,
+                                                  limits, instance, worker);
+}
+}  // namespace pop

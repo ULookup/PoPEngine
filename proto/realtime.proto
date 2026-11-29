@@ -15,6 +15,12 @@ enum MessageType {
   OBSERVER_QUERY = 8;        // 网关按可信观察者绑定读取已发布的可见集合。
   OBSERVER_VIEW = 9;         // Worker 返回同一 Tick 的可见实体。
   REPLICA_BLOCK = 10;        // 公网连接上的一个独立生命周期或位姿复制块。
+  BIND_CONNECTION = 11;   // 在本物理连接上消费一次短期票据。
+  ENTER_WORLD = 12;       // 已认证连接选择角色并请求入场。
+  RECONNECT = 13;         // 恢复角色，在新代次安装绑定。
+  SESSION_RESULT = 14;    // 可靠回送本次认证或角色接入结果。
+  PLAYER_INPUT = 15;      // 已绑定连接的连续完整控制状态。
+  REPLICA_POLL = 16;      // 已绑定观察者确认基线并请求下一次采样。
 }
 
 // 传输层完成边界检查后，应用再验证类型与载荷声明的字节数。
@@ -176,4 +182,50 @@ message ReplicaBlock {
   float y = 12;                 // 米，语义与 x 相同。
   float z = 13;                 // 米，语义与 x 相同。
   uint32 block_count = 14;      // 本次请求发出的实体块数，空批次为零。
+}
+
+// Gateway 通过受控 Auth 接口消费随机票据并将账号绑定到本连接。
+message BindConnection {
+  uint64 request_id = 1;  // 连接内用于关联这次认证应答的标识。
+  bytes ticket = 2;       // HTTPS 登录得到的 32 字节短期票据原文。
+}
+
+// 首次进入与重连共用请求结构。账号、实体与代次均取自服务端。
+message EnterWorld {
+  uint64 request_id = 1;    // 首次提交前确定，重试沿用同一标识。
+  uint64 character_id = 2;  // 申请控制的角色，由 Player 核对归属。
+  uint64 space_id = 3;      // 希望接入的场景，由 Control 核对席位。
+}
+
+// 会话命令的完成状态，区分已知拒绝、容量不足与结果待查。
+enum SessionResultStatus {
+  SESSION_UNKNOWN = 0;   // 结果未知。入场与重连沿用原请求查询或重试。
+  SESSION_READY = 1;     // 已绑定账号，或 Scene 已发布且 Gateway 已安装路由。
+  SESSION_REJECTED = 2;  // 请求、身份或当前绑定不满足条件。
+  SESSION_BUSY = 3;      // 暂无受理容量，尚未受理本次提交。
+  SESSION_RETRY = 4;     // 连接或已有流程暂未就绪，重试须沿用原请求号。
+}
+
+// 绑定连接仅返回状态。角色接入成功后返回路由对应身份与权威完成步。
+message SessionResult {
+  uint64 request_id = 1;          // 客户端提交的稳定标识。
+  SessionResultStatus status = 2; // 本次调用的完成状态。
+  uint64 character_id = 3;        // 已获准控制的角色。
+  uint64 space_id = 4;            // 已安装路由的目标场景。
+  uint64 entity_id = 5;           // 本场内归属于该角色的 Avatar。
+  uint64 entity_generation = 6;   // 当前 Avatar 的生命周期代次。
+  uint64 session_epoch = 7;       // 本物理连接获得的会话代次。
+  uint64 server_tick = 8;         // Scene 发布该会话绑定的权威 Tick。
+}
+
+// 公网连续输入只携带会话内序号和状态，身份与路由由 Gateway 补充。
+message PlayerInput {
+  uint64 input_seq = 1;  // 当前实体会话内单调递增。
+  bytes state = 2;       // 本次完整的控制状态。
+}
+
+// 对初次入场的完整基线及后续复制反馈；重连重新开始连接内的确认水位。
+message ReplicaPoll {
+  uint64 query_id = 1;              // 当前连接内的采样编号。
+  repeated BlockFeedback feedback = 2;  // 各独立实体块的确认或重建请求。
 }

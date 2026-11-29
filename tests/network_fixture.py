@@ -9,7 +9,11 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import threading
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+from local_certificates import issue_certificates
 
 
 def run_quic(driver, port, authority, request, *options):
@@ -20,42 +24,48 @@ def run_quic(driver, port, authority, request, *options):
     )
 
 
-def issue_certificates(directory, names):
-    """签发短期测试 CA 与各服务身份，可用同一身份测试双向 TLS。"""
-    root = Path(directory)
+class QuicSession:
+    """通过管道驱动同一条 MsQuic 连接，分别控制收发时机与消息类别。"""
 
-    def openssl(*args):
-        subprocess.run(
-            ["openssl", *args], cwd=root, check=True, capture_output=True,
-            timeout=10,
-        )
+    def __init__(self, process):
+        self.process = process
 
-    openssl(
-        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-subj", "/CN=PopEngine test CA", "-addext",
-        "basicConstraints=critical,CA:TRUE", "-addext",
-        "keyUsage=critical,keyCertSign", "-keyout", "ca.key", "-out", "ca.crt",
-    )
-    for serial, name in enumerate(names, start=2):
-        openssl(
-            "req", "-new", "-newkey", "rsa:2048", "-nodes",
-            "-subj", f"/CN={name}", "-keyout", f"{name}.key",
-            "-out", f"{name}.csr",
-        )
-        san = f"DNS:{name}"
-        if name == "localhost":
-            san += ",IP:127.0.0.1"
-        (root / "leaf.ext").write_text(
-            "basicConstraints=critical,CA:FALSE\n"
-            "keyUsage=critical,digitalSignature,keyEncipherment\n"
-            "extendedKeyUsage=serverAuth,clientAuth\n"
-            f"subjectAltName={san}\n"
-        )
-        openssl(
-            "x509", "-req", "-days", "1", "-in", f"{name}.csr",
-            "-CA", "ca.crt", "-CAkey", "ca.key", "-set_serial", str(serial),
-            "-extfile", "leaf.ext", "-out", f"{name}.crt",
-        )
+    def send(self, channel, frame):
+        """把一个完整信封交给指定通道，S 代表可靠流，D 代表数据报。"""
+        self.process.stdin.write(channel + framed(frame))
+        self.process.stdin.flush()
+
+    def read(self):
+        """驱动在有限期限内等待一帧并报告到达通道，协议错误显示实际诊断。"""
+        self.process.stdin.write(b"R")
+        self.process.stdin.flush()
+        header = self.process.stdout.read(5)
+        if len(header) != 5:
+            raise RuntimeError(f"QUIC 驱动提前退出 {self.process.stderr.read()!r}")
+        size, = struct.unpack("!I", header[1:])
+        if not 0 < size <= 65536 or header[:1] not in (b"D", b"S"):
+            raise RuntimeError(f"QUIC 驱动返回错误长度或通道 {header!r}")
+        data = self.process.stdout.read(size)
+        if len(data) != size:
+            raise RuntimeError("QUIC 驱动返回不完整帧")
+        return header[:1], data
+
+
+@contextmanager
+def quic_session(driver, port, authority):
+    """在同一握手内执行多个步骤，异常时也回收驱动及其网络连接。"""
+    with subprocess.Popen(
+        [driver, "127.0.0.1", str(port), authority, "session"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            yield QuicSession(process)
+            process.stdin.close()
+            if process.wait(timeout=7):
+                raise RuntimeError(f"QUIC 驱动退出失败 {process.stderr.read()!r}")
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def free_port():

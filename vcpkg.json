@@ -7,9 +7,9 @@
   "default-features": ["network-sdk"],
   "features": {
     "network-sdk": {
-      "description": "从锁定基线构建 Boost、OpenSSL、Protobuf 与 gRPC；MsQuic 采用独立共享库以隔离其 TLS 后端。",
+      "description": "从锁定基线构建 Boost、OpenSSL、Protobuf、gRPC 与 Auth 的 libargon2。MsQuic 使用独立共享库隔离 TLS 后端。",
       "dependencies": [
-        "boost-asio", "boost-beast", "openssl", "protobuf",
+        "argon2", "boost-asio", "boost-beast", "openssl", "protobuf",
         { "name": "grpc", "features": ["codegen"] }
       ]
     }

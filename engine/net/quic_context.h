@@ -40,7 +40,7 @@ using Handle = std::unique_ptr<QUIC_HANDLE, void(QUIC_API*)(HQUIC)>;
 // 一个端点拥有一份注册与配置，关闭注册会等待其连接回调退出。
 class Context {
  public:
-  // 初始化库、ALPN、数据报预算和 TLS。客户端允许服务器打开一条回执流。
+  // 初始化库、ALPN、数据报预算和 TLS。每端允许对方打开一条有序上行或下行流。
   Context(const QUIC_CREDENTIAL_CONFIG& credentials,
           std::chrono::milliseconds timeout, bool receive_datagrams = true) {
     const QUIC_API_TABLE* api = nullptr;
@@ -61,8 +61,7 @@ class Context {
     settings.IsSet.HandshakeIdleTimeoutMs = TRUE;
     settings.IdleTimeoutMs = timeout.count();
     settings.IsSet.IdleTimeoutMs = TRUE;
-    settings.PeerUnidiStreamCount =
-        (credentials.Flags & QUIC_CREDENTIAL_FLAG_CLIENT) ? 1 : 0;
+    settings.PeerUnidiStreamCount = 1;
     settings.IsSet.PeerUnidiStreamCount = TRUE;
 
     HQUIC configuration = nullptr;

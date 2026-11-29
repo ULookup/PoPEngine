@@ -1,0 +1,20 @@
+# 编译 Auth、Player、Control 和 Scene 的私有会话 RPC 与正式进程适配。
+find_package(etcd-cpp-api CONFIG REQUIRED)
+find_package(cpprestsdk CONFIG REQUIRED)
+if(TARGET gRPC::grpc_cpp_plugin)
+  set(session_plugin "$<TARGET_FILE:gRPC::grpc_cpp_plugin>")
+else()
+  find_program(session_plugin grpc_cpp_plugin REQUIRED)
+endif()
+set(session_proto "${CMAKE_CURRENT_SOURCE_DIR}/session_rpc.proto")
+add_custom_command(
+  OUTPUT session_rpc.pb.cc session_rpc.pb.h session_rpc.grpc.pb.cc session_rpc.grpc.pb.h
+  COMMAND pop_protoc "-I${CMAKE_CURRENT_SOURCE_DIR}" "--cpp_out=${CMAKE_CURRENT_BINARY_DIR}"
+          "--grpc_out=${CMAKE_CURRENT_BINARY_DIR}" "--plugin=protoc-gen-grpc=${session_plugin}"
+          "${session_proto}"
+  DEPENDS "${session_proto}" pop_protoc VERBATIM)
+add_library(pop_sessions endpoints.cc directory.cc session_rpc.pb.cc session_rpc.grpc.pb.cc)
+target_include_directories(pop_sessions PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}")
+target_link_libraries(pop_sessions PRIVATE pop_admission pop_auth_backend
+  pop_cluster_guard pop_control_endpoints etcd-cpp-api cpprestsdk::cpprest ${control_grpc} pop_protobuf)
+target_compile_options(pop_sessions PRIVATE -Wall -Wextra -Wpedantic)

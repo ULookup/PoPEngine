@@ -1,4 +1,5 @@
-// 将公网样例输入映射到可信会话，在有界表中保存回送连接直到 Scene 回执或超时。
+// 将 TCP/TLS 与 QUIC 公网连接绑定到已认证角色，按可信路由投递输入与复制请求。
+// 回环样例独立使用显式配置的身份，各连接的会话与基线状态独立。
 #include <openssl/crypto.h>
 
 #include <array>
@@ -6,18 +7,16 @@
 #include <stdexcept>
 #include <utility>
 
-#include "engine/core/log.h"
-#include "engine/net/input_forwarder.h"
-#include "engine/net/observer_replication.h"
-#include "engine/net/pending_replies.h"
+#include "engine/net/gateway_admission.h"
+#include "engine/net/gateway_worker_link.h"
 #include "engine/net/quic_transport.h"
 #include "engine/net/realtime.h"
-#include "engine/net/state_channel.h"
 #include "engine/net/tls_transport.h"
 #include "engine/net/wire_frame.h"
 
 namespace pop {
 namespace {
+
 // 隔离驱动每次验收生成一份独立的 32 字节随机凭据。
 using FixtureToken = std::array<char, 32>;
 
@@ -32,150 +31,199 @@ FixtureToken ReadToken(const std::string& path) {
   return token;
 }
 
-// 网关持有适配器，逆序析构保证公网回调退出后再关闭内网和回执表。
+// 两种传输均为每条物理连接复制一次该上下文，首次合法使用时分配对象。
+struct PublicConnection {
+  std::shared_ptr<GatewayPeer> m_peer;  // 正式连接的身份和已安装的角色路由。
+  std::shared_ptr<ObserverReplication> m_fixtureObserver;  // 回环复制水位。
+};
+
+// 客户端只可提交递增序号与有界完整状态，QUIC 连续输入使用数据报。
+bool ValidInput(Id sequence, const std::string& state,
+                std::optional<QuicChannel> channel) {
+  return channel != QuicChannel::Stream && sequence && !state.empty() &&
+         state.size() <= MAX_CONTROL_BYTES;
+}
+
+// 网关持有适配器，逆序析构使公网回调退出后才停止会话与 Worker 通道。
 class RealtimeGateway final : public NetworkListener {
  public:
-  // TLS 与 QUIC 只负责传输，身份与转发校验走同一入口。
-  RealtimeGateway(const GatewayNetwork& config, NetLimits limits)
-      : m_route(config.m_route), m_pending(limits, OnTimeout) {
-    if (m_route) {
-      m_token = ReadToken(m_route->m_tokenFile);
+  // 身份由受控会话服务授权，离线配置可只装配隔离样例入口。
+  RealtimeGateway(const GatewayNetwork& config, NetLimits limits,
+                  std::shared_ptr<GatewaySessionService> service) {
+    if (config.m_fixture) {
+      m_token = ReadToken(config.m_fixture->m_tokenFile);
+      m_fixture = config.m_fixture->m_route;
+      m_fixtureLink = std::make_unique<GatewayWorkerLink>(config, limits);
     }
-    m_scene = StartTlsClient(
-        config.m_scene, config.m_internalTls, limits,
-        [this](WireBytes bytes, SendFrame) { receiveReceipt(bytes); });
-    m_forwarder = std::make_unique<InputForwarder>(
-        *m_scene, limits,
-        [this](Id request, Id seq, SpaceId space, wire::InputStatus status) {
-          finish(request, seq, space, 0, status);
-        });
-    m_states = StartStateChannel(config, limits);
-    // TCP 和 QUIC 为每个连接拷贝一份初始回调，首次合法采样再分配复制状态。
-    auto receive = [this, observer = std::shared_ptr<ObserverReplication>{}](
-                       WireBytes bytes, SendFrame reply) mutable {
-      forward(bytes, std::move(reply), observer);
+    if (service) {
+      m_admission = std::make_unique<GatewayAdmission>(config, limits,
+                                                       std::move(service));
+    }
+    auto receive = [this, connection = PublicConnection{}](
+                       WireBytes bytes, SendFrame reply,
+                       std::optional<QuicChannel> channel) mutable {
+      forward(bytes, std::move(reply), connection, channel);
     };
-    m_tcp =
-        StartTlsListener(config.m_ingress, config.m_publicTls, limits, receive);
+    m_tcp = StartTlsListener(
+        config.m_ingress, config.m_publicTls, limits,
+        [receive](WireBytes bytes, SendFrame reply) mutable {
+          receive(std::move(bytes), std::move(reply), std::nullopt);
+        });
     m_quic = StartQuicListener(config.m_ingress, config.m_publicTls, limits,
                                receive);
   }
 
  private:
-  // 请求已交给内网后，回执超时只能报告结果未知。
-  static void OnTimeout(const ReplyRoute& route, Id request) {
-    ReplyToInput(route.m_send, request, route.m_clientId, route.m_space, 0,
-                 wire::UNKNOWN);
-  }
-
-  // 入队失败和权威回执均须匹配本次转发的序号及 Space。
-  void finish(Id request, Id sequence, SpaceId space, Tick tick,
-              wire::InputStatus status) {
-    if (auto route = m_pending.take(request, space, sequence)) {
-      ReplyToInput(route->m_send, request, sequence, space, tick, status);
-    }
-  }
-
   // 仅当显式安装了回环身份且等长凭据匹配时才允许样例协议。
   bool authorized(const std::string& token) const {
-    return m_route && token.size() == m_token.size() &&
+    return m_fixture && token.size() == m_token.size() &&
            CRYPTO_memcmp(token.data(), m_token.data(), m_token.size()) == 0;
   }
 
-  // 对端内网连接已通过身份验证，回执仍需匹配本次转发的关联字段。
-  void receiveReceipt(const WireBytes& bytes) {
-    auto frame = DecodeFrame(bytes);
-    wire::InputReceipt receipt;
-    if (frame && frame->message_type() == wire::INPUT_RECEIPT &&
-        receipt.ParseFromString(frame->payload()) &&
-        wire::InputStatus_IsValid(receipt.status()) &&
-        (receipt.status() != wire::APPLIED || receipt.server_tick() != 0)) {
-      finish(receipt.request_id(), receipt.input_seq(), receipt.space_id(),
-             receipt.server_tick(), receipt.status());
+  // 从该物理连接取得已安装的可信路由，继续以同一个不可变绑定处理此帧。
+  void characterMessage(const wire::Envelope& frame, SendFrame reply,
+                        const std::shared_ptr<GatewayPeer>& peer,
+                        std::optional<QuicChannel> channel,
+                        std::int64_t expires) {
+    std::shared_ptr<GatewayAvatar> avatar;
+    bool revoked = false;
+    if (peer) {
+      std::lock_guard lock(peer->m_mutex);
+      avatar = peer->m_avatar;
+      revoked = peer->m_revoked;
     }
+    if (frame.message_type() == wire::PLAYER_INPUT) {
+      wire::PlayerInput input;
+      if (!input.ParseFromString(frame.payload()) ||
+          !ValidInput(input.input_seq(), input.state(), channel) || !avatar ||
+          (!revoked && !avatar->m_observer->controlReady())) {
+        ReplyToInput(reply, 0, input.input_seq(), 0, 0,
+                     revoked ? wire::STALE : wire::REJECTED);
+        return;
+      }
+      avatar->m_link->input(avatar->m_route, input.input_seq(),
+                            std::move(*input.mutable_state()), expires,
+                            BoundReply(peer, avatar, std::move(reply), true));
+      return;
+    }
+    wire::ReplicaPoll poll;
+    if (!poll.ParseFromString(frame.payload()) || !poll.query_id() ||
+        poll.feedback_size() > MAX_OBSERVER_BLOCKS || !avatar || revoked) {
+      ReplyReplicaStatus(
+          reply, poll.query_id(), 0,
+          revoked ? wire::STATE_STALE_ROUTE : wire::STATE_REJECTED);
+      return;
+    }
+    poll.DiscardUnknownFields();
+    avatar->m_link->states().replicate(
+        {.m_queryId = poll.query_id(),
+         .m_feedback = std::move(*poll.mutable_feedback())},
+        avatar->m_route, avatar->m_observer,
+        BoundReply(peer, avatar, std::move(reply)));
   }
 
-  // 客户端只能提供完整输入和序号，所有路由字段来自已装配的可信上下文。
-  void forward(const WireBytes& bytes, SendFrame reply,
-               std::shared_ptr<ObserverReplication>& observer) {
-    const auto expires = UnixMilliseconds() + INPUT_LIFETIME.count();
-    auto frame = DecodeFrame(bytes);
-    if (frame && frame->message_type() == wire::SAMPLE_REPLICA_POLL) {
+  // 仅处理已发布的隔离驱动消息，样例令牌无法授予账号或正式路由。
+  void fixtureMessage(const wire::Envelope& frame, SendFrame reply,
+                      PublicConnection& connection,
+                      std::optional<QuicChannel> channel,
+                      std::int64_t expires) {
+    if (frame.message_type() == wire::SAMPLE_REPLICA_POLL) {
       wire::SampleReplicaPoll poll;
-      if (!poll.ParseFromString(frame->payload()) || !poll.query_id() ||
+      if (!poll.ParseFromString(frame.payload()) || !poll.query_id() ||
           poll.feedback_size() > MAX_OBSERVER_BLOCKS ||
           !authorized(poll.fixture_token())) {
         ReplyReplicaStatus(reply, poll.query_id(), 0, wire::STATE_REJECTED);
       } else {
-        if (!observer) {
-          observer = std::make_shared<ObserverReplication>();
+        if (!connection.m_fixtureObserver) {
+          connection.m_fixtureObserver =
+              std::make_shared<ObserverReplication>();
         }
-        m_states->replicate(std::move(poll), *m_route, observer,
-                            std::move(reply));
+        poll.DiscardUnknownFields();
+        m_fixtureLink->states().replicate(
+            {.m_queryId = poll.query_id(),
+             .m_feedback = std::move(*poll.mutable_feedback())},
+            *m_fixture, connection.m_fixtureObserver, std::move(reply));
       }
       return;
     }
-    if (frame && frame->message_type() == wire::SAMPLE_STATE_QUERY) {
+    if (frame.message_type() == wire::SAMPLE_STATE_QUERY) {
       wire::SampleStateQuery query;
-      if (!query.ParseFromString(frame->payload()) || !query.query_id() ||
+      if (!query.ParseFromString(frame.payload()) || !query.query_id() ||
           !authorized(query.fixture_token())) {
         ReplyStateStatus(reply, query.query_id(), 0, wire::STATE_REJECTED);
       } else {
-        m_states->query(query.query_id(), *m_route, std::move(reply));
+        m_fixtureLink->states().query(query.query_id(), *m_fixture,
+                                      std::move(reply));
       }
       return;
     }
-    if (!frame || frame->message_type() != wire::SAMPLE_INPUT) {
-      ReplyToInput(reply, 0, 0, 0, 0,
-                   frame ? wire::UNSUPPORTED : wire::REJECTED);
-      return;
-    }
     wire::SampleInput sample;
-    if (!sample.ParseFromString(frame->payload()) ||
-        !authorized(sample.fixture_token()) || !sample.input_seq() ||
-        sample.state().empty() || sample.state().size() > MAX_CONTROL_BYTES) {
+    if (!sample.ParseFromString(frame.payload()) ||
+        !authorized(sample.fixture_token()) ||
+        !ValidInput(sample.input_seq(), sample.state(), channel)) {
       ReplyToInput(reply, 0, sample.input_seq(), 0, 0, wire::REJECTED);
       return;
     }
-
-    const auto& target = m_route->m_target;
-    const auto seq = sample.input_seq();
-    const auto request = m_pending.reserve(seq, target.m_space, reply);
-    if (!request) {
-      ReplyToInput(reply, 0, seq, target.m_space, 0, wire::BUSY);
-      return;
-    }
-
-    wire::RoutedInput input;
-    input.set_request_id(request);
-    input.set_input_seq(seq);
-    input.set_entity_id(target.m_binding.m_entity);
-    input.set_entity_generation(target.m_binding.m_generation);
-    input.set_session_epoch(target.m_binding.m_sessionEpoch);
-    input.set_expires_at_unix_ms(expires);
-    input.mutable_state()->swap(*sample.mutable_state());
-
-    LOG_INFO("event=gateway_input request={} space={} input_seq={}", request,
-             target.m_space, seq);
-    m_forwarder->post(target.m_space, INITIAL_SPACE_OWNER_EPOCH,
-                      m_route->m_worker, std::move(input));
+    m_fixtureLink->input(*m_fixture, sample.input_seq(),
+                         std::move(*sample.mutable_state()), expires,
+                         std::move(reply));
   }
 
-  std::optional<FixtureRoute> m_route;  // 回环验收的目标；空时拒绝样例身份。
-  FixtureToken m_token{};               // 启动时注入的验收凭据。
-  PendingReplies m_pending;             // 有界的在途回执表。
-  std::unique_ptr<TlsClient> m_scene;   // 已验证 Worker 身份的关键消息通道。
-  std::unique_ptr<InputForwarder> m_forwarder;  // 批量投递输入，单独核算积压。
-  std::unique_ptr<StateChannel> m_states;       // 普通状态使用独立连接与预算。
-  std::unique_ptr<NetworkListener> m_tcp;       // TCP/TLS 兼容入口。
-  std::unique_ptr<NetworkListener> m_quic;      // MsQuic 公网入口。
+  // 认证命令只走可靠通道；输入和采样共享同一物理连接已安装的可信身份。
+  void forward(const WireBytes& bytes, SendFrame reply,
+               PublicConnection& connection,
+               std::optional<QuicChannel> channel) {
+    const auto expires = UnixMilliseconds() + INPUT_LIFETIME.count();
+    auto frame = DecodeFrame(bytes);
+    if (!frame) {
+      ReplyToInput(reply, 0, 0, 0, 0, wire::REJECTED);
+      return;
+    }
+    switch (frame->message_type()) {
+      case wire::BIND_CONNECTION:
+      case wire::ENTER_WORLD:
+      case wire::RECONNECT:
+        if (m_admission) {
+          if (!connection.m_peer) {
+            connection.m_peer = std::make_shared<GatewayPeer>();
+          }
+          m_admission->submit(*frame, connection.m_peer,
+                              channel != QuicChannel::Datagram,
+                              std::move(reply));
+          return;
+        }
+        break;
+      case wire::PLAYER_INPUT:
+      case wire::REPLICA_POLL:
+        characterMessage(*frame, std::move(reply), connection.m_peer, channel,
+                         expires);
+        return;
+      case wire::SAMPLE_REPLICA_POLL:
+      case wire::SAMPLE_STATE_QUERY:
+      case wire::SAMPLE_INPUT:
+        fixtureMessage(*frame, std::move(reply), connection, channel, expires);
+        return;
+      default:
+        break;
+    }
+    ReplyToInput(reply, 0, 0, 0, 0, wire::UNSUPPORTED);
+  }
+
+  std::optional<SceneRoute> m_fixture;               // 只用于回环夹具的目标。
+  FixtureToken m_token{};                            // 启动时注入的验收凭据。
+  std::unique_ptr<GatewayWorkerLink> m_fixtureLink;  // 静态验收的 Worker 通道。
+  std::unique_ptr<GatewayAdmission>
+      m_admission;                          // 正式会话与动态 Worker 通道。
+  std::unique_ptr<NetworkListener> m_tcp;   // TCP/TLS 兼容入口。
+  std::unique_ptr<NetworkListener> m_quic;  // MsQuic 公网入口。
 };
 
 }  // namespace
 
 std::unique_ptr<NetworkListener> StartRealtimeGateway(
-    const GatewayNetwork& config, NetLimits limits) {
-  return std::make_unique<RealtimeGateway>(config, limits);
+    const GatewayNetwork& config, NetLimits limits,
+    std::shared_ptr<GatewaySessionService> sessions) {
+  return std::make_unique<RealtimeGateway>(config, limits, std::move(sessions));
 }
 
 }  // namespace pop

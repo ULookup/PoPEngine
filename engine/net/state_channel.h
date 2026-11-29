@@ -12,6 +12,7 @@ namespace pop {
 
 class GameWorker;
 class ObserverReplication;
+struct ReplicationRequest;
 
 // 网关持有一条专用 mTLS 连接，按内网请求号将采样结果送回原观察连接。
 class StateChannel {
@@ -19,13 +20,14 @@ class StateChannel {
   // 回收通道及其所有在途查询。
   virtual ~StateChannel() = default;
 
+  // 在会话线程上等待状态通道握手，供首次入场安装路由。
+  virtual bool waitReady(TimePoint deadline) = 0;
+
   // 为已验证身份查询其 Space；query_id 由调用连接解释。
-  virtual void query(Id query_id, const FixtureRoute& route,
-                     SendFrame reply) = 0;
+  virtual void query(Id query_id, const SceneRoute& route, SendFrame reply) = 0;
 
   // 按可信绑定获取同一 Tick 的 AOI 采样，回到原连接上推进确认水位。
-  virtual void replicate(wire::SampleReplicaPoll poll,
-                         const FixtureRoute& route,
+  virtual void replicate(ReplicationRequest request, const SceneRoute& route,
                          std::shared_ptr<ObserverReplication> observer,
                          SendFrame reply) = 0;
 };
@@ -41,7 +43,7 @@ void ReplyStateStatus(const SendFrame& reply, Id query_id, SpaceId space,
 // 在 Worker 核对实例、承载代次及隔离身份，复制最近一次发布的快照。
 void ServeStateQuery(const wire::Envelope& envelope,
                      const std::string& instance,
-                     const std::optional<FixtureBinding>& fixture,
+                     const std::optional<SceneBinding>& fixture,
                      const GameWorker& worker, const SendFrame& send);
 
 // 在已认证的网关连接上按完整会话绑定读取已发布的观察视图。

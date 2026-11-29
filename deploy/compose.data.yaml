@@ -1,0 +1,48 @@
+# 为需要阶段三数据模块的开发拓扑补充 RabbitMQ 与覆盖全部槽位的三主 Redis 集群。
+x-redis: &redis
+  image: redis:7.2.5
+  command: [redis-server, /etc/pop/redis.conf]
+  environment: {REDISCLI_AUTH: "${POP_DATA_SECRET:?run prepare_local.py}"}
+  healthcheck:
+    test: [CMD, redis-cli, ping]
+    interval: 3s
+    timeout: 3s
+    retries: 30
+services:
+  rabbitmq:
+    image: rabbitmq:3.12.1
+    hostname: rabbitmq
+    environment: {RABBITMQ_DEFAULT_USER: pop, RABBITMQ_DEFAULT_PASS: "${POP_DATA_SECRET}", RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2"}
+    volumes: [broker:/var/lib/rabbitmq]
+  redis-a:
+    <<: *redis
+    volumes: ["${POP_LOCAL_DIR}/redis.conf:/etc/pop/redis.conf:ro", cache-a:/data]
+  redis-b:
+    <<: *redis
+    volumes: ["${POP_LOCAL_DIR}/redis.conf:/etc/pop/redis.conf:ro", cache-b:/data]
+  redis-c:
+    <<: *redis
+    volumes: ["${POP_LOCAL_DIR}/redis.conf:/etc/pop/redis.conf:ro", cache-c:/data]
+  redis-slots:
+    image: redis:7.2.5
+    environment: {REDISCLI_AUTH: "${POP_DATA_SECRET}"}
+    depends_on:
+      redis-a: {condition: service_healthy}
+      redis-b: {condition: service_healthy}
+      redis-c: {condition: service_healthy}
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        if redis-cli -h redis-a cluster info | grep -q 'cluster_slots_assigned:16384'; then exit 0; fi
+        set --
+        for host in redis-a redis-b redis-c; do
+          addr=$$(getent ahostsv4 "$$host" | awk 'NR==1 {print $$1}')
+          test -n "$$addr"
+          set -- "$$@" "$$addr:6379"
+        done
+        exec redis-cli --cluster create "$$@" --cluster-replicas 0 --cluster-yes
+volumes:
+  broker:
+  cache-a:
+  cache-b:
+  cache-c:

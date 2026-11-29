@@ -144,9 +144,12 @@ def run_fixture(driver, root, stack, passwords):
                RABBITMQ_DEFAULT_USER="sample", RABBITMQ_DEFAULT_PASS=mq_secret,
                RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS="+S 2:2",
                RABBITMQ_CTL_ERL_ARGS="+S 1:1", REDISCLI_AUTH=redis_secret)
+    schema_dir = ROOT / "tests/fixtures/phase3/storage"
     db = container("db", "mysql:8.0.44",
                    ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_USER",
-                    "-e", "MYSQL_PASSWORD", "-e", "MYSQL_DATABASE"], env=env)
+                    "-e", "MYSQL_PASSWORD", "-e", "MYSQL_DATABASE",
+                    "--mount", f"type=bind,src={schema_dir},dst=/opt/pop/fixture,ro"],
+                   env=env)
     broker = container("mq", "rabbitmq:3.12.1",
                        ["-e", "RABBITMQ_DEFAULT_USER", "-e", "RABBITMQ_DEFAULT_PASS",
                         "-e", "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS",
@@ -162,9 +165,9 @@ def run_fixture(driver, root, stack, passwords):
                        ["redis-server", "/tmp/redis.conf"]) for index in range(3)]
 
     sql_env = dict(os.environ, MYSQL_PWD=admin_secret)
-    mysql = ["docker", "exec", "-i", "-e", "MYSQL_PWD", db, "mysql",
+    mysql = ["docker", "exec", "-i", "-w", "/opt/pop/fixture", "-e", "MYSQL_PWD", db, "mysql",
              "--protocol=tcp", "-h127.0.0.1", "-uroot", "--batch", "--raw",
-             "--skip-column-names", "--unbuffered", "sample"]
+             "--skip-comments", "--skip-column-names", "--unbuffered", "sample"]
 
     def sql(statement, check=True):
         """在当前隔离库的管理会话中执行准备或观察语句。"""
@@ -183,8 +186,8 @@ def run_fixture(driver, root, stack, passwords):
 
     retry("MySQL 接受主库事务", lambda: sql("SELECT 1", False).stdout.strip() == "1",
           timeout=90)
-    sql((ROOT / "storage/schema.sql").read_text()
-        + "\nINSERT INTO sample_counter(aggregate_id) VALUES(42);")
+    sql("SOURCE schema.sql")
+    sql("INSERT INTO sample_counter(aggregate_id) VALUES(42)")
     router_port = router_endpoint(stack, root, address(db))
     retry("RabbitMQ 监听 AMQP", broker_ready, timeout=60)
     for node in nodes:
@@ -201,7 +204,7 @@ def run_fixture(driver, root, stack, passwords):
                       POP_AMQP_URI=f"amqp://sample:{mq_secret}@{address(broker)}:5672/",
                       POP_REDIS_HOST=redis_hosts[0], POP_REDIS_PORT="6379",
                       POP_REDIS_PASSWORD=redis_secret,
-                      POP_WORKER_CONFIG=str(ROOT / "configs/game_worker.yaml"))
+                      POP_WORKER_CONFIG=str(ROOT / "tests/fixtures/runtime/two_spaces.yaml"))
 
     def drive(mode):
         """对外部驱动给出本次实例的地址、凭据和明确的等待上限。"""

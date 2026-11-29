@@ -1,0 +1,129 @@
+{{/* 每种角色只挂载所需身份。Worker 的镜像更新由排空脚本逐个触发。 */}}
+{{- range $role := list "gateway" "game_worker" "platform" "control" }}
+{{- $worker := eq $role "game_worker" }}
+{{- $control := eq $role "control" }}
+{{- $name := printf "%s-%s" $.Release.Name (replace "_" "-" $role) }}
+{{- $body := default ($.Files.Get (printf "files/%s.yaml" $role)) (index $.Values.config $role) | replace "popengine-phase5" $.Values.artifact | replace "host: worker," (printf "host: %s-game-worker," $.Release.Name) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config-{{ $.Release.Revision }}
+immutable: true
+data:
+  {{ $role }}.yaml: |
+{{ $body | indent 4 }}
+---
+apiVersion: apps/v1
+kind: {{ ternary "StatefulSet" "Deployment" $worker }}
+metadata:
+  name: {{ $name }}
+spec:
+  replicas: {{ ternary (int $.Values.workers) 1 $worker }}
+  {{- if $worker }}
+  serviceName: {{ $name }}
+  podManagementPolicy: Parallel
+  updateStrategy: {type: OnDelete}
+  {{- end }}
+  selector:
+    matchLabels: {app.kubernetes.io/instance: {{ $.Release.Name }}, app.kubernetes.io/component: {{ $role }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/instance: {{ $.Release.Name }}, app.kubernetes.io/component: {{ $role }}}
+      {{- if or $worker $control }}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9464"}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532}
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: server
+          image: {{ $.Values.image | quote }}
+          imagePullPolicy: {{ $.Values.pullPolicy }}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          {{- if $worker }}
+          command: ["/usr/bin/python3", "/opt/pop/tools/worker_node.py"]
+          args: ["--worker", "/opt/pop/bin/game_worker", "--config", "/etc/pop/game_worker.yaml", "--endpoint", "$(POD_IP):7400", "--scene-endpoint", "$(POD_IP):7401", "--artifact", {{ $.Values.artifact | quote }}]
+          readinessProbe:
+            exec: {command: ["/usr/bin/python3", "-c", "from pathlib import Path; import sys; sys.exit(not Path('/tmp/worker.ready').is_file())"]}
+            periodSeconds: 3
+          {{- else if $control }}
+          command: ["/usr/bin/python3", "/opt/pop/tools/space_manager.py"]
+          args: ["serve", "--control", "/opt/pop/bin/control", "--config", "/etc/pop/control.yaml", "--socket", "/tmp/pop/control.sock"]
+          readinessProbe:
+            exec: {command: ["/usr/bin/python3", "-c", "from pathlib import Path; import sys; sys.exit(not Path('/tmp/pop/control.sock').is_socket())"]}
+            periodSeconds: 5
+          {{- else }}
+          command: [{{ printf "/opt/pop/bin/%s" $role | quote }}]
+          args: ["--config", {{ printf "/etc/pop/%s.yaml" $role | quote }}]
+          {{- if eq $role "platform" }}
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}}
+          {{- else }}
+          readinessProbe: {tcpSocket: {port: 7443}}
+          {{- end }}
+          {{- end }}
+          {{- if or $worker $control }}
+          envFrom: [{secretRef: {name: {{ ternary $.Values.workerBackendSecret $.Values.backendSecret $worker }}}}]
+          env:
+            - {name: POP_WORLD, value: {{ $.Values.world | quote }}}
+            - {name: POP_METRICS_LISTEN, value: "0.0.0.0:9464"}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ $.Values.otlpEndpoint | quote }}}
+            {{- if $worker }}
+            - {name: POP_WORKER_READY_FILE, value: /tmp/worker.ready}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            {{- else }}
+            - {name: POP_CLUSTER_CA, value: /etc/pop/tls/ca.crt}
+            - {name: POP_CLUSTER_CERT, value: /etc/pop/tls/tls.crt}
+            - {name: POP_CLUSTER_KEY, value: /etc/pop/tls/tls.key}
+            - {name: POP_CLUSTER_SERVER_NAME, value: worker}
+            {{- end }}
+          {{- end }}
+          resources: {{ $.Values.resources | toJson }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/pop, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+            {{- if and $worker $.Values.workerResourcesClaim }}
+            - {name: resources, mountPath: /opt/pop/resources, readOnly: true}
+            {{- end }}
+            {{- if index $.Values.backendTlsSecrets $role }}
+            - {name: backend-tls, mountPath: /etc/pop/backend, readOnly: true}
+            {{- end }}
+            {{- if ne $role "platform" }}
+            - {name: tls, mountPath: /etc/pop/tls, readOnly: true}
+            {{- end }}
+      volumes:
+        - {name: config, configMap: {name: {{ $name }}-config-{{ $.Release.Revision }}}}
+        - {name: tmp, emptyDir: {}}
+        {{- if and $worker $.Values.workerResourcesClaim }}
+        - {name: resources, persistentVolumeClaim: {claimName: {{ $.Values.workerResourcesClaim | quote }}, readOnly: true}}
+        {{- end }}
+        {{- with index $.Values.backendTlsSecrets $role }}
+        - {name: backend-tls, secret: {secretName: {{ . }}, defaultMode: 0440}}
+        {{- end }}
+        {{- if ne $role "platform" }}
+        - {name: tls, secret: {secretName: {{ index $.Values.tlsSecrets $role }}, defaultMode: 0440}}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  {{- if $worker }}
+  clusterIP: None
+  {{- end }}
+  selector: {app.kubernetes.io/instance: {{ $.Release.Name }}, app.kubernetes.io/component: {{ $role }}}
+  ports:
+    {{- if eq $role "gateway" }}
+    - {name: quic, protocol: UDP, port: 7443}
+    - {name: tls, protocol: TCP, port: 7443}
+    {{- else if $worker }}
+    - {name: admin, port: 7400}
+    - {name: scene, port: 7401}
+    {{- else if $control }}
+    - {name: grpc, port: 7410}
+    {{- else }}
+    - {name: http, port: 8080}
+    {{- end }}
+{{- end }}

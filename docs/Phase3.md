@@ -12,11 +12,11 @@
 | 消费与补投 | `consumeOne` 从指定 quorum queue 接收。消费事务同时记录 Inbox 和样例计数投影；保存每个事件身份及其参数。 | 同一事实重投只产生一次持久修改。缓存投影成功后才 ACK；消费事务已提交而缓存写失败时，重投可补写缓存。达到尝试预算转入该订阅的隔离队列，`replayOne` 保留原事件身份。 |
 | 缓存重建 | `SampleReadView` 通过 redis-plus-plus 访问 Redis Cluster。每个聚合的版本与绝对计数写入同一个哈希键。 | `beginRebuild` 返回该聚合的持久快照版本，`finishRebuild` 读取本次高水位并分页追赶。Redis 原子比较版本，旧事件不能覆盖新值。更晚的提交由订阅继续投影。 |
 
-五张 `sample_*` 表只在显式加载样例 DDL 的库中创建。四个现有进程沿用原启动配置。阶段三的无界面驱动装配数据模块和真实 GameWorker，登录、资产和战斗协议由后续阶段的使用方接入。[样例 DDL](../storage/schema.sql) · [数据库入口](../storage/sample_repository.h) · [消息入口](../messaging/sample_messaging.h) · [缓存入口](../engine/cache/sample_read_view.h)
+DataRecovery 从测试夹具装配五张计数样例表、数据库执行池、消息与缓存适配器，并使用真实 GameWorker 检查数据库等待期间的 Tick。登录和资产服务在相应阶段定义自己的业务表。[样例建表顺序](../tests/fixtures/phase3/storage/schema.sql) · [操作表及独立 ODB 映射](../tests/fixtures/phase3/storage/tables/sample_operation.odb) · [数据库入口](../tests/fixtures/phase3/storage/sample_repository.h) · [消息入口](../tests/fixtures/phase3/messaging/sample_messaging.h) · [缓存入口](../tests/fixtures/phase3/cache/sample_read_view.h)
 
 ## 构建与隔离验收
 
-在项目原有构建依赖之外，启用 `POP_BUILD_DATA` 时须能找到下列开发包。可用 `CMAKE_PREFIX_PATH` 指定本机 SDK 前缀。
+在项目原有构建依赖之外，同时启用 `BUILD_TESTING` 和 `POP_BUILD_DATA` 构建验收夹具时，需要下列开发包。可用 `CMAKE_PREFIX_PATH` 指定本机 SDK 前缀。
 
 | 组件 | 构建所需内容 |
 | --- | --- |
@@ -28,7 +28,7 @@
 
 ```bash
 export VCPKG_ROOT="$HOME/tools/vcpkg"
-cmake --preset linux-gcc -DPOP_BUILD_DATA=ON
+cmake --preset linux-gcc -DBUILD_TESTING=ON -DPOP_BUILD_DATA=ON
 cmake --build --preset linux-gcc --target data_driver
 ctest --preset linux-gcc -R '^DataRecovery$' -V
 ```

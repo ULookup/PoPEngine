@@ -1,0 +1,22 @@
+# 场景验收 Worker。从配置所在目录读取烘焙地图与移动规则，两名实体共用一个 Space。
+role: game_worker
+log_entries: 1024
+player_shards: 1
+scene_shards: 1
+compute_threads: 2
+queues:
+  control:    {max_entries: 16, max_bytes: 8192, max_age_ms: 1000, per_source: 4}
+  input:      {max_entries: 32, max_bytes: 8192, max_age_ms: 250, per_source: 8}
+  result:     {max_entries: 16, max_bytes: 8192, max_age_ms: 100, per_source: 4}
+  background: {max_entries: 16, max_bytes: 8192, max_age_ms: 100, per_source: 4}
+spaces:
+  - space_id: 101
+    scene_shard: 0
+    scene:
+      map_file: courtyard.map.yaml
+      rule_config_file: movement.pb
+      rules_file: movement.lua
+      view_radius_meters: 3
+      entities:
+        - {entity_id: 83, entity_generation: 7, session_epoch: 2, x: 2, y: 0, z: 6}
+        - {entity_id: 84, entity_generation: 7, session_epoch: 2, x: 3, y: 0, z: 6}

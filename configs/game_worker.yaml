@@ -1,4 +1,4 @@
-# GameWorker 的本地启动配置，指定线程数、各类邮箱预算及 Space 到 Scene 分片的绑定。
+# GameWorker 的本地启动配置，设置线程和邮箱预算，默认等待分配 Space。
 role: game_worker
 log_entries: 1024
 player_shards: 1
@@ -9,6 +9,4 @@ queues:
   input:      {max_entries: 32, max_bytes: 8192, max_age_ms: 250,  per_source: 8}
   result:     {max_entries: 16, max_bytes: 8192, max_age_ms: 100,  per_source: 4}
   background: {max_entries: 16, max_bytes: 8192, max_age_ms: 100,  per_source: 4}
-spaces:
-  - {space_id: 101, scene_shard: 0}
-  - {space_id: 102, scene_shard: 0}
+spaces: []

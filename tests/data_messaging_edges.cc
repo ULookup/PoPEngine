@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <thread>
 
-#include "messaging/sample_messaging.h"
+#include "tests/fixtures/phase3/messaging/sample_messaging.h"
 
 namespace pop {
 namespace {

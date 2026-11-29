@@ -1,0 +1,62 @@
+// 定义部署内受双向认证保护的 Auth、Player、Control 与 Scene 入场调用。
+syntax = "proto3";
+package pop.session;
+
+service Auth {
+  rpc Consume(Ticket) returns (Identity);
+}
+service Player {
+  rpc Enter(Entry) returns (Outcome);
+}
+service Control {
+  rpc Reserve(Step) returns (Outcome);
+  rpc Finish(Step) returns (Outcome);
+  rpc Cancel(Step) returns (Outcome);
+}
+service Scene {
+  rpc Attach(Step) returns (Outcome);
+}
+
+// 票据只在验证过 Gateway 身份的连接上传输。
+message Ticket { bytes value = 1; }
+message Identity { uint64 account = 1; }
+
+// 稳定请求身份与物理连接同时参与幂等比较。
+message Entry {
+  uint64 account = 1;
+  uint64 character = 2;
+  uint64 space = 3;
+  uint64 request = 4;
+  string connection = 5;
+  bool reconnect = 6;
+}
+
+// 每个步骤仅填充自己已确认的字段。实时地址由 Worker 注册目录解析。
+message Route {
+  string instance = 1;
+  uint64 epoch = 2;
+  uint64 entity = 3;
+  uint64 generation = 4;
+  uint64 session_epoch = 5;
+  float x = 6;
+  float y = 7;
+  float z = 8;
+  uint64 tick = 9;
+}
+message Step {
+  Entry entry = 1;
+  Route route = 2;
+}
+message Outcome {
+  enum Code {
+    UNKNOWN = 0;
+    READY = 1;
+    REJECTED = 2;
+    RETRY = 3;
+  }
+  Code code = 1;
+  Route route = 2;
+  string reason = 3;
+  string scene_host = 4;
+  uint32 scene_port = 5;
+}

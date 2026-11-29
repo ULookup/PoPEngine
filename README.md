@@ -1,12 +1,24 @@
 # PopEngine
 
-本指南说明如何在 Linux 上构建和运行四个服务端进程。默认配置用于空载启动；网络验收使用临时证书和预置会话，通过真实 Gateway 向 GameWorker 提交输入。进程与 Space 的职责见[第一阶段方案](docs/Phase1.md)，传输、配置和驱动见[第二阶段方案](docs/Phase2.md)。
+本指南说明如何在 Linux 上构建和运行 Gateway、GameWorker、Platform 和 Control。默认配置用于空载启动。回环传输用例使用预置会话，正式登录用例从账号认证开始，经 Gateway 进入权威 Space。[进程与 Space 职责](docs/Phase1.md) · [传输与回环驱动](docs/Phase2.md)
 
 四个进程的通信路径见[当前运行架构图](docs/Architecture.md#31-当前运行架构)。
 
-阶段 3 提供 MySQL 异步事务、RabbitMQ 可靠投递和 Redis Cluster 读视图。启用 `POP_BUILD_DATA` 后可运行隔离集成用例 `DataRecovery`。所需 SDK、构建命令和恢复场景见[阶段三实现与验收](docs/Phase3.md)。
+阶段 3 的 `DataRecovery` 使用独立计数器样例验证 MySQL 异步事务、RabbitMQ 可靠投递和 Redis Cluster 读视图。同时启用 `BUILD_TESTING` 与 `POP_BUILD_DATA` 时构建该用例。所需 SDK、构建命令和恢复场景见[阶段三实现与验收](docs/Phase3.md)。
 
-阶段 4 在 GameWorker 装配小地图、Jolt 碰撞、Detour 导航和 Lua 规则，经 Gateway 提供按观察者的实体复制。构建会生成可直接运行的 `courtyard_worker.yaml`、地图与规则配置包。[样例运行与复制验收](docs/Phase4.md)
+阶段 4 在 GameWorker 装配小地图、Jolt 碰撞、Detour 导航和 Lua 规则，经 Gateway 提供按观察者的实体复制。测试目标 `scene_fixtures` 在构建目录的 `tests/fixtures/scene/` 下生成院落地图、规则包和配套 Worker 配置。[样例运行与复制验收](docs/Phase4.md)
+
+阶段 5 通过 `POP_BUILD_CLUSTER` 启用多 Worker 运行。在隔离环境中可以迁移正在推进的 Space、挂起或终止源进程、按原交接 ID 查询归属，并从 S3 检查点恢复。构建依赖、管理命令、部署和演练入口见[阶段五集群控制与恢复](docs/Phase5.md)。
+
+阶段 6 通过 `POP_BUILD_SESSIONS=ON` 启用账号登录、角色选取、入场和重连。两个无界面客户端分别通过 QUIC 与 TCP/TLS 入场，安装基线后可移动。切换 Gateway 重连时保留原角色与席位，Scene 拒绝旧连接的输入。[正式接入配置与双端验收](docs/Phase6.md)
+
+## 数据表
+
+世界分片的集群控制使用四张守卫、交接和发布表。[control_guard](storage/tables/control_guard.sql) · [space_guard](storage/tables/space_guard.sql) · [space_transfer](storage/tables/space_transfer.sql) · [space_release](storage/tables/space_release.sql)
+
+启用正式会话时，分别在账号分片安装认证与票据消费表，在角色分片安装会话与请求记录，在世界分片安装 Space 准入配置、授权与席位表。[账号安装入口](storage/auth.sql) · [角色安装入口](storage/player.sql) · [世界准入安装入口](storage/admission.sql)
+
+`DataRecovery` 使用的五张 `sample_*` 表和 ODB 映射随测试夹具单独安装。[阶段三测试表](tests/fixtures/phase3/storage/tables)
 
 ## 构建
 
@@ -20,7 +32,11 @@ cmake --build --preset linux-gcc
 ctest --preset linux-gcc
 ```
 
-四个可执行文件位于 `build/linux-gcc/`。默认由 vcpkg 清单解析 Boost、OpenSSL、Protobuf 和 gRPC。若使用系统开发包，配置时可执行 `cmake --preset linux-gcc -DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON`；此时需要系统中的 Boost.Asio/Beast、OpenSSL、Protobuf、gRPC C++、配套的 `protoc` 和 `grpc_cpp_plugin`。已有的 yaml-cpp、spdlog、Lua 仍由 vcpkg 管理。
+发布构建在独立构建目录设置 `-DBUILD_TESTING=OFF`，只消费部署配置指定的资源。
+
+四个可执行文件位于 `build/linux-gcc/`。默认由 vcpkg 清单解析 Boost、OpenSSL、Protobuf、gRPC 和用于 Auth 口令校验的 `argon2`。
+
+若使用系统开发包，配置时可执行 `cmake --preset linux-gcc -DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON`。该模式需要 Boost.Asio/Beast、OpenSSL、Protobuf、gRPC C++、配套的 `protoc` 和 `grpc_cpp_plugin`。编译 Auth 凭据组件还需要 `argon2.h` 与可链接的 libargon2，Ubuntu 对应开发包为 `libargon2-dev`。已有的 yaml-cpp、spdlog、Lua 仍由 vcpkg 管理。
 
 ## 本地运行
 
@@ -33,7 +49,7 @@ build/linux-gcc/platform --config configs/platform.yaml
 build/linux-gcc/control --config configs/control.yaml
 ```
 
-GameWorker 接受空的放置列表 `spaces: []`，可在尚未分配 Space 时启动。每个已放置的 Space 只需指定 `space_id` 和 `scene_shard`。空场每 50 ms 推进一步，首步及每 20 步输出一次 `event=tick`。其中 `entities` 是绑定数，`inputs`、`dispatched` 和 `commits` 分别累计已处理的输入、已派发的任务和已提交的结果。空场这四项均为 0。`tick_lag_ms` 表示相对本步截止点的迟到量。[GameWorker 配置](configs/game_worker.yaml)
+GameWorker 默认使用空的放置列表 `spaces: []`。要运行两个空场，可显式指定 [Worker 验收配置](tests/fixtures/runtime/two_spaces.yaml)。每个已放置的 Space 只需指定 `space_id` 和 `scene_shard`。空场每 50 ms 推进一步，首步及每 20 步输出一次 `event=tick`。其中 `entities` 是绑定数，`inputs`、`dispatched` 和 `commits` 分别累计已处理的输入、已派发的任务和已提交的结果。空场这四项均为 0。`tick_lag_ms` 表示相对本步截止点的迟到量。[GameWorker 配置](configs/game_worker.yaml)
 
 进程内生产者通过 `GameWorker::bindEntity` 在目标 Space 安装实体及会话绑定，收到完成回执后，通过 `postInput(space_id, input, trace)` 投递完整控制状态。旧配置中的实体字段会被忽略。原 `game_worker --input` 移动演示已迁至显式验收场景，以下命令走实际 GameWorker、计算线程和 Scene 提交路径。
 
@@ -69,6 +85,7 @@ LOG_ERROR("event=space_failed space={} reason={}", space_id, reason);
 | `InvalidConfig` | 用错误角色、缺失队列预算和重复 Space 绑定启动，检查退出状态与报错字段。 |
 | `TransportQueue`、`InputBatching` | 核对帧长度、在途发送计费、可替换项合并，以及批量输入的分组和拒绝回执。 |
 | `RealtimeIngress` | 以真实 QUIC、TCP/TLS 和内部 mTLS 连接核对输入序号、提交 Tick、已发布状态、证书及慢连接隔离。 |
+| `SessionAdmission` | 分别通过 QUIC 和 TCP/TLS 登录两个账号，验证单次取票、角色归属与 Space 授权、双方基线与移动、重复入场及跨 Gateway 重连。 |
 | `PlatformHttpsHealth`、`ControlRpcDeadline` | 通过 Nginx HTTPS 读取 Beast 健康端点，并通过双向认证的 gRPC 验证就绪查询、截止和取消。 |
 
 单独复现旧结果时可执行 `ctest --preset linux-gcc -R '^WorkResults$' -V`。整轮执行输出保存在 `build/linux-gcc/Testing/Temporary/LastTest.log`。

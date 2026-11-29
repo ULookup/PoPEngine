@@ -1,0 +1,8 @@
+-- 按聚合记录样例计数投影及已应用的事件数。
+
+CREATE TABLE IF NOT EXISTS sample_projection (
+  aggregate_id BIGINT UNSIGNED PRIMARY KEY,
+  value BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  version BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  applications BIGINT UNSIGNED NOT NULL DEFAULT 0
+) ENGINE=InnoDB;

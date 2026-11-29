@@ -12,7 +12,7 @@ import time
 
 from network_fixture import (
     connect, framed, free_port, issue_certificates, quoted, read_exact,
-    run_quic, running_role,
+    quic_session, running_role,
 )
 from process_lifecycle import worker_config
 from realtime_integration import BINDING, Protocol, SPACE, read_receipt, require, tls_files
@@ -218,12 +218,26 @@ def check_observers(a, b, root, port, quic_driver):
     frame = a.protocol.envelope("SampleReplicaPoll", "SAMPLE_REPLICA_POLL", (
         f"fixture_token: {quoted(a.token)} query_id: {query}"
     ))
-    result = run_quic(quic_driver, port, root / "ca.crt", frame)
-    require(result.returncode == 0, f"QUIC 可靠基线缺失 {result.stderr!r}")
-    quic_base = a.decode(result.stdout, query)
-    require(quic_base["kind"] == "BLOCK_BASELINE" and
-            quic_base["entity_id"] == "83" and quic_base["block_count"] == "1",
-            f"QUIC 新连接错误复用其他会话的基线 {quic_base}")
+    with quic_session(quic_driver, port, root / "ca.crt") as peer:
+        peer.send(b"S", frame)
+        channel, reply = peer.read()
+        quic_base = a.decode(reply, query)
+        require(channel == b"S" and quic_base["kind"] == "BLOCK_BASELINE" and
+                quic_base["entity_id"] == "83" and quic_base["block_count"] == "1",
+                f"QUIC 新连接的可靠基线错误 {quic_base}")
+        # 数据报与可靠通道属于同一会话，确认该基线后应输出位姿增量。
+        query += 1
+        ack_frame = a.protocol.envelope("SampleReplicaPoll", "SAMPLE_REPLICA_POLL", (
+            f"fixture_token: {quoted(a.token)} query_id: {query} feedback {{ "
+            f"entity_id: 83 visibility_seq: {quic_base['visibility_seq']} "
+            f"snapshot_id: {quic_base['snapshot_id']} }}"
+        ))
+        peer.send(b"D", ack_frame)
+        channel, reply = peer.read()
+        delta = a.decode(reply, query)
+        require(channel == b"D" and delta.get("kind") == "BLOCK_DELTA" and
+                delta["baseline_id"] == quic_base["snapshot_id"],
+                f"同一 QUIC 连接的两种通道没有共享基线水位 {delta}")
     a.receiver.apply(initial[84])
     require(84 not in a.receiver.positions, "迟到的创建复活已移除实体")
 
@@ -248,7 +262,7 @@ def check_observers(a, b, root, port, quic_driver):
 
 def run(root, worker, gateway, compiler, quic_driver):
     """以两个隔离身份启动真实 Gateway，均通过独立状态连接读取同一 Worker。"""
-    source = Path(__file__).resolve().parents[1]
+    fixtures = worker.parent / "tests/fixtures/scene"
     issue_certificates(root, ["localhost", "gateway", "worker"])
     scene = {"host": "127.0.0.1", "port": free_port()}
     entities = [
@@ -258,9 +272,9 @@ def run(root, worker, gateway, compiler, quic_driver):
     ]
     config = worker_config([{
         "space_id": SPACE, "scene_shard": 0, "scene": {
-            "map_file": str(worker.parent / "engine/spatial/courtyard.map.yaml"),
-            "rules_file": str(source / "engine/script/rules/movement.lua"),
-            "rule_config_file": str(worker.parent / "engine/script/movement.pb"),
+            "map_file": str(fixtures / "courtyard.map.yaml"),
+            "rules_file": str(fixtures / "movement.lua"),
+            "rule_config_file": str(fixtures / "movement.pb"),
             "view_radius_meters": 3, "entities": entities,
         },
     }])
