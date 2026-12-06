@@ -132,6 +132,8 @@ Gateway 到 GameWorker 的两条 mTLS 长连接各有独立队列和预算。输
 
 阶段 6 启用正式会话后，Nginx 将登录请求转给 Platform，Gateway 向 Auth 消费票据后取得可信账号。角色所属 Player 分片受理入场请求，后台执行数据库与 RPC 操作，Control 核对授权和席位，权威 Scene 发布绑定。Gateway 按 Worker 注册的地址建立实时连接。重连可以切换 Gateway，输入是否有效最终由 Scene 按会话代次裁定。[阶段六接入与验收](Phase6.md)
 
+阶段 7 中，Gateway 将可信角色的离散动作通过可靠通道投递给 Scene。所属 Space 在本步移动与碰撞完成后按游戏规则裁定，在发布快照后回送动作终态。重连后的新连接可沿用原动作号查询近期结果。[权威战斗与规则执行](Phase7.md)
+
 ### 3.2 目标逻辑架构
 
 | 层次 | 主要职责 | 服务或基础设施 |

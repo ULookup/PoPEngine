@@ -12,6 +12,8 @@
 
 阶段 6 通过 `POP_BUILD_SESSIONS=ON` 启用账号登录、角色选取、入场和重连。两个无界面客户端分别通过 QUIC 与 TCP/TLS 入场，安装基线后可移动。切换 Gateway 重连时保留原角色与席位，Scene 拒绝旧连接的输入。[正式接入配置与双端验收](docs/Phase6.md)
 
+阶段 7 的地图可通过游戏规则包装配角色阻挡、击退、瞬发、范围和投射物查询。客户端通过可靠流提交离散动作，再按权威位姿与输入水位纠偏。两套测试配置在同一地图上交换攻击与闪避的优先级。[战斗配置、完成点与验收](docs/Phase7.md)
+
 ## 数据表
 
 世界分片的集群控制使用四张守卫、交接和发布表。[control_guard](storage/tables/control_guard.sql) · [space_guard](storage/tables/space_guard.sql) · [space_transfer](storage/tables/space_transfer.sql) · [space_release](storage/tables/space_release.sql)
@@ -85,6 +87,7 @@ LOG_ERROR("event=space_failed space={} reason={}", space_id, reason);
 | `InvalidConfig` | 用错误角色、缺失队列预算和重复 Space 绑定启动，检查退出状态与报错字段。 |
 | `TransportQueue`、`InputBatching` | 核对帧长度、在途发送计费、可替换项合并，以及批量输入的分组和拒绝回执。 |
 | `RealtimeIngress` | 以真实 QUIC、TCP/TLS 和内部 mTLS 连接核对输入序号、提交 Tick、已发布状态、证书及慢连接隔离。 |
+| `CombatScene` | 显式推进同 Tick 的阻挡、击退、闪避、范围效果和跨格弹体，检查当前遮挡、请求重试与接管后的在途效果。 |
 | `SessionAdmission` | 分别通过 QUIC 和 TCP/TLS 登录两个账号，验证单次取票、角色归属与 Space 授权、双方基线与移动、重复入场及跨 Gateway 重连。 |
 | `PlatformHttpsHealth`、`ControlRpcDeadline` | 通过 Nginx HTTPS 读取 Beast 健康端点，并通过双向认证的 gRPC 验证就绪查询、截止和取消。 |
 
