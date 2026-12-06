@@ -14,6 +14,10 @@
 
 阶段 7 的地图可通过游戏规则包装配角色阻挡、击退、瞬发、范围和投射物查询。客户端通过可靠流提交离散动作，再按权威位姿与输入水位纠偏。两套测试配置在同一地图上交换攻击与闪避的优先级。[战斗配置、完成点与验收](docs/Phase7.md)
 
+阶段 8 在单场权威下并行计算战斗和复制候选，正式会话可订阅分档状态与可靠来袭预警。[调度与协议](docs/Phase8.md)
+
+阶段 9 接通购买、角色资产查询、持久死亡奖励和消耗品的生效或补偿。游戏项目提供商品与规则数据。[安装与结算完成点](docs/Phase9.md)
+
 ## 数据表
 
 世界分片的集群控制使用四张守卫、交接和发布表。[control_guard](storage/tables/control_guard.sql) · [space_guard](storage/tables/space_guard.sql) · [space_transfer](storage/tables/space_transfer.sql) · [space_release](storage/tables/space_release.sql)
@@ -89,6 +93,8 @@ LOG_ERROR("event=space_failed space={} reason={}", space_id, reason);
 | `RealtimeIngress` | 以真实 QUIC、TCP/TLS 和内部 mTLS 连接核对输入序号、提交 Tick、已发布状态、证书及慢连接隔离。 |
 | `CombatScene` | 显式推进同 Tick 的阻挡、击退、闪避、范围效果和跨格弹体，检查当前遮挡、请求重试与接管后的在途效果。 |
 | `SessionAdmission` | 分别通过 QUIC 和 TCP/TLS 登录两个账号，验证单次取票、角色归属与 Space 授权、双方基线与移动、重复入场及跨 Gateway 重连。 |
+| `ReplicaScheduling` | 按显式 Tick 检查复制分档、跨页视图、发送预算和可靠升档。 |
+| `SessionAssets`、`AssetFencing` | 经正式网关或隔离的数据库与消息入口检查丢回包、重试、跨分片入账与旧写权。 |
 | `PlatformHttpsHealth`、`ControlRpcDeadline` | 通过 Nginx HTTPS 读取 Beast 健康端点，并通过双向认证的 gRPC 验证就绪查询、截止和取消。 |
 
 单独复现旧结果时可执行 `ctest --preset linux-gcc -R '^WorkResults$' -V`。整轮执行输出保存在 `build/linux-gcc/Testing/Temporary/LastTest.log`。
