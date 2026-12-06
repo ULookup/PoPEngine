@@ -1,4 +1,4 @@
-// 保存阶段五样例 Space 的完整已提交状态，用于检查点与整场搬迁。
+// 保存 Space 的完整已提交状态。战斗场使用 Schema 2 以保留在途效果和防重水位。
 syntax = "proto3";
 package pop.checkpoint;
 
@@ -13,6 +13,56 @@ message EntityImage {
   optional float x = 8;
   optional float y = 9;
   optional float z = 10;
+  optional uint64 applied_input_seq = 11;  // 最近已反映在权威位姿上的输入。
+  CombatActorImage combat = 12;  // Schema 2 的战斗属性及防重记录。
+}
+
+// 稳定保存一次动作的原始请求及其结果，省略仅属于旧连接的路由和时限。
+message CombatRecordImage {
+  uint64 request = 1;
+  uint64 action = 2;
+  uint64 target = 3;
+  uint64 target_generation = 4;
+  float aim_x = 5;
+  float aim_z = 6;
+  uint32 result = 7;  // 1 已提交，2 已过期，3 已拒绝。
+  uint64 tick = 8;
+}
+
+// 当前生命周期的角色战斗状态。坐标和身份沿用外层 EntityImage。
+message CombatActorImage {
+  int32 health = 1;
+  int32 resource = 2;
+  uint64 dodge_until = 3;
+  uint64 high_request = 4;
+  repeated CombatRecordImage records = 5;
+  map<uint64, uint64> cooldowns = 6;  // 动作编号到再次可受理的 Tick。
+}
+
+// 受理时固定的查询形状、效果与剩余弹道，热更或接管后继续原动作。
+message CombatEffectImage {
+  uint64 source = 1;
+  uint64 source_generation = 2;
+  uint64 request = 3;
+  uint64 target = 4;
+  uint64 target_generation = 5;
+  uint64 action = 6;
+  sint32 priority = 7;
+  uint32 query = 8;  // 1 自身，2 瞬发，3 范围，4 飞行物。
+  float range_meters = 9;
+  float radius_meters = 10;
+  float step_meters = 11;
+  sint32 health_delta = 12;
+  float knockback_meters = 13;
+  uint64 dodge_ticks = 14;
+  uint64 due = 15;
+  bool flying = 16;
+  float x = 17;
+  float y = 18;
+  float z = 19;
+  float aim_x = 20;
+  float aim_z = 21;
+  float remaining_meters = 22;
 }
 
 message SpaceImage {
@@ -29,4 +79,5 @@ message SpaceImage {
   uint64 dispatched = 11;
   uint64 result_commits = 12;
   uint64 decision_seq = 13;  // 已安装的持久规则发布水位，缺省表示初始规则。
+  repeated CombatEffectImage combat_effects = 14;
 }

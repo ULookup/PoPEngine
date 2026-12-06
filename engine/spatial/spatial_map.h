@@ -24,6 +24,13 @@ struct Position {
   bool operator==(const Position&) const = default;
 };
 
+// 平面位移首次碰到墙体或地图边缘的位置比例及指向可行走区域的单位法线。
+struct SweepContact {
+  float m_fraction;  // 沿本次位移的比例，范围为 [0, 1]。
+  float m_normalX;   // 接触法线的水平 X 分量。
+  float m_normalZ;   // 接触法线的水平 Z 分量。
+};
+
 // 经过离线烘焙的不可变地图，多个任务可同时查询同一资源。
 class SpatialMap {
  public:
@@ -44,6 +51,10 @@ class SpatialMap {
 
   // 查询线段对墙体的首次接触，返回起点至交点占全段的比例。
   std::optional<float> rayFraction(Position from, Position to) const;
+
+  // 沿球心的三维线段扫掠，半径以米计。返回最近阻挡和水平滑动所需法线。
+  std::optional<SweepContact> sweep(Position from, Position to,
+                                    float radius) const;
 
   // 返回绕过障碍物的完整导航折线；端点不可达时返回空集合。
   std::vector<Position> findPath(Position from, Position to) const;

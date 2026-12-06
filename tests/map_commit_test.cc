@@ -1,8 +1,10 @@
 // 经真实 Scene 的邮箱、地图模块和提交窗口，按显式 Tick 验收墙体和绕行。
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -33,9 +35,39 @@ VisibleEntity Self(const SpaceChannel& channel, EntityBinding binding) {
   throw std::runtime_error("missing observer's own position");
 }
 
-// 让同一实体先撞墙再寻路绕墙，计算与分片提交之间显式控制结果到达顺序。
-void CrossMap(const Config& config) {
-  const auto& placement = config.m_spaces.at(0);
+// 模拟到观察者看到角色绕过院落墙体并抵达终点。每步仍要遵守地图移动上限。
+template <typename Step>
+void CheckDetour(Step step, Position start, Position target) {
+  bool detoured = false;
+  for (int i = 0; i < 38; ++i) {
+    const auto position = step();
+    const float distance =
+        std::hypot(position.m_x - start.m_x, position.m_z - start.m_z);
+    Check(distance <= 1.001f, "navigation exceeded configured step size");
+    start = {position.m_x, position.m_y, position.m_z};
+    detoured |= position.m_z < 4 || position.m_z > 8;
+    if (std::hypot(position.m_x - target.m_x, position.m_z - target.m_z) <
+        0.01f) {
+      Check(detoured, "actor reached the endpoint without going around wall");
+      return;
+    }
+  }
+  throw std::runtime_error("navigation failed to reach endpoint, last x=" +
+                           std::to_string(start.m_x) +
+                           " z=" + std::to_string(start.m_z));
+}
+
+// 分别装配移动与战斗规则。使用同一 Scene 入口按显式顺序回投几何查询。
+void CrossMap(const Config& config, bool use_script_navigation) {
+  auto placement = config.m_spaces.at(0);
+  if (use_script_navigation) {
+    auto map = std::make_shared<MapConfig>(*placement.m_scene);
+    const auto directory = std::filesystem::path(map->m_rulesFile).parent_path();
+    map->m_rulesFile = directory / "combat.lua";
+    map->m_ruleConfigFile = directory / "combat.pb";
+    map->m_spawns.resize(1);
+    placement.m_scene = std::move(map);
+  }
   const auto& seed = placement.m_scene->m_spawns.at(0);
   auto vm = CreateLuaVm();
   SpaceChannel channel(placement, config.m_budgets);
@@ -74,6 +106,13 @@ void CrossMap(const Config& config) {
     return Self(channel, seed.m_binding);
   };
 
+  if (use_script_navigation) {
+    // 此输入只给出方向，绕墙的 (10,5) 目标来自游戏的 Lua 回调。
+    control({std::byte{'Z'}});
+    CheckDetour(step, seed.m_position, {10, 0, 5});
+    return;
+  }
+
   control({std::byte{'x'}});
   auto first = step(true);
   auto discarded = step();
@@ -91,20 +130,7 @@ void CrossMap(const Config& config) {
         "direct movement crossed the courtyard wall");
 
   control({std::byte{'n'}, std::byte{12}, std::byte{6}});
-  bool detoured = false;
-  bool reached = false;
-  for (int i = 0; i < 32; ++i) {
-    const auto position = step();
-    if (position.m_z < 4 || position.m_z > 8) {
-      detoured = true;
-    }
-    if (std::hypot(position.m_x - 12.f, position.m_z - 6.f) < 0.01f) {
-      reached = true;
-      break;
-    }
-  }
-  Check(detoured && reached,
-        "navigation failed to reach the far side of the wall");
+  CheckDetour(step, {blocked.m_x, blocked.m_y, blocked.m_z}, {12, 0, 6});
   auto binding = seed.m_binding;
   ++binding.m_generation;
   BindEntity request{binding, {}};
@@ -131,7 +157,9 @@ int main(int argc, char** argv) {
     if (argc != 2) {
       throw std::invalid_argument("expected generated Worker config");
     }
-    CrossMap(pop::LoadConfig(argv[1], "game_worker"));
+    const auto config = pop::LoadConfig(argv[1], "game_worker");
+    CrossMap(config, false);
+    CrossMap(config, true);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

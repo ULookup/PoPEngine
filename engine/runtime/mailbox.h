@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "engine/core/types.h"
+#include "engine/scene/combat_action.h"
 #include "engine/spatial/spatial_map.h"
 
 namespace pop {
@@ -63,11 +64,18 @@ enum class InputResult {
   Stale,       // 绑定或序号已经失效。
   Superseded,  // 在队列中已被较新输入覆盖。
   Cancelled,   // 停机清理了仍在排队的输入。
-  Invalid      // 模拟模块拒绝无法解释的输入。
+  Invalid,     // 模拟模块拒绝无法解释或不满足规则的输入。
+  Busy         // Scene 暂无在途动作名额，调用方可按原号重试。
 };
 
 // 仅做有界非阻塞投递。Tick 为零表示消息在 Scene 采样前即已结束。
 using InputReply = std::function<void(InputResult, Tick)>;
+
+// 一个离散动作在 Scene 的终态，重试可以返回原先的权威提交步。
+struct CombatReceipt {
+  InputResult m_result = InputResult::Invalid;  // 本次请求的执行结果。
+  Tick m_tick = 0;                              // 产生该结果的服务器 Tick。
+};
 
 // 在锁外通知输入终态。调用方的通知失败不会中断已经完成的入队或提交。
 void NotifyInput(const InputReply& reply, InputResult result,
@@ -151,8 +159,9 @@ WorkResult Compute(const Work& work);
 struct SpaceManagement;
 
 // 消息的实际类型决定入队通道；绑定与查询共用控制预算。
-using Payload = std::variant<Inspect, BindEntity, ControlInput, WorkResult,
-                             Work, std::shared_ptr<SpaceManagement>>;
+using Payload =
+    std::variant<Inspect, BindEntity, ControlInput, CombatAction, WorkResult,
+                 Work, std::shared_ptr<SpaceManagement>>;
 
 // 跨线程投递的一条值消息；目标 Space 由投递时选中的邮箱确定。
 struct Message {

@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "engine/scene/combat_space.h"
 #include "engine/script/space_rules.h"
 #include "space_checkpoint.pb.h"
 
@@ -28,6 +29,15 @@ struct MovementSample {
   Position m_target;      // 直接移动的终点或寻路目标。
   float m_maxStep;        // 本次 Lua 调用许可的最大步长。
   MovementStage m_stage;  // 固定于本次查询的阶段。
+  Id m_inputSeq;          // 产生这份意图的连续输入水位。
+};
+
+// 返回采样身份和导航目标，提交时可识别已被击退或改道的角色。
+struct MovementResult {
+  Position m_from;      // 查询时的权威起点。
+  Position m_target;    // 直接移动或寻路的目标。
+  Position m_position;  // 计算出的本步候选位置。
+  Id m_inputSeq;        // 对应的控制输入水位。
 };
 
 // 复制进程内平凡值的对象表示，所有消息独立拥有自己的字节。
@@ -77,15 +87,26 @@ class MapQuery final : public ResourceQuery {
         }
       }
     }
-    if (next != from && m_map->contains(next) &&
-        !m_map->rayFraction(from, next)) {
-      return Pack(next);
+    if (!m_map->contains(next) || m_map->rayFraction(from, next)) {
+      next = from;
     }
-    return Pack(from);
+    return Pack(MovementResult{from, sample.m_target, next, sample.m_inputSeq});
   }
 
  private:
   std::shared_ptr<const SpatialMap> m_map;  // 只读的 Jolt/Detour 资源。
+};
+
+// 已发布的单个角色状态，位姿、战斗属性和校正水位来自同一提交点。
+struct PublishedActor {
+  EntityBinding m_binding;  // 这一版状态的控制身份。
+  Position m_position;      // 已提交的世界坐标（米）。
+  int m_health = 0;         // 角色临时生命。
+  int m_resource = 0;       // 本人的动作资源余额。
+  Id m_inputSeq = 0;        // 该位姿最后处理的连续控制序号。
+
+  // 相同的发布内容可沿用上一步的只读帧。
+  bool operator==(const PublishedActor&) const = default;
 };
 
 // 一次已发布的空间状态。下一次写入会复制仍被通道或网络读者持有的帧。
@@ -114,19 +135,23 @@ class MapFrame final : public ObservationFrame {
     for (Id id : *visible) {
       const auto& actor = m_actors.at(id);
       const auto& pos = actor.m_position;
+      const bool self = actor.m_binding == binding;
       view.m_entities.push_back(
-          {id, actor.m_binding.m_generation, pos.m_x, pos.m_y, pos.m_z});
+          {id, actor.m_binding.m_generation, pos.m_x, pos.m_y, pos.m_z,
+           static_cast<double>(actor.m_health),
+           self ? static_cast<double>(actor.m_resource) : 0,
+           self ? actor.m_inputSeq : 0});
     }
     return view;
   }
 
   // 更新绑定和位姿，同一笔写入一起更新本地 Grid。
-  void place(EntityBinding binding, Position position) {
-    m_grid.upsert(binding.m_entity, position);
-    m_actors.insert_or_assign(binding.m_entity, MapEntity{binding, position});
+  void place(PublishedActor actor) {
+    m_grid.upsert(actor.m_binding.m_entity, actor.m_position);
+    m_actors.insert_or_assign(actor.m_binding.m_entity, actor);
   }
 
-  std::map<Id, MapEntity> m_actors;  // 当前场内身份及其权威坐标。
+  std::map<Id, PublishedActor> m_actors;  // 当前场内实体的完整发布状态。
 
  private:
   SpatialGrid m_grid;  // 和实体表来自同一次 Scene 提交。
@@ -150,6 +175,9 @@ class MapSimulation final : public SpaceSimulation {
     if (!std::isfinite(config.m_viewRadius) || config.m_viewRadius <= 0) {
       throw std::invalid_argument("invalid view_radius_meters");
     }
+    if (m_rules->combatDefaults().m_health > 0) {
+      m_combat = std::make_unique<CombatSpace>(*m_map);
+    }
     for (const auto& spawn : config.m_spawns) {
       if (!spawn.m_binding.valid() ||
           m_map->findPath(spawn.m_position, spawn.m_position).empty() ||
@@ -166,15 +194,13 @@ class MapSimulation final : public SpaceSimulation {
     if (it != m_frame->m_actors.end() &&
         it->second.m_binding.m_generation == binding.m_generation) {
       const auto position = it->second.m_position;
-      writableFrame().place(binding, position);
-      return true;
+      return bindActor(binding, position);
     }
     const auto spawn = m_spawns.find(binding.m_entity);
     if (spawn == m_spawns.end()) {
       return false;
     }
-    writableFrame().place(binding, spawn->second);
-    return true;
+    return bindActor(binding, spawn->second);
   }
 
   // 显式入场和配置出生点使用同一地图的导航约束，失败时保留原有位姿。
@@ -182,8 +208,7 @@ class MapSimulation final : public SpaceSimulation {
     if (m_map->findPath(position, position).empty()) {
       return false;
     }
-    writableFrame().place(binding, position);
-    return true;
+    return bindActor(binding, position);
   }
 
   // 将任务的资源标识固定在这份不可变地图上。
@@ -205,6 +230,10 @@ class MapSimulation final : public SpaceSimulation {
       entity.set_x(actor.m_position.m_x);
       entity.set_y(actor.m_position.m_y);
       entity.set_z(actor.m_position.m_z);
+      entity.set_applied_input_seq(actor.m_inputSeq);
+    }
+    if (m_combat) {
+      m_combat->save(image);
     }
   }
 
@@ -218,31 +247,58 @@ class MapSimulation final : public SpaceSimulation {
         image.config_id() != selected->configId()) {
       throw std::invalid_argument("checkpoint map or rules mismatch");
     }
+    const bool combat = selected->combatDefaults().m_health > 0;
+    if ((image.schema() == 2) != combat) {
+      throw std::invalid_argument("checkpoint combat schema mismatch");
+    }
+    std::unique_ptr<CombatSpace> next_combat;
+    if (combat) {
+      next_combat = std::make_unique<CombatSpace>(*m_map);
+      next_combat->restore(image, selected->combatDefaults());
+    }
     auto next = std::make_shared<MapFrame>(m_map->cellSize(), m_radius);
     for (const auto& entity : image.entities()) {
       Position position{entity.x(), entity.y(), entity.z()};
       if (!entity.has_x() || !entity.has_y() || !entity.has_z() ||
-          !m_map->contains(position)) {
+          !m_map->contains(position) ||
+          entity.applied_input_seq() > entity.input_seq()) {
         throw std::invalid_argument("invalid checkpoint actor position");
       }
-      next->place({.m_entity = entity.entity_id(),
-                   .m_generation = entity.generation(),
-                   .m_sessionEpoch = entity.session_epoch()},
-                  position);
+      PublishedActor actor{
+          {entity.entity_id(), entity.generation(), entity.session_epoch()},
+          position};
+      actor.m_inputSeq = entity.has_applied_input_seq()
+                             ? entity.applied_input_seq()
+                             : entity.input_seq();
+      if (next_combat) {
+        const auto& state = next_combat->actors().at(entity.entity_id());
+        actor.m_health = state.m_health;
+        actor.m_resource = state.m_resource;
+      }
+      next->place(actor);
     }
     selected->restoreState(image.rule_state());
     if (next_rules) {
       m_rules = std::move(next_rules);
     }
     m_frame = std::move(next);
+    m_combat = std::move(next_combat);
+    m_paths.clear();
+    m_destinations.clear();
+    m_inputSeqs.clear();
   }
 
   // 候选规则只影响本场，编译或配置校验失败时保留活动引用。
   void prepareRules(const RulePackage& rules, bool install) override {
     auto next = compile(rules);
+    if ((next->combatDefaults().m_health > 0) != bool(m_combat)) {
+      throw std::invalid_argument("rule release changes live state schema");
+    }
     if (install) {
       next->restoreState(m_rules->state());
       m_rules = std::move(next);
+      // 已返回的导航候选按原包的步长计算，新规则用自己的运动预算重新查询。
+      m_paths.clear();
     }
   }
 
@@ -264,10 +320,19 @@ class MapSimulation final : public SpaceSimulation {
            action == 'Z';
   }
 
+  // 停止输入与零位移都发布相应水位，网络端可丢弃这一序号及以前的预测。
+  void stopInput(EntityBinding binding, Id seq) override {
+    publishInput(binding.m_entity, seq);
+  }
+
   // 在所属分片采样位姿、固定输入和规则版本，任务仅获得值副本及地图引用。
   EntityStep advance(EntityBinding binding, Tick tick,
                      const ControlInput* input) override {
-    if (!input || input->m_state.front() == std::byte{'0'}) {
+    if (!input) {
+      return {};
+    }
+    if (input->m_state.front() == std::byte{'0'}) {
+      publishInput(binding.m_entity, input->m_seq);
       return {};
     }
     const auto from = m_frame->m_actors.at(binding.m_entity).m_position;
@@ -277,32 +342,114 @@ class MapSimulation final : public SpaceSimulation {
     const double dz = (action == 'z') - (action == 'Z');
     const auto move = m_rules->move(binding, tick, dx, dz);
     if (!move) {
+      publishInput(binding.m_entity, input->m_seq);
       return {};
     }
+    const bool find_path = navigate || move->m_destination.has_value();
     const auto stage =
-        navigate ? MovementStage::Navigate : MovementStage::Direct;
-    const auto target =
-        navigate ? NavTarget(input->m_state)
-                 : Position{from.m_x + static_cast<float>(move->m_x), from.m_y,
-                            from.m_z + static_cast<float>(move->m_z)};
+        find_path ? MovementStage::Navigate : MovementStage::Direct;
+    Position target{from.m_x + static_cast<float>(move->m_x), from.m_y,
+                    from.m_z + static_cast<float>(move->m_z)};
+    if (move->m_destination) {
+      target = {static_cast<float>(move->m_destination->m_x), from.m_y,
+                static_cast<float>(move->m_destination->m_z)};
+    } else if (navigate) {
+      target = NavTarget(input->m_state);
+    }
+
+    if (m_combat) {
+      m_inputSeqs[binding.m_entity] = input->m_seq;
+      if (!find_path) {
+        m_destinations[binding.m_entity] = target;
+        return {};
+      }
+      // 上步的异步寻路若仍匹配当前起点和目的地，在本步动态阻挡阶段消费。
+      auto path = m_paths.find(binding.m_entity);
+      if (path != m_paths.end() && path->second.m_from == from &&
+          path->second.m_target == target) {
+        m_destinations[binding.m_entity] = path->second.m_position;
+        return {};
+      }
+    }
     MovementSample sample{
         .m_from = from,
         .m_target = target,
-        .m_maxStep = static_cast<float>(std::hypot(move->m_x, move->m_z)),
-        .m_stage = stage};
+        .m_maxStep = static_cast<float>(move->m_destination
+                                            ? m_rules->stepMeters()
+                                            : std::hypot(move->m_x, move->m_z)),
+        .m_stage = stage,
+        .m_inputSeq = input->m_seq};
     return {false, WorkRequest{static_cast<Id>(stage), Pack(sample), m_query}};
+  }
+
+  // 所有角色先完成运动与阻挡，再裁定离散动作、推进在途效果并发布同一帧。
+  std::vector<CombatReceipt> finishStep(
+      Tick tick, TimePoint now,
+      std::span<const CombatAction> actions) override {
+    if (!m_combat) {
+      return SpaceSimulation::finishStep(tick, now, actions);
+    }
+    auto results = m_combat->step(tick, now, m_destinations, actions, *m_rules);
+    for (const auto& [id, actor] : m_combat->actors()) {
+      const auto& prior = m_frame->m_actors.at(id);
+      auto seq = m_inputSeqs.find(id);
+      PublishedActor state{
+          actor.m_binding, actor.m_position, actor.m_health, actor.m_resource,
+          seq == m_inputSeqs.end() ? prior.m_inputSeq : seq->second};
+      if (prior != state) {
+        writableFrame().place(state);
+      }
+    }
+    m_inputSeqs.clear();
+    m_destinations.clear();
+    m_paths.clear();
+    return results;
   }
 
   // 只接收 Scene 已核对任务身份、Tick 和资源版本的结果。
   void commit(EntityBinding binding, Id,
               std::span<const std::byte> output) override {
-    const auto position = Unpack<Position>(output);
-    if (position != m_frame->m_actors.at(binding.m_entity).m_position) {
-      writableFrame().place(binding, position);
+    const auto result = Unpack<MovementResult>(output);
+    if (m_combat) {
+      m_paths.insert_or_assign(binding.m_entity, result);
+      return;
+    }
+    auto actor = m_frame->m_actors.at(binding.m_entity);
+    if (result.m_from == actor.m_position &&
+        (result.m_position != actor.m_position ||
+         result.m_inputSeq != actor.m_inputSeq)) {
+      actor.m_position = result.m_position;
+      actor.m_inputSeq = result.m_inputSeq;
+      writableFrame().place(actor);
     }
   }
 
  private:
+  // 一起安装可控身份、临时战斗状态和观察帧，同代重连从原位姿继续。
+  bool bindActor(EntityBinding binding, Position position) {
+    PublishedActor actor{binding, position};
+    if (m_combat) {
+      if (!m_combat->bind(binding, position, m_rules->combatDefaults())) {
+        return false;
+      }
+      const auto& state = m_combat->actors().at(binding.m_entity);
+      actor.m_position = state.m_position;
+      actor.m_health = state.m_health;
+      actor.m_resource = state.m_resource;
+    }
+    writableFrame().place(actor);
+    return true;
+  }
+
+  // 记录已处理且没有产生位移的控制输入，以供本人预测纠偏。
+  void publishInput(Id id, Id seq) {
+    auto actor = m_frame->m_actors.at(id);
+    if (actor.m_inputSeq != seq) {
+      actor.m_inputSeq = seq;
+      writableFrame().place(actor);
+    }
+  }
+
   // 在本场所在线程的 VM 内验证候选包，规则不能引用另一版地图。
   std::unique_ptr<SpaceRules> compile(const RulePackage& rules) const {
     if (rules.m_resourceId != m_map->version()) {
@@ -334,6 +481,10 @@ class MapSimulation final : public SpaceSimulation {
   std::unique_ptr<SpaceRules> m_rules;  // 分片 VM 内独立的本场规则。
   std::shared_ptr<MapFrame> m_frame;             // 当前整步的实体与空间索引。
   std::map<Id, Position> m_spawns;               // 已配置实体的出生位置。
+  std::unique_ptr<CombatSpace> m_combat;  // 配有战斗规则时持有整场权威状态。
+  std::map<Id, Position> m_destinations;  // 同一 Tick 待联合裁定的移动意图。
+  std::map<Id, Id> m_inputSeqs;           // 对应本步连续输入的处理水位。
+  std::map<Id, MovementResult> m_paths;   // 已校验、等待本步消费的寻路结果。
 };
 
 }  // namespace

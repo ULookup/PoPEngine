@@ -66,7 +66,7 @@ std::shared_ptr<const checkpoint::SpaceImage> SceneShard::capture(
 void SceneShard::restore(Space& space, const checkpoint::SpaceImage& image,
                          const RulePackage* rules, Id new_epoch,
                          TimePoint now) {
-  Require(image.schema() == 1 &&
+  Require((image.schema() == 1 || image.schema() == 2) &&
               image.space_id() == space.m_channel.m_config.m_id &&
               image.owner_epoch() && image.owner_epoch() < new_epoch &&
               image.tick() < std::numeric_limits<std::int64_t>::max() &&
@@ -111,7 +111,8 @@ void SceneShard::restore(Space& space, const checkpoint::SpaceImage& image,
   if (space.m_simulation) {
     space.m_simulation->restore(image, rules);
   } else {
-    Require(!image.resource_id() && !image.ruleset_id() && !image.config_id() &&
+    Require(image.schema() == 1 && !image.resource_id() &&
+                !image.ruleset_id() && !image.config_id() &&
                 !image.rule_state() && !rules,
             "cannot restore map state without map resources");
   }

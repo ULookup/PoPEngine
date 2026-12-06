@@ -10,7 +10,7 @@ add_custom_command(OUTPUT "${scene_map}"
   COMMAND spatial_bake "${scene_source}/courtyard.yaml" "${scene_map}"
   DEPENDS spatial_bake "${scene_source}/courtyard.yaml" VERBATIM)
 
-foreach(package IN ITEMS movement second_space)
+foreach(package IN ITEMS movement second_space combat combat_reversed)
   add_custom_command(OUTPUT "${scene_output}/${package}.pb"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${scene_output}"
     COMMAND "${CMAKE_COMMAND}" "-DPROTOC=$<TARGET_FILE:pop_protoc>"
@@ -22,15 +22,16 @@ endforeach()
 
 # Lua 和 YAML 使用同目录相对路径，整份输出可复制给隔离的多进程驱动。
 add_custom_command(
-  OUTPUT "${scene_worker_config}" "${scene_output}/movement.lua" "${scene_output}/second_space.lua"
+  OUTPUT "${scene_worker_config}" "${scene_output}/movement.lua" "${scene_output}/second_space.lua" "${scene_output}/combat.lua"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${scene_output}"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${scene_source}/courtyard_worker.yaml"
-          "${scene_source}/movement.lua" "${scene_source}/second_space.lua" "${scene_output}"
+          "${scene_source}/movement.lua" "${scene_source}/second_space.lua" "${scene_source}/combat.lua" "${scene_output}"
   DEPENDS "${scene_source}/courtyard_worker.yaml" "${scene_source}/movement.lua"
-          "${scene_source}/second_space.lua" VERBATIM)
+          "${scene_source}/second_space.lua" "${scene_source}/combat.lua" VERBATIM)
 add_custom_target(scene_fixtures DEPENDS "${scene_map}" "${scene_worker_config}"
   "${scene_output}/movement.pb" "${scene_output}/movement.lua"
-  "${scene_output}/second_space.pb" "${scene_output}/second_space.lua")
+  "${scene_output}/second_space.pb" "${scene_output}/second_space.lua"
+  "${scene_output}/combat.pb" "${scene_output}/combat_reversed.pb" "${scene_output}/combat.lua")
 
 add_executable(spatial_test tests/spatial_test.cc)
 target_link_libraries(spatial_test PRIVATE pop_spatial)
@@ -40,10 +41,16 @@ add_executable(map_commit_test tests/map_commit_test.cc)
 target_link_libraries(map_commit_test PRIVATE pop_runtime)
 add_test(NAME SceneMapCommit COMMAND map_commit_test "${scene_worker_config}")
 
+add_executable(combat_scene_test tests/combat_scene_test.cc)
+target_link_libraries(combat_scene_test PRIVATE pop_runtime)
+add_test(NAME CombatScene COMMAND combat_scene_test "${scene_worker_config}")
+set_tests_properties(CombatScene PROPERTIES TIMEOUT 15)
+
 add_executable(space_rules_test tests/space_rules_test.cc)
 target_link_libraries(space_rules_test PRIVATE pop_runtime pop_space_rules)
 add_test(NAME LuaSpaceRules COMMAND space_rules_test
-  "${scene_output}/movement.pb" "${scene_output}/movement.lua")
+  "${scene_output}/movement.pb" "${scene_output}/movement.lua"
+  "${scene_output}/combat.pb" "${scene_output}/combat.lua")
 set_tests_properties(LuaSpaceRules PROPERTIES TIMEOUT 5)
 
 add_executable(space_rule_binding_test tests/space_rule_binding_test.cc)
@@ -57,7 +64,7 @@ target_link_libraries(space_checkpoint_test PRIVATE pop_runtime)
 add_test(NAME SpaceCheckpointBoundary COMMAND space_checkpoint_test "${scene_worker_config}")
 set_tests_properties(SpaceCheckpointBoundary PROPERTIES TIMEOUT 8)
 
-foreach(test_target IN ITEMS spatial_test map_commit_test space_rules_test
+foreach(test_target IN ITEMS spatial_test map_commit_test combat_scene_test space_rules_test
                              space_rule_binding_test space_checkpoint_test)
   add_dependencies(${test_target} scene_fixtures)
 endforeach()

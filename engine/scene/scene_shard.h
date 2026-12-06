@@ -126,9 +126,15 @@ class SceneShard {
   // 在当前结果窗口按派发顺序提交匹配项，一项最多提交一次。
   void receiveResults(Space& space, TimePoint now);
 
-  // 采纳本步截止前的输入，保留有回执的结果直到此步快照发布。
-  std::vector<std::pair<InputReply, InputResult>> receiveInputs(Space& space,
-                                                                TimePoint now);
+  // 同步移交本步已验证的动作与回调，所有回执在对应快照发布后通知。
+  struct TickInputs {
+    std::vector<CombatAction> m_actions;      // 待按规则优先级执行的动作。
+    std::vector<InputReply> m_actionReplies;  // 与动作逐项对应，允许为空回调。
+    std::vector<std::pair<InputReply, CombatReceipt>> m_replies;  // 已知终态。
+  };
+
+  // 采纳本步截止前的输入和离散动作，并区分不再拥有写权的路由。
+  TickInputs receiveInputs(Space& space, TimePoint now);
 
   // 安装由可信控制方提交的绑定，新实体或更高代次开始新的输入序列。
   RequestStatus bindEntity(Space& space, EntityBinding binding,

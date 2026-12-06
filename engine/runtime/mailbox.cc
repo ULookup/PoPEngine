@@ -15,7 +15,8 @@ namespace {
 
 // 根据消息实际携带的值选择队列，Inspect 使用控制通道。
 Lane LaneOf(const Payload& payload) {
-  if (std::holds_alternative<ControlInput>(payload)) {
+  if (std::holds_alternative<ControlInput>(payload) ||
+      std::holds_alternative<CombatAction>(payload)) {
     return Lane::Input;
   }
   if (std::holds_alternative<WorkResult>(payload)) {
@@ -27,11 +28,13 @@ Lane LaneOf(const Payload& payload) {
   return Lane::Control;
 }
 
-// 队列年龄从消息创建时算起；连续输入还受其自身有效期限制。
+// 队列年龄从消息创建时算起。连续输入和离散动作还各有自己的截止时间。
 bool Expired(const Message& message, Milliseconds age, TimePoint now) {
   auto* input = std::get_if<ControlInput>(&message.m_payload);
+  auto* action = std::get_if<CombatAction>(&message.m_payload);
   return now - message.m_created >= age ||
-         (input && now >= input->m_validUntil);
+         (input && now >= input->m_validUntil) ||
+         (action && now >= action->m_validUntil);
 }
 
 }  // namespace
@@ -118,7 +121,10 @@ Admission Mailbox::post(Message message, TimePoint now) {
   if (message.m_created > now) {
     return reject(Admission::Invalid);
   }
-  if (Expired(message, budget.m_age, now)) {
+  // 离散动作的重试可能已在早先的 Tick 提交，交给 Scene 先查原终态。
+  const auto* control = std::get_if<ControlInput>(&message.m_payload);
+  if (now - message.m_created >= budget.m_age ||
+      (control && now >= control->m_validUntil)) {
     return reject(Admission::Expired);
   }
 
@@ -137,6 +143,11 @@ Admission Mailbox::post(Message message, TimePoint now) {
     return reject(Admission::Invalid);
   }
 
+  if (const auto* action = std::get_if<CombatAction>(&message.m_payload);
+      action && (!action->m_binding.valid() || !action->m_requestId ||
+                 !action->m_actionId || !action->m_ownerEpoch)) {
+    return reject(Admission::Invalid);
+  }
   if (auto* input = std::get_if<ControlInput>(&message.m_payload)) {
     if (!input->m_binding.valid() || input->m_seq == 0) {
       return reject(Admission::Invalid);
@@ -144,12 +155,12 @@ Admission Mailbox::post(Message message, TimePoint now) {
 
     for (auto& queued : items) {
       // prev 是待替换的控制状态；不同实体或会话绑定各自保留输入。
-      const auto& prev = std::get<ControlInput>(queued.m_payload);
-      if (input->m_ownerEpoch != prev.m_ownerEpoch ||
-          input->m_binding != prev.m_binding) {
+      const auto* prev = std::get_if<ControlInput>(&queued.m_payload);
+      if (!prev || input->m_ownerEpoch != prev->m_ownerEpoch ||
+          input->m_binding != prev->m_binding) {
         continue;
       }
-      if (input->m_seq <= prev.m_seq) {
+      if (input->m_seq <= prev->m_seq) {
         return reject(Admission::Stale);
       }
 

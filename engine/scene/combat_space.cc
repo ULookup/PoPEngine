@@ -1,0 +1,575 @@
+// 在 Scene 所属分片裁定动态阻挡、动作顺序与连续命中，仅持有当前步的轨迹。
+#include "engine/scene/combat_space.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <tuple>
+
+namespace pop {
+namespace {
+
+// 接触求解在本步预算内完成，拥挤时保留最后已知安全的位置。
+constexpr size_t MAX_CONTACTS = 256;
+// 低于此值的法向位移视为数值舍入，单位米。
+constexpr float CONTACT_EPSILON = 1e-6f;
+
+// 在水平面上插值，Y 保留地图表面的线性高度。
+Position At(Position a, Position b, float fraction) {
+  return {std::lerp(a.m_x, b.m_x, fraction), std::lerp(a.m_y, b.m_y, fraction),
+          std::lerp(a.m_z, b.m_z, fraction)};
+}
+
+// 计算水平位置差或速度差。
+Position Difference(Position a, Position b) {
+  return {a.m_x - b.m_x, 0, a.m_z - b.m_z};
+}
+
+// 在水平面以米或米/步推进归一化步长。
+Position Offset(Position point, Position direction, float fraction) {
+  return {point.m_x + direction.m_x * fraction, point.m_y,
+          point.m_z + direction.m_z * fraction};
+}
+
+// 计算水平长度（米）。
+float Length(Position v) { return std::hypot(v.m_x, v.m_z); }
+
+// 两球按相对速度求最早接触。平面角色移动固定相对高度为零。
+std::optional<float> ContactTime(Position relative, Position delta,
+                                 float radius, bool hit_overlap) {
+  const double vx = delta.m_x, vy = delta.m_y, vz = delta.m_z;
+  const double x = relative.m_x, y = relative.m_y, z = relative.m_z;
+  const double approach = x * vx + y * vy + z * vz;
+  const double separation = x * x + y * y + z * z - double(radius) * radius;
+  if (separation <= 0) {
+    if (hit_overlap || approach < -CONTACT_EPSILON) return 0;
+    return {};
+  }
+  if (approach >= 0) return {};
+  const double magnitude = vx * vx + vy * vy + vz * vz;
+  const double determinant = approach * approach - magnitude * separation;
+  if (determinant < 0) return {};
+  const double fraction = separation / (-approach + std::sqrt(determinant));
+  if (fraction <= 1) return static_cast<float>(fraction);
+  return {};
+}
+
+// 合并同 Tick 的在途效果与新指令。相同优先级按实体和请求身份重演。
+struct OrderedAction {
+  int m_priority;  // 当前版本规则为这次动作确定的优先级，较小值先执行。
+  Id m_actor;      // 施法者实体标识。
+  Id m_request;    // 实体生命周期内的离散动作身份。
+  bool m_new;      // true 为本步输入，false 为在途效果。
+  size_t m_index;  // 原命令或在途效果的下标，便于回填结果。
+};
+
+// 对较大的持续时间截断至本 Space 能表示的最后一个 Tick。
+Tick AddTicks(Tick tick, Tick duration) {
+  return tick + std::min(duration, std::numeric_limits<Tick>::max() - tick);
+}
+
+}  // namespace
+
+// 单次 Lua 回调的只读阶段视图，查询只访问当前场持有的地图和运动轨迹。
+class CombatSpace::View final : public RuleCombatView {
+ public:
+  // 只向规则暴露所属场中代次匹配的目标位姿。
+  View(const CombatSpace& space, const CombatAction& action, float body_radius)
+      : m_space(space),
+        m_caster(action.m_binding.m_entity),
+        m_bodyRadius(body_radius) {
+    m_source = space.phasePosition(m_caster);
+    m_target = action.m_target;
+    m_targetGeneration = action.m_targetGeneration;
+    m_aimX = action.m_aimX;
+    m_aimZ = action.m_aimZ;
+    auto target = space.m_actors.find(m_target);
+    if (target != space.m_actors.end() &&
+        target->second.m_binding.m_generation == m_targetGeneration) {
+      m_targetPosition = space.phasePosition(m_target);
+    }
+  }
+
+  // 读取地图静态遮挡，越界端点会令整次脚本调用失败。
+  RuleSweep wall(Position from, Position to) const override {
+    if (!m_space.m_map.contains(from) || !m_space.m_map.contains(to)) return {};
+    RuleSweep result{true, {}};
+    if (auto hit = m_space.m_map.rayFraction(from, to)) {
+      result.m_hit = RuleContact{*hit, 0, 0};
+    }
+    return result;
+  }
+
+  // 角色与墙体使用同一条扫掠线段和时间轴，脚本无权改变权威状态。
+  RuleSweep sweep(Position from, Position to, float radius) const override {
+    if (!m_space.m_map.contains(from) || !m_space.m_map.contains(to) ||
+        !std::isfinite(radius) || radius < 0)
+      return {};
+    constexpr size_t MAX_VISITS = 1024;
+    return m_space.trace(from, to, radius, m_bodyRadius, 1, m_caster,
+                         MAX_VISITS);
+  }
+
+ private:
+  const CombatSpace& m_space;  // 分片内借用至当前回调结束。
+  Id m_caster;                 // 扫掠时排除自身碰撞体。
+  float m_bodyRadius;          // 当前规则包给定的角色碰撞半径。
+};
+
+CombatSpace::CombatSpace(const SpatialMap& map)
+    : m_map(map), m_grid(map.cellSize()) {}
+
+bool CombatSpace::bind(EntityBinding binding, Position position,
+                       const CombatDefaults& defaults) {
+  if (!binding.valid() || !m_map.contains(position) || defaults.m_health <= 0) {
+    return false;
+  }
+  auto existing = m_actors.find(binding.m_entity);
+  if (existing != m_actors.end() &&
+      existing->second.m_binding.m_generation == binding.m_generation) {
+    existing->second.m_binding = binding;
+    return true;
+  }
+  if (existing != m_actors.end()) {
+    std::erase_if(m_pending, [&](const auto& effect) {
+      return effect.m_source.m_entity == binding.m_entity;
+    });
+    m_outstanding = m_pending.size();
+  }
+  m_actors.insert_or_assign(binding.m_entity,
+                            CombatActor{.m_binding = binding,
+                                        .m_position = position,
+                                        .m_health = defaults.m_health,
+                                        .m_resource = defaults.m_resource,
+                                        .m_history = {},
+                                        .m_cooldowns = {}});
+  m_grid.upsert(binding.m_entity, position);
+  return true;
+}
+
+std::vector<Id> CombatSpace::candidates(Position from, Position to,
+                                        float margin) const {
+  const auto center = At(from, to, 0.5f);
+  const auto radius = Length(Difference(from, to)) * 0.5f + margin;
+  // nearby 只扫描非空格。半径无法用有限浮点数表示时仍完整枚举权威实体。
+  if (auto ids = m_grid.nearby(center, std::nextafter(radius, INFINITY),
+                               std::numeric_limits<size_t>::max())) {
+    return std::move(*ids);
+  }
+  std::vector<Id> result;
+  result.reserve(m_actors.size());
+  for (const auto& [id, actor] : m_actors) result.push_back(id);
+  return result;
+}
+
+Position CombatSpace::phasePosition(Id entity) const {
+  auto it = m_displaced.find(entity);
+  return it == m_displaced.end() ? m_actors.at(entity).m_position : it->second;
+}
+
+void CombatSpace::moveActors(const std::map<Id, Position>& destinations,
+                             const CombatDefaults& defaults) {
+  m_paths.clear();
+  m_maxTravel = 0;
+  std::map<Id, Position> speeds;
+  for (const auto& [id, to] : destinations) {
+    auto it = m_actors.find(id);
+    if (it == m_actors.end() || !std::isfinite(to.m_x) ||
+        !std::isfinite(to.m_z))
+      continue;
+    const auto from = it->second.m_position;
+    const auto delta = Difference(to, from);
+    const float length = Length(delta);
+    if (length <= CONTACT_EPSILON || !std::isfinite(length)) continue;
+    m_paths[id].emplace_back(0, from);
+    speeds.emplace(id, delta);
+    m_maxTravel = std::max(m_maxTravel, length);
+  }
+
+  // 连续求最早接触，同时移动全部角色，再去掉碰撞方向上的相对速度。
+  // 相同距离的接触按稳定实体顺序求解，若有多个接触则在同一时间继续约束。
+  float elapsed = 0;
+  for (size_t iteration = 0;
+       !speeds.empty() && elapsed < 1 && iteration < MAX_CONTACTS;
+       ++iteration) {
+    const float remaining = 1 - elapsed;
+    float earliest = 1;
+    Id first = 0, second = 0;
+    Position normal{};
+    for (const auto& [id, speed] : speeds) {
+      const auto from = m_actors.at(id).m_position;
+      const auto to = Offset(from, speed, remaining);
+      auto center = from;
+      center.m_y += defaults.m_bodyRadiusMeters;
+      const auto wall = m_map.sweep(center, Offset(center, speed, remaining),
+                                    defaults.m_bodyRadiusMeters);
+      if (wall && wall->m_fraction < earliest &&
+          speed.m_x * wall->m_normalX + speed.m_z * wall->m_normalZ <
+              -CONTACT_EPSILON) {
+        earliest = wall->m_fraction;
+        first = id;
+        second = 0;
+        normal = {wall->m_normalX, 0, wall->m_normalZ};
+      }
+      if (!defaults.m_blocking) continue;
+      const float diameter = 2 * defaults.m_bodyRadiusMeters;
+      for (Id other :
+           candidates(from, to, diameter + m_maxTravel * remaining)) {
+        auto moving = speeds.find(other);
+        if (other == id || (moving != speeds.end() && other < id)) continue;
+        const auto relative = Difference(from, m_actors.at(other).m_position);
+        const auto velocity = Difference(
+            speed, moving == speeds.end() ? Position{} : moving->second);
+        const auto drift = Offset({}, velocity, remaining);
+        const auto hit = ContactTime(relative, drift, diameter, false);
+        if (!hit || *hit >= earliest) continue;
+        const auto separation = Offset(relative, drift, *hit);
+        const float length = Length(separation);
+        if (length <= CONTACT_EPSILON) continue;
+        const Position axis{separation.m_x / length, 0,
+                            separation.m_z / length};
+        if (velocity.m_x * axis.m_x + velocity.m_z * axis.m_z >=
+            -CONTACT_EPSILON)
+          continue;
+        earliest = *hit;
+        first = id;
+        second = other;
+        normal = axis;
+      }
+    }
+
+    const float dt = earliest * remaining;
+    elapsed = earliest == 1 ? 1 : elapsed + dt;
+    if (dt > 0) {
+      for (const auto& [id, speed] : speeds) {
+        auto& position = m_actors.at(id).m_position;
+        position = Offset(position, speed, dt);
+        m_paths[id].emplace_back(elapsed, position);
+        m_grid.upsert(id, position);
+      }
+    }
+    if (!first) break;
+    auto& speed = speeds.at(first);
+    const float a = speed.m_x * normal.m_x + speed.m_z * normal.m_z;
+    auto peer = speeds.find(second);
+    const float b = peer == speeds.end() ? 0
+                                         : peer->second.m_x * normal.m_x +
+                                               peer->second.m_z * normal.m_z;
+    const float common = std::clamp(0.0f, a, b);
+    speed = Offset(speed, normal, common - a);
+    if (Length(speed) <= CONTACT_EPSILON) speeds.erase(first);
+    if (peer != speeds.end()) {
+      peer->second = Offset(peer->second, normal, common - b);
+      if (Length(peer->second) <= CONTACT_EPSILON) speeds.erase(peer);
+    }
+  }
+  for (auto& [id, path] : m_paths) {
+    if (path.back().first < 1) path.emplace_back(1, m_actors.at(id).m_position);
+  }
+}
+
+std::vector<CombatReceipt> CombatSpace::step(
+    Tick tick, TimePoint now, const std::map<Id, Position>& destinations,
+    std::span<const CombatAction> actions, SpaceRules& rules) {
+  m_displaced.clear();
+  moveActors(destinations, rules.combatDefaults());
+  auto prior = std::move(m_pending);
+  m_pending.clear();
+  m_outstanding = prior.size();
+  std::vector<OrderedAction> work;
+  for (size_t i = 0; i < prior.size(); ++i) {
+    auto& effect = prior[i];
+    if (effect.m_due > tick) {
+      m_pending.push_back(std::move(effect));
+    } else {
+      work.push_back({effect.m_rule.m_priority, effect.m_source.m_entity,
+                      effect.m_request, false, i});
+    }
+  }
+  for (size_t i = 0; i < actions.size(); ++i) {
+    const auto& action = actions[i];
+    const auto* rule = rules.action(action.m_actionId);
+    work.push_back({rule ? rule->m_priority : 0, action.m_binding.m_entity,
+                    action.m_requestId, true, i});
+  }
+  std::sort(work.begin(), work.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.m_priority, a.m_actor, a.m_request, a.m_new, a.m_index) <
+           std::tie(b.m_priority, b.m_actor, b.m_request, b.m_new, b.m_index);
+  });
+  std::vector<CombatReceipt> receipts(actions.size());
+  for (const auto& item : work) {
+    if (item.m_new) {
+      receipts[item.m_index] = accept(actions[item.m_index], tick, now, rules);
+    } else {
+      --m_outstanding;
+      resolve(prior[item.m_index], tick, rules.combatDefaults());
+    }
+  }
+  return receipts;
+}
+
+CombatReceipt CombatSpace::accept(const CombatAction& action, Tick tick,
+                                  TimePoint now, SpaceRules& rules) {
+  auto it = m_actors.find(action.m_binding.m_entity);
+  if (it == m_actors.end() || it->second.m_binding != action.m_binding) {
+    return {InputResult::Stale, tick};
+  }
+  auto& actor = it->second;
+  const auto id = action.m_requestId;
+  if (id == 0 || !std::isfinite(action.m_aimX) || !std::isfinite(action.m_aimZ))
+    return {InputResult::Invalid, tick};
+  if (id <= actor.m_highRequest && actor.m_highRequest - id >= REQUEST_WINDOW) {
+    return {InputResult::Stale, tick};
+  }
+  auto known = actor.m_history.find(id);
+  if (known != actor.m_history.end()) {
+    const auto& record = known->second;
+    if (std::tie(record.m_actionId, record.m_target, record.m_targetGeneration,
+                 record.m_aimX, record.m_aimZ) ==
+        std::tie(action.m_actionId, action.m_target, action.m_targetGeneration,
+                 action.m_aimX, action.m_aimZ))
+      return record.m_receipt;
+    return {InputResult::Invalid, tick};
+  }
+  const CombatReceipt receipt{now >= action.m_validUntil
+                                  ? InputResult::Expired
+                                  : cast(action, tick, rules, actor),
+                              tick};
+  if (receipt.m_result == InputResult::Busy) return receipt;
+  actor.m_highRequest = std::max(id, actor.m_highRequest);
+  if (actor.m_highRequest >= REQUEST_WINDOW) {
+    actor.m_history.erase(
+        actor.m_history.begin(),
+        actor.m_history.upper_bound(actor.m_highRequest - REQUEST_WINDOW));
+  }
+  actor.m_history.emplace(
+      id, CombatRecord{action.m_actionId, action.m_target,
+                       action.m_targetGeneration, action.m_aimX, action.m_aimZ,
+                       receipt});
+  return receipt;
+}
+
+InputResult CombatSpace::cast(const CombatAction& action, Tick tick,
+                              SpaceRules& rules, CombatActor& actor) {
+  const auto* rule = rules.action(action.m_actionId);
+  if (!rule) return InputResult::Invalid;
+  std::erase_if(actor.m_cooldowns,
+                [tick](const auto& item) { return item.second <= tick; });
+  if (actor.m_cooldowns.contains(action.m_actionId))
+    return InputResult::Invalid;
+  if (rule->m_query == RuleQuery::Instant) {
+    const auto target = m_actors.find(action.m_target);
+    if (target == m_actors.end() ||
+        target->second.m_binding.m_generation != action.m_targetGeneration) {
+      return InputResult::Invalid;
+    }
+  }
+  const double length =
+      std::hypot(double(action.m_aimX), double(action.m_aimZ));
+  if (rule->m_query == RuleQuery::Projectile && !length) {
+    return InputResult::Invalid;
+  }
+  if ((rule->m_query == RuleQuery::Projectile || rule->m_delayTicks) &&
+      m_outstanding >= MAX_PENDING)
+    return InputResult::Busy;
+  const View view(*this, action, rules.combatDefaults().m_bodyRadiusMeters);
+  const auto values = rules.cast(actor.m_binding, tick, action.m_actionId,
+                                 actor.m_health, actor.m_resource, &view);
+  if (!values || values->m_cost > actor.m_resource) return InputResult::Invalid;
+  auto effect = Effect{.m_source = actor.m_binding,
+                       .m_request = action.m_requestId,
+                       .m_target = action.m_target,
+                       .m_targetGeneration = action.m_targetGeneration,
+                       .m_rule = *rule,
+                       .m_cast = *values,
+                       .m_due = AddTicks(tick, rule->m_delayTicks),
+                       .m_aimX = length ? float(action.m_aimX / length) : 0,
+                       .m_aimZ = length ? float(action.m_aimZ / length) : 0,
+                       .m_remaining = rule->m_rangeMeters};
+  actor.m_resource -= values->m_cost;
+  if (rule->m_cooldownTicks) {
+    actor.m_cooldowns[action.m_actionId] =
+        AddTicks(tick, rule->m_cooldownTicks);
+  }
+  rules.restoreState(values->m_nextState);
+  if (effect.m_due <= tick) {
+    resolve(effect, tick, rules.combatDefaults());
+  } else {
+    m_pending.push_back(effect);
+    ++m_outstanding;
+  }
+  return InputResult::Applied;
+}
+
+void CombatSpace::resolve(Effect effect, Tick tick,
+                          const CombatDefaults& defaults) {
+  const auto caster = m_actors.find(effect.m_source.m_entity);
+  if (caster == m_actors.end() ||
+      caster->second.m_binding.m_generation != effect.m_source.m_generation)
+    return;
+  auto& source = caster->second;
+  const auto origin = phasePosition(effect.m_source.m_entity);
+  switch (effect.m_rule.m_query) {
+    case RuleQuery::Self:
+      apply(effect, source, tick, origin, defaults);
+      return;
+    case RuleQuery::Instant: {
+      auto it = m_actors.find(effect.m_target);
+      if (it == m_actors.end() ||
+          it->second.m_binding.m_generation != effect.m_targetGeneration)
+        return;
+      const auto pos = phasePosition(effect.m_target);
+      if (Length(Difference(pos, origin)) <= effect.m_rule.m_rangeMeters &&
+          !m_map.rayFraction(origin, pos)) {
+        apply(effect, it->second, tick, origin, defaults);
+      }
+      return;
+    }
+    case RuleQuery::Area: {
+      auto visible = candidates(origin, origin, effect.m_rule.m_radiusMeters);
+      // 击退可能把目标移出当前索引的查询范围。用其阶段位置补齐候选。
+      for (const auto& [id, position] : m_displaced) visible.push_back(id);
+      std::sort(visible.begin(), visible.end());
+      visible.erase(std::unique(visible.begin(), visible.end()), visible.end());
+      std::erase_if(visible, [&](Id id) {
+        const auto pos = phasePosition(id);
+        return id == effect.m_source.m_entity ||
+               Length(Difference(pos, origin)) > effect.m_rule.m_radiusMeters ||
+               m_map.rayFraction(origin, pos).has_value();
+      });
+      for (const auto id : visible) {
+        apply(effect, m_actors.at(id), tick, origin, defaults);
+      }
+      return;
+    }
+    case RuleQuery::Projectile:
+      if (effect.m_flying) {
+        fly(effect, tick, defaults);
+      } else {
+        effect.m_position = origin;
+        effect.m_flying = true;
+        effect.m_due = AddTicks(tick, 1);
+        m_pending.push_back(effect);
+        ++m_outstanding;
+      }
+      return;
+  }
+}
+
+RuleSweep CombatSpace::trace(Position from, Position to, float radius,
+                             float body_radius, float end_time, Id source,
+                             size_t budget) const {
+  RuleSweep outcome{true, {}};
+  const auto wall = m_map.sweep(from, to, radius);
+  const auto ray = radius == 0 ? m_map.rayFraction(from, to) : std::nullopt;
+  if (wall || ray) {
+    outcome.m_hit = RuleContact{wall ? wall->m_fraction : *ray, 0, 0};
+  }
+  float earliest = outcome.m_hit ? outcome.m_hit->m_fraction * end_time
+                                 : std::numeric_limits<float>::infinity();
+  const float reach = radius + body_radius;
+  const float margin = reach + m_maxTravel;
+  std::vector<Id> ids;
+  if (budget == std::numeric_limits<size_t>::max()) {
+    ids = candidates(from, to, margin);
+  } else {
+    const float width = Length(Difference(to, from)) * 0.5f + margin;
+    auto limited = m_grid.nearby(At(from, to, 0.5f),
+                                 std::nextafter(width, INFINITY), budget);
+    if (!limited) return {};
+    ids = std::move(*limited);
+  }
+  for (Id id : ids) {
+    if (id == source) continue;
+    const auto& actor = m_actors.at(id);
+    auto test_segment = [&](float t0, Position a, float t1, Position b) {
+      if (t0 >= end_time || t0 >= earliest || t1 <= t0) return;
+      const auto limit = std::min(t1, end_time);
+      b = At(a, b, (limit - t0) / (t1 - t0));
+      const auto start = At(from, to, t0 / end_time);
+      const auto end = At(from, to, limit / end_time);
+      auto relative = Difference(start, a);
+      relative.m_y = start.m_y - a.m_y;
+      auto drift = Difference(Difference(end, start), Difference(b, a));
+      drift.m_y = (end.m_y - start.m_y) - (b.m_y - a.m_y);
+      if (auto hit = ContactTime(relative, drift, reach, true)) {
+        const auto time = std::lerp(t0, limit, *hit);
+        if (time < earliest) {
+          earliest = time;
+          outcome.m_hit =
+              RuleContact{time / end_time, id, actor.m_binding.m_generation};
+        }
+      }
+    };
+    if (auto path = m_paths.find(id); path != m_paths.end()) {
+      for (size_t i = 1; i < path->second.size(); ++i) {
+        if (!budget) return {};
+        --budget;
+        const auto& [t0, a] = path->second[i - 1];
+        const auto& [t1, b] = path->second[i];
+        test_segment(t0, a, t1, b);
+      }
+    } else {
+      if (!budget) return {};
+      --budget;
+      test_segment(0, actor.m_position, 1, actor.m_position);
+    }
+  }
+  return outcome;
+}
+
+void CombatSpace::fly(Effect effect, Tick tick,
+                      const CombatDefaults& defaults) {
+  const auto from = effect.m_position;
+  const float travel =
+      std::min(effect.m_rule.m_projectileStepMeters, effect.m_remaining);
+  const float end_time = travel / effect.m_rule.m_projectileStepMeters;
+  const auto to = Offset(from, {effect.m_aimX, 0, effect.m_aimZ}, travel);
+  const auto contact =
+      trace(from, to, effect.m_rule.m_radiusMeters, defaults.m_bodyRadiusMeters,
+            end_time, effect.m_source.m_entity,
+            std::numeric_limits<size_t>::max())
+          .m_hit;
+  if (contact && contact->m_entity) {
+    apply(effect, m_actors.at(contact->m_entity), tick, from, defaults);
+  } else if (!contact && m_map.contains(to) && travel < effect.m_remaining) {
+    effect.m_position = to;
+    effect.m_remaining -= travel;
+    effect.m_due = AddTicks(tick, 1);
+    m_pending.push_back(effect);
+    ++m_outstanding;
+  }
+}
+
+void CombatSpace::apply(const Effect& effect, CombatActor& target, Tick tick,
+                        Position origin, const CombatDefaults& defaults) {
+  const auto& cast = effect.m_cast;
+  if (target.m_dodgeUntil > tick &&
+      (cast.m_healthDelta < 0 || cast.m_knockbackMeters > 0))
+    return;
+  const auto health = int64_t(target.m_health) + cast.m_healthDelta;
+  target.m_health =
+      int(std::clamp<int64_t>(health, 0, std::numeric_limits<int>::max()));
+  if (cast.m_dodgeTicks) {
+    target.m_dodgeUntil =
+        std::max(target.m_dodgeUntil, AddTicks(tick, cast.m_dodgeTicks));
+  }
+  if (cast.m_knockbackMeters == 0) return;
+  const auto from = target.m_position;
+  const auto direction =
+      Difference(phasePosition(target.m_binding.m_entity), origin);
+  const auto distance = Length(direction);
+  if (distance <= CONTACT_EPSILON) return;
+  const auto to = Offset(from, direction, cast.m_knockbackMeters / distance);
+  // 击退在战斗阶段生效。保留此前移动阶段的轨迹供本步飞行物扫掠。
+  const auto id = target.m_binding.m_entity;
+  m_displaced.try_emplace(id, from);
+  auto prior_paths = std::move(m_paths);
+  prior_paths.try_emplace(id, Trajectory{{0, from}, {1, from}});
+  const float previous = m_maxTravel;
+  moveActors({{id, to}}, defaults);
+  m_paths = std::move(prior_paths);
+  m_maxTravel = previous + Length(Difference(from, target.m_position));
+}
+
+}  // namespace pop

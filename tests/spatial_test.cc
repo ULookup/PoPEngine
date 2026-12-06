@@ -44,6 +44,12 @@ void QueryMap(const SpatialMap& map) {
   const auto clear = map.rayFraction({1, 0, 1}, {11, 0, 1});
   Require(!clear, "open corridor is blocked");
 
+  // 中心线从墙角外通过，球体边缘应在 X=6 之前接触，并返回可用于滑动的法线。
+  const auto corner = map.sweep({2, 0, 3.8f}, {12, 0, 3.8f}, 0.35f);
+  Require(corner && corner->m_fraction < 0.4f && corner->m_fraction > 0.35f &&
+              corner->m_normalX < 0 && corner->m_normalZ < 0,
+          "shape sweep missed rounded contact at the wall corner");
+
   const auto path = map.findPath({2, 0, 6}, {12, 0, 6});
   Require(path.size() > 2, "Detour did not find a route around the wall");
   Require(std::abs(path.front().m_x - 2) < 0.001f &&

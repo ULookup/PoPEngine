@@ -1,0 +1,140 @@
+// 声明单个 Space 的战斗状态，由 Scene 在每个 Tick 完整提交移动、动作和弹体。
+#pragma once
+
+#include <cstddef>
+#include <map>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "engine/runtime/mailbox.h"
+#include "engine/scene/combat_action.h"
+#include "engine/script/space_rules.h"
+#include "engine/spatial/spatial_map.h"
+
+namespace pop {
+namespace checkpoint {
+// 场景所有权交接使用的私有恢复包。
+class SpaceImage;
+}  // namespace checkpoint
+
+// 已受理请求的原始参数与终态，保存至该生命周期的有界重试窗口。
+struct CombatRecord {
+  Id m_actionId;            // 规则包内动作标识。
+  Id m_target;              // 最初指定的目标实体。
+  Id m_targetGeneration;    // 最初指定的目标代次。
+  float m_aimX;             // 请求中的原始 X 瞄准分量。
+  float m_aimZ;             // 请求中的原始 Z 瞄准分量。
+  CombatReceipt m_receipt;  // 首次处理状态和权威 Tick。
+};
+
+// 一个生命周期内的临时战斗状态，重连时只替换控制绑定。
+struct CombatActor {
+  EntityBinding m_binding;               // 当前可信的控制身份。
+  Position m_position;                   // 当前已提交位姿（米）。
+  int m_health;                          // 规则定义的临时生命值。
+  int m_resource;                        // 可供动作消耗的临时资源。
+  Tick m_dodgeUntil = 0;                 // 闪避状态的排他截止 Tick。
+  Id m_highRequest = 0;                  // 本生命周期已处理的最大请求号。
+  std::map<Id, CombatRecord> m_history;  // 可返回原终态的请求窗口。
+  std::map<Id, Tick> m_cooldowns;        // 动作再次可受理的最早服务器步。
+};
+
+// 一场战斗的唯一可变状态，Scene 在实例存活期间独占调用。
+class CombatSpace {
+ public:
+  // 借用与 Space 同寿命的烘焙地图，空间索引沿用该地图的格边长。
+  explicit CombatSpace(const SpatialMap& map);
+
+  // 同代重绑保留当前位姿和请求身份，新代使用规则给定的初始状态。
+  bool bind(EntityBinding binding, Position position,
+            const CombatDefaults& defaults);
+
+  // 读取刚刚提交的各实体状态以更新本步发布帧。
+  const std::map<Id, CombatActor>& actors() const { return m_actors; }
+
+  // destinations 是每名实体本步意图终点。返回与输入逐项对应的动作回执。
+  std::vector<CombatReceipt> step(Tick tick, TimePoint now,
+                                  const std::map<Id, Position>& destinations,
+                                  std::span<const CombatAction> actions,
+                                  SpaceRules& rules);
+
+  // 将在途效果、实体状态与防重窗口一并写入该步的恢复包。
+  void save(checkpoint::SpaceImage& image) const;
+
+  // 校验整个恢复包后安装本场状态及索引，失败时抛出异常。
+  void restore(const checkpoint::SpaceImage& image,
+               const CombatDefaults& defaults);
+
+ private:
+  // 每个生命周期保留的请求号跨度。
+  static constexpr Id REQUEST_WINDOW = 128;
+  // 前摇和飞行物共同消耗的名额，避免游戏规则无限制地产生在途状态。
+  static constexpr size_t MAX_PENDING = 4096;
+
+  // 规则调用期间借用当前步几何，调用结束后即销毁。
+  class View;
+
+  // 已成功受理的效果持有原规则和回调的值副本，后续规则发布不改变它。
+  struct Effect {
+    EntityBinding m_source;  // 发起者身份，生效时核对生命周期。
+    Id m_request;            // 跨会话的请求标识。
+    Id m_target;             // 指定目标的实体标识。
+    Id m_targetGeneration;   // 指定目标的生命周期。
+    ActionRule m_rule;       // 受理时的阶段、优先级、范围和运动参数。
+    RuleCast m_cast;         // 已通过校验的效果数值。
+    Tick m_due;              // 下次推进或第一次生效的 Tick。
+    Position m_position{};   // 飞行弹体当前位姿。
+    float m_aimX;            // 归一化后的飞行方向 X。
+    float m_aimZ;            // 归一化后的飞行方向 Z。
+    float m_remaining;       // 弹体尚可飞行的米数。
+    bool m_flying = false;   // 已在生效阶段创建的在途弹体。
+  };
+
+  // 该步运动阶段内各次接触后的坐标，时间为 [0,1] 的归一化模拟步。
+  using Trajectory = std::vector<std::pair<float, Position>>;
+
+  // 依据地图、各自起点与预定终点共同裁定该步的角色运动。
+  void moveActors(const std::map<Id, Position>& destinations,
+                  const CombatDefaults& defaults);
+
+  // 收集水平线段经过的候选（含跨格运动余量），集合包含所有权威实体。
+  std::vector<Id> candidates(Position from, Position to, float margin) const;
+
+  // 完整轨迹求交。规则入口限制格查询及轨迹段数，权威弹体遍历整份候选。
+  RuleSweep trace(Position from, Position to, float radius, float body_radius,
+                  float end_time, Id source, size_t budget) const;
+
+  // 返回移动与碰撞阶段结束时的位置，同 Tick 先提交的击退仍使用原几何判定。
+  Position phasePosition(Id entity) const;
+
+  // 取当前场可接受的动作，先查同生命周期的重试记录，再校验并提交。
+  CombatReceipt accept(const CombatAction& action, Tick tick, TimePoint now,
+                       SpaceRules& rules);
+
+  // 校验资源、运行受保护的规则并提交成功的回调和临时消耗。
+  InputResult cast(const CombatAction& action, Tick tick, SpaceRules& rules,
+                   CombatActor& actor);
+
+  // 执行已确认的生效阶段。需下步推进的效果加入有界的在途集合。
+  void resolve(Effect effect, Tick tick, const CombatDefaults& defaults);
+
+  // 沿弹体轨迹和各角色本步运动轨迹找最早接触，掩体与目标并列时掩体优先。
+  void fly(Effect effect, Tick tick, const CombatDefaults& defaults);
+
+  // 将本次效果提交至指定实体；击退使用本场的地图与动态阻挡。
+  void apply(const Effect& effect, CombatActor& target, Tick tick,
+             Position origin, const CombatDefaults& defaults);
+
+  const SpatialMap& m_map;             // 借用已预热的不可变几何资源。
+  SpatialGrid m_grid;                  // 当前步的权威坐标索引。
+  std::map<Id, CombatActor> m_actors;  // 按身份有序的实体。
+  std::vector<Effect> m_pending;       // 已受理但尚未结束的效果。
+  std::map<Id, Trajectory> m_paths;    // 仅当前步有效的目标运动轨迹。
+  std::map<Id, Position> m_displaced;  // 本步首次击退前的权威几何位置。
+  float m_maxTravel = 0;               // 本步各轨迹总长上界（米）。
+  size_t m_outstanding = 0;            // 当前占用的在途效果名额。
+};
+
+}  // namespace pop

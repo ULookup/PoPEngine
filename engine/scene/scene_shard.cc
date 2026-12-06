@@ -178,12 +178,36 @@ void SceneShard::receiveResults(Space& space, TimePoint now) {
   }
 }
 
-std::vector<std::pair<InputReply, InputResult>> SceneShard::receiveInputs(
-    Space& space, TimePoint now) {
-  std::vector<std::pair<InputReply, InputResult>> replies;
+SceneShard::TickInputs SceneShard::receiveInputs(Space& space, TimePoint now) {
+  TickInputs batch;
   auto& channel = space.m_channel;
+  const Tick tick = space.m_state.m_tick;
   for (auto& item :
        channel.m_mailbox.take(Lane::Input, now, space.m_nextTick)) {
+    auto finish = [&](InputResult result) {
+      if (item.m_message.m_inputReply) {
+        batch.m_replies.emplace_back(std::move(item.m_message.m_inputReply),
+                                     CombatReceipt{result, tick});
+      }
+    };
+    if (auto* action = std::get_if<CombatAction>(&item.m_message.m_payload)) {
+      const auto actor = space.m_entities.find(action->m_binding.m_entity);
+      if (space.m_placement != Placement::Active ||
+          action->m_ownerEpoch != space.m_epoch ||
+          actor == space.m_entities.end() ||
+          actor->second.m_binding != action->m_binding) {
+        finish(InputResult::Stale);
+      } else if (!space.m_simulation) {
+        finish(item.m_expired ? InputResult::Expired : InputResult::Invalid);
+      } else {
+        if (item.m_expired) {
+          action->m_validUntil = std::min(action->m_validUntil, now);
+        }
+        batch.m_actions.push_back(*action);
+        batch.m_actionReplies.push_back(std::move(item.m_message.m_inputReply));
+      }
+      continue;
+    }
     auto& input = std::get<ControlInput>(item.m_message.m_payload);
     auto it = space.m_entities.find(input.m_binding.m_entity);
     if (space.m_placement != Placement::Active ||
@@ -195,19 +219,13 @@ std::vector<std::pair<InputReply, InputResult>> SceneShard::receiveInputs(
           "reason=invalid_binding_or_sequence",
           channel.m_config.m_id, space.m_state.m_tick, input.m_binding.m_entity,
           input.m_seq);
-      if (item.m_message.m_inputReply) {
-        replies.emplace_back(std::move(item.m_message.m_inputReply),
-                             InputResult::Stale);
-      }
+      finish(InputResult::Stale);
       continue;
     }
 
     if (space.m_simulation &&
         !space.m_simulation->acceptsInput(input.m_state)) {
-      if (item.m_message.m_inputReply) {
-        replies.emplace_back(std::move(item.m_message.m_inputReply),
-                             InputResult::Invalid);
-      }
+      finish(InputResult::Invalid);
       continue;
     }
     auto& entity = it->second;
@@ -216,14 +234,13 @@ std::vector<std::pair<InputReply, InputResult>> SceneShard::receiveInputs(
     ++space.m_state.m_inputs;
     if (item.m_expired) {
       entity.m_input.reset();
+      if (space.m_simulation) {
+        space.m_simulation->stopInput(entity.m_binding, entity.m_inputSeq);
+      }
     } else {
       entity.m_input = std::move(input);
     }
-    if (item.m_message.m_inputReply) {
-      replies.emplace_back(
-          std::move(item.m_message.m_inputReply),
-          item.m_expired ? InputResult::Expired : InputResult::Applied);
-    }
+    finish(item.m_expired ? InputResult::Expired : InputResult::Applied);
     LOG_INFO(
         "event=input_applied shard={} space={} tick={} entity={} input_seq={} "
         "status={} trace={}",
@@ -231,7 +248,7 @@ std::vector<std::pair<InputReply, InputResult>> SceneShard::receiveInputs(
         entity.m_binding.m_entity, entity.m_inputSeq,
         item.m_expired ? "expired_stop" : "applied", item.m_message.m_trace);
   }
-  return replies;
+  return batch;
 }
 
 void SceneShard::advanceEntities(Space& space, TimePoint now) {
@@ -240,6 +257,9 @@ void SceneShard::advanceEntities(Space& space, TimePoint now) {
     entity.m_pending.reset();  // 上一步的回投窗口到此关闭。
     if (entity.m_input && now >= entity.m_input->m_validUntil) {
       entity.m_input.reset();
+      if (space.m_simulation) {
+        space.m_simulation->stopInput(entity.m_binding, entity.m_inputSeq);
+      }
       ++entity.m_version;
     }
 
@@ -324,9 +344,22 @@ void SceneShard::step(Space& space, TimePoint now) {
   if (active) {
     ++state.m_tick;
   }
-  auto input_replies = receiveInputs(space, now);
+  auto inputs = receiveInputs(space, now);
   if (active) {
     advanceEntities(space, now);
+    if (space.m_simulation) {
+      auto receipts =
+          space.m_simulation->finishStep(state.m_tick, now, inputs.m_actions);
+      if (receipts.size() != inputs.m_actions.size()) {
+        throw std::logic_error("combat reply count differs from request count");
+      }
+      for (std::size_t i = 0; i < receipts.size(); ++i) {
+        if (inputs.m_actionReplies[i]) {
+          inputs.m_replies.emplace_back(std::move(inputs.m_actionReplies[i]),
+                                        receipts[i]);
+        }
+      }
+    }
   }
 
   state.m_entities = space.m_entities.size();
@@ -347,8 +380,8 @@ void SceneShard::step(Space& space, TimePoint now) {
     }
     bind->m_reply.set_value(status);
   }
-  for (const auto& [reply, result] : input_replies) {
-    NotifyInput(reply, result, state.m_tick);
+  for (const auto& [reply, receipt] : inputs.m_replies) {
+    NotifyInput(reply, receipt.m_result, receipt.m_tick);
   }
 
   for (auto& item : controls) {

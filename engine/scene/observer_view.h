@@ -18,6 +18,9 @@ struct VisibleEntity {
   float m_x;        // 右手系 X 坐标（米）。
   float m_y;        // 右手系高度（米）。
   float m_z;        // 右手系 Z 坐标（米）。
+  double m_health = 0;    // 生效步所有战斗效果提交后的生命。
+  double m_resource = 0;  // 本人可见的临时战斗资源。
+  Id m_lastInputSeq = 0;  // 此位姿已处理的本人连续输入序号。
 };
 
 // 来自同一 Space、同一 Tick 的可见集合，包含观察者自身。

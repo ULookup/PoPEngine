@@ -10,8 +10,10 @@
 #include <span>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include "engine/runtime/mailbox.h"
+#include "engine/scene/combat_action.h"
 #include "engine/scene/observer_view.h"
 #include "engine/script/space_rules.h"
 #include "engine/spatial/spatial_map.h"
@@ -77,9 +79,19 @@ class SpaceSimulation {
   // 检查输入是否为此模拟支持的完整载荷；旧模块继续自行解释字节。
   virtual bool acceptsInput(std::span<const std::byte>) const { return true; }
 
+  // 过期控制已经停止生效，向可用于预测校正的发布帧推进处理水位。
+  virtual void stopInput(EntityBinding, Id) {}
+
   // 按一个固定步长推进绑定实体；input 仅在调用期间可借用，空值表示停止输入。
   virtual EntityStep advance(EntityBinding binding, Tick tick,
                              const ControlInput* input) = 0;
+
+  // 在所有实体提交本步运动意图后推进战斗，包括无人输入时的在途效果。
+  // 返回值与输入一一对应。未装配战斗的场景拒绝离散动作。
+  virtual std::vector<CombatReceipt> finishStep(
+      Tick tick, TimePoint, std::span<const CombatAction> actions) {
+    return {actions.size(), CombatReceipt{InputResult::Invalid, tick}};
+  }
 
   // 在原任务的下一提交窗口接收已校验结果，output 仅在本次调用期间有效。
   virtual void commit(EntityBinding binding, Id stage,

@@ -1,0 +1,21 @@
+# 院落战斗验收规则。闪避先于瞬发攻击。数值仅用于可重复的服务端用例。
+ruleset_id: 7
+config_id: 70
+resource_id: 1
+step_meters: 1
+combat {
+  health: 100
+  resource: 100
+  body_radius_meters: 0.35
+  blocking: true
+  actions { action_id: 1 priority: 1 query: INSTANT range_meters: 18 }
+  actions { action_id: 2 priority: 0 query: SELF }
+  actions { action_id: 3 priority: 1 query: AREA radius_meters: 4 }
+  actions { action_id: 4 priority: 1 query: PROJECTILE range_meters: 18
+            radius_meters: 0.1 projectile_step_meters: 6 }
+  actions { action_id: 5 priority: 1 query: INSTANT range_meters: 18 }
+  actions { action_id: 6 priority: 1 query: INSTANT range_meters: 18 }
+  actions { action_id: 7 priority: 1 query: AREA radius_meters: 4 delay_ticks: 2 }
+  actions { action_id: 8 priority: 1 query: AREA radius_meters: 4 cooldown_ticks: 3 }
+  actions { action_id: 9 priority: 1 query: SELF range_meters: 18 }
+}

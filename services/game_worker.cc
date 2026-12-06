@@ -371,7 +371,7 @@ SpaceCommandResult GameWorker::manageSpace(SpaceId space_id,
   }
   request->m_bytes += sizeof(SpaceManagement);
   if (command.m_rules) {
-    request->m_bytes += command.m_rules->m_source.capacity();
+    request->m_bytes += command.m_rules->dynamicBytes();
   }
   request->m_command = std::move(command);
   auto done = request->m_reply.get_future();
@@ -412,6 +412,16 @@ Admission GameWorker::postInput(SpaceId space_id, ControlInput input,
   }
   const auto source = input.m_binding.m_entity;
   return m_runtime->post(space_id, source, std::move(input), std::move(trace),
+                         std::move(reply));
+}
+
+Admission GameWorker::postAction(SpaceId space_id, CombatAction action,
+                                 InputReply reply) {
+  if (!action.m_ownerEpoch || action.m_ownerEpoch != ownerEpoch(space_id)) {
+    return Admission::UnknownSpace;
+  }
+  const auto source = action.m_binding.m_entity;
+  return m_runtime->post(space_id, source, std::move(action), {},
                          std::move(reply));
 }
 

@@ -8,6 +8,7 @@
 
 #include "engine/core/config.h"
 #include "engine/runtime/mailbox.h"
+#include "engine/scene/combat_action.h"
 #include "engine/scene/observer_view.h"
 #include "engine/scene/space_command.h"
 #include "engine/scene/space_simulation.h"
@@ -37,6 +38,9 @@ class GameWorker {
   // 按目标 Space 投递完整输入，保留调用方的有效期与可选跟踪标识。
   Admission postInput(SpaceId space_id, ControlInput input,
                       std::string trace = {}, InputReply reply = {});
+
+  // 将可靠动作投递到指定承载，不与连续输入合并。终态在发布后回送。
+  Admission postAction(SpaceId space_id, CombatAction action, InputReply reply);
 
   // 在所属分片的安全点执行已授权命令。二进制编解码留在调用线程。
   SpaceCommandResult manageSpace(SpaceId space_id, SpaceCommand command);

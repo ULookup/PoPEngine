@@ -8,15 +8,21 @@
 #include <Jolt/Jolt.h>
 
 // Jolt 要求所有 SDK 子头文件在主头文件之后包含。
+#include <Jolt/Core/Factory.h>
 #include <Jolt/Core/Memory.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/ShapeFilter.h>
+#include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
 #include <cmath>
-#include <mutex>
 #include <stdexcept>
 
 #include "engine/spatial/map_geometry.h"
@@ -27,10 +33,25 @@ namespace {
 // Detour 多边形的空下标，与 Recast 烘焙制品保持一致。
 constexpr unsigned short EMPTY_INDEX = 0xffff;
 
+// 进程内只初始化一次 Jolt 的分配器和形状派发，地图读者共享只读注册表。
+struct GeometryRuntime {
+  // 注册墙体、球体及复合形状之间的几何查询。
+  GeometryRuntime() {
+    JPH::RegisterDefaultAllocator();
+    JPH::Factory::sInstance = &m_factory;
+    JPH::RegisterTypes();
+  }
+  // 最后一份地图资源销毁后释放注册表。
+  ~GeometryRuntime() {
+    JPH::UnregisterTypes();
+    JPH::Factory::sInstance = nullptr;
+  }
+  JPH::Factory m_factory;  // 持有 Jolt 的类型信息。
+};
+
 // 将墙的所有格组成静态碰撞树，后续射线查询只读这棵树。
 JPH::ShapeRefC MakeWalls(const spatial::MapGeometry& map) {
-  static std::once_flag allocator;
-  std::call_once(allocator, JPH::RegisterDefaultAllocator);
+  static GeometryRuntime runtime;
   const auto half = map.m_tileSize * 0.5f;
   const auto half_height = map.m_wallHeight * 0.5f;
   JPH::ShapeRefC box = new JPH::BoxShape({half, half_height, half}, 0);
@@ -206,6 +227,53 @@ std::optional<float> SpatialMap::rayFraction(Position from, Position to) const {
     return {};
   }
   return hit.mFraction;
+}
+
+std::optional<SweepContact> SpatialMap::sweep(Position from, Position to,
+                                              float radius) const {
+  if (!Finite(from) || !Finite(to) || !std::isfinite(radius) || radius <= 0 ||
+      from == to) {
+    return {};
+  }
+  std::optional<SweepContact> contact;
+  const auto& geometry = m_data->m_geometry;
+  const float dx = to.m_x - from.m_x;
+  const float dy = to.m_y - from.m_y;
+  const float dz = to.m_z - from.m_z;
+  // 场景边界不在烘焙墙树中，碰到边界时同样保留切向位移。
+  auto boundary = [&](float distance, float travel, float nx, float nz) {
+    if (travel <= 0 || distance > travel) return;
+    const float fraction = std::max(0.0f, distance / travel);
+    if (!contact || fraction < contact->m_fraction) {
+      contact = SweepContact{fraction, nx, nz};
+    }
+  };
+  boundary(from.m_x - radius, -dx, 1, 0);
+  boundary(geometry.width() - radius - from.m_x, dx, -1, 0);
+  boundary(from.m_z - radius, -dz, 0, 1);
+  boundary(geometry.depth() - radius - from.m_z, dz, 0, -1);
+  if (!m_data->m_walls) return contact;
+
+  const JPH::SphereShape sphere(radius);
+  const JPH::Vec3 start(from.m_x, from.m_y, from.m_z);
+  const JPH::ShapeCast cast(&sphere, JPH::Vec3::sOne(),
+                            JPH::Mat44::sTranslation(start), {dx, dy, dz});
+  JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> hit;
+  JPH::CollisionDispatch::sCastShapeVsShapeWorldSpace(
+      cast, {}, m_data->m_walls, JPH::Vec3::sOne(), {},
+      JPH::Mat44::sTranslation(m_data->m_walls->GetCenterOfMass()), {}, {},
+      hit);
+  if (hit.HadHit()) {
+    const auto normal = -hit.mHit.mPenetrationAxis;
+    const float length = std::hypot(normal.GetX(), normal.GetZ());
+    if (normal.Dot({dx, dy, dz}) < 0 &&
+        (!contact || hit.mHit.mFraction < contact->m_fraction)) {
+      contact = SweepContact{hit.mHit.mFraction,
+                             length > 0 ? normal.GetX() / length : 0,
+                             length > 0 ? normal.GetZ() / length : 0};
+    }
+  }
+  return contact;
 }
 
 std::vector<Position> SpatialMap::findPath(Position from, Position to) const {

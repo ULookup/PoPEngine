@@ -76,15 +76,86 @@ void CheckRules(const char* config_path, const char* script_path) {
         "failed Space must recover from its last committed state");
 }
 
+// 同一规则包既能请求地图导航，也能暂存战斗成本和效果直到分片受理动作。
+void CheckCombat(const char* config_path, const char* script_path) {
+  const auto package = pop::LoadRulePackage(config_path, script_path);
+  auto vm = pop::CreateLuaVm();
+  pop::SpaceRules rules(vm.get(), 101, package);
+  const pop::EntityBinding entity{
+      .m_entity = 501, .m_generation = 1, .m_sessionEpoch = 1};
+
+  const auto navigation = rules.move(entity, 1, 0, -1);
+  Check(navigation && navigation->m_destination &&
+            navigation->m_destination->m_x == 10 &&
+            navigation->m_destination->m_z == 5,
+        "script did not request the configured navigation destination");
+
+  const auto failed = rules.cast(entity, 2, 6, 100, 100);
+  Check(!failed && rules.state() == 0,
+        "aborted cast published a cost, effect, or staged state");
+  const auto staged = rules.cast(entity, 3, 3, 100, 100);
+  Check(staged && staged->m_cost == 3 && staged->m_healthDelta == -12 &&
+            staged->m_nextState == 1 && rules.state() == 0,
+        "cast changed authoritative state before Scene accepted it");
+
+  rules.restoreState(staged->m_nextState);
+  const auto next = rules.cast(entity, 4, 3, 100, 97);
+  Check(next && next->m_nextState == 2 && rules.state() == 1,
+        "next action did not use the most recently accepted script state");
+}
+
+// 给宿主注入可计数的遮挡查询和一次工作量超限的轨迹查询。
+struct LimitedGeometry final : pop::RuleCombatView {
+  mutable unsigned m_wallCalls = 0;  // 已越过 Lua/C++ 边界的遮挡查询次数。
+
+  // 返回确定的空路径，便于识别调用次数上限。
+  pop::RuleSweep wall(pop::Position, pop::Position) const override {
+    ++m_wallCalls;
+    return {true, std::nullopt};
+  }
+
+  // 模拟空间候选检查超出本次查询的预算。
+  pop::RuleSweep sweep(pop::Position, pop::Position, float) const override {
+    return {};
+  }
+};
+
+// 几何预算耗尽时，Lua 已暂存的生命、成本和状态应随本次调用全部丢弃。
+void CheckQueryBudget(const char* config_path, const char* script_path) {
+  auto package = pop::LoadRulePackage(config_path, script_path);
+  package.m_source = R"(
+    local ctx = ...
+    ctx.effect(4, -10, 0, 0)
+    ctx.set_state(1)
+    if ctx.tick == 1 then
+      for i = 1, 5 do ctx.wall(0, 0, 0, 1, 0, 1) end
+    else
+      ctx.sweep(0, 0, 0, 1, 0, 1, 0.1)
+    end
+  )";
+  auto vm = pop::CreateLuaVm();
+  pop::SpaceRules rules(vm.get(), 101, package);
+  const pop::EntityBinding entity{501, 1, 1};
+  LimitedGeometry geometry;
+  const auto too_many = rules.cast(entity, 1, 9, 100, 100, &geometry);
+  Check(!too_many && geometry.m_wallCalls == 4 && rules.state() == 0,
+        "script query count did not bound work and roll back effects");
+  const auto incomplete = rules.cast(entity, 2, 9, 100, 100, &geometry);
+  Check(!incomplete && rules.state() == 0,
+        "incomplete geometry was mistaken for an unobstructed sweep");
+}
+
 }  // namespace
 
 // 读取构建产物作为服务器会使用的资源包，任何异常都转成测试失败。
 int main(int argc, char** argv) {
   try {
-    if (argc != 3) {
-      throw std::invalid_argument("expected config and Lua paths");
+    if (argc != 5) {
+      throw std::invalid_argument("expected movement and combat rule pairs");
     }
     CheckRules(argv[1], argv[2]);
+    CheckCombat(argv[3], argv[4]);
+    CheckQueryBudget(argv[3], argv[4]);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

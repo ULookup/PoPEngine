@@ -1,11 +1,42 @@
-// 描述一份不可变的服务器场景移动规则配置，由启动装配与地图资源按版本绑定。
+// 描述一个 Space 的版本化规则包，旧移动配置可独立使用，游戏按需装配战斗规则。
 syntax = "proto3";
 package pop.rules;
 
-// 由地图与规则制品配套生成的配置包。
+// 动作生效时要查询的当前权威状态。
+enum ActionQuery {
+  QUERY_UNSPECIFIED = 0;  // 缺少查询类型的动作拒绝安装。
+  SELF = 1;               // 作用于施法者。
+  INSTANT = 2;            // 对指定目标进行即时射程及遮挡查询。
+  AREA = 3;               // 对范围内的目标采样。
+  PROJECTILE = 4;         // 依照轨迹与目标运动进行连续查询。
+}
+
+// 映射一个游戏动作到调度顺序和宿主查询。
+message Action {
+  uint64 action_id = 1;               // 由接入游戏分配的稳定动作标识。
+  int32 priority = 2;                 // 同 Tick 同阶段内较小值先执行。
+  ActionQuery query = 3;              // 生效时的查询类型。
+  uint64 delay_ticks = 4;             // 从受理到生效的模拟步数。
+  float range_meters = 5;             // 瞬发射程或弹体最大行程，单位米。
+  float radius_meters = 6;            // 范围或扫掠的半径，单位米。
+  float projectile_step_meters = 7;   // 弹体一个模拟步的位移，单位米。
+  uint64 cooldown_ticks = 8;          // 成功受理后再次受理本动作的间隔步数。
+}
+
+// 该 Space 新实体的临时战斗属性与动态碰撞配置。
+message Combat {
+  int32 health = 1;              // 新生命周期的初始生命值。
+  int32 resource = 2;            // 新生命周期的临时动作资源。
+  float body_radius_meters = 3;  // 地图水平碰撞半径，单位米。
+  bool blocking = 4;             // 是否让动态角色互相阻挡。
+  repeated Action actions = 5;   // 本包声明的全部动作，标识唯一。
+}
+
+// 地图与规则制品配套生成的配置包。
 message MovementConfig {
   uint64 ruleset_id = 1;   // Lua 脚本版本。
   uint64 config_id = 2;    // 此 Protobuf 配置版本。
   uint64 resource_id = 3;  // 适用的地图资源版本。
   double step_meters = 4;  // 单个服务器 Tick 的最大位移，单位米。
+  Combat combat = 5;       // 存在时为新生命周期启用战斗规则。
 }
