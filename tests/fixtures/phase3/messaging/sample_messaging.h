@@ -10,6 +10,8 @@
 #include "tests/fixtures/phase3/storage/sample_repository.h"
 
 namespace pop {
+// 样例和正式业务共用的有界消息信道。
+class EventChannel;
 
 // 一个分片的 AMQP 身份、路由和等待预算；URI 可携带凭据，禁止写入日志。
 struct BrokerSettings {
@@ -64,10 +66,8 @@ class SampleMessaging {
       const std::function<void(const SampleEvent&)>& project = {});
 
  private:
-  // 一条线程私有的事件循环、TCP 连接和 AMQP 信道。
-  class Session;
   // 连接不可用时重新建立 AMQP 会话并启用发布确认。
-  Session& session();
+  EventChannel& session();
   // 根据来源队列选择消费失败后的处理；已收到的投递绑定到本次信道。
   ConsumeResult consume(SampleRepository& repository,
                         const std::function<void(const SampleEvent&)>& project,
@@ -75,7 +75,7 @@ class SampleMessaging {
 
   bool m_inProjection = false;  // 投影回调期间保留当前投递，禁止重入本实例。
   BrokerSettings m_settings;    // 连接和订阅约束。
-  std::unique_ptr<Session> m_session;  // 当前调用线程独占。
+  std::unique_ptr<EventChannel> m_session;  // 当前调用线程独占。
 };
 
 }  // namespace pop
