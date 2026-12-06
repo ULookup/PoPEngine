@@ -106,7 +106,8 @@ void CheckSceneProgress(GameWorker& worker) {
   Require(accepted == Admission::Accepted, "Scene rejected input");
   const auto end_tick = Await(applied);
   Require(end_tick > start_tick, "Scene did not commit during lock wait");
-  std::cout << "space=101 start_tick=" << start_tick
+  // 编排器从独立于 Scene 日志的管道读取推进证据和随后的解锁信号。
+  std::cerr << "space=101 start_tick=" << start_tick
             << " committed_tick=" << end_tick << '\n';
 }
 
@@ -133,7 +134,7 @@ void Write(SampleRepository& repository) {
           "expiring operation did not wait for the row lock");
   Require(finished.wait_for(0s) == std::future_status::timeout,
           "database completed before fixture released row lock");
-  std::cout << "SCENE_ADVANCED" << std::endl;
+  std::cerr << "SCENE_ADVANCED\n";
   Await(finished);
   const auto expired = Await(expiring);
   const auto rolled_back = repository.query(EXPIRING.m_operationId);

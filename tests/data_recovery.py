@@ -57,17 +57,19 @@ def stop_process(process):
             process.wait(timeout=3)
     if process.stdout:
         process.stdout.close()
+    if process.stderr:
+        process.stderr.close()
 
 
-def wait_line(process, marker, timeout=12):
-    """从同一子进程的管道等待完整事件行，保留最后的输出协助定位失败。"""
+def wait_line(stream, marker, timeout=12):
+    """从子进程的握手管道等待完整事件行，保留最后的输出协助定位失败。"""
     deadline = time.monotonic() + timeout
     output = b""
     while marker not in output.split(b"\n")[:-1]:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
             raise RuntimeError(f"等待 {marker!r} 超时: {output[-1000:]!r}")
-        chunk = os.read(process.stdout.fileno(), 4096)
+        chunk = os.read(stream.fileno(), 4096)
         if not chunk:
             raise RuntimeError(f"未观察到 {marker!r}: {output[-1000:]!r}")
         output = (output + chunk)[-16384:]
@@ -214,10 +216,11 @@ def run_fixture(driver, root, stack, passwords):
     drive("topology")
     call(["docker", "stop", "--time", "10", broker])
     with ExitStack() as processes:
-        def interactive(command, environment):
+        def interactive(command, environment, log=None):
             """打开可双向同步锁等待和 Scene 提交证据的子进程。"""
             process = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                       stdout=subprocess.PIPE if log is None else log,
+                                       stderr=subprocess.STDOUT if log is None else subprocess.PIPE)
             processes.callback(stop_process, process)
             return process
 
@@ -225,13 +228,15 @@ def run_fixture(driver, root, stack, passwords):
         lock.stdin.write(b"BEGIN; SELECT value INTO @held FROM sample_counter "
                          b"WHERE aggregate_id=42 FOR UPDATE; SELECT 'LOCK_HELD';\n")
         lock.stdin.flush()
-        wait_line(lock, b"LOCK_HELD")
-        writer = interactive([driver, "write"], driver_env)
+        wait_line(lock.stdout, b"LOCK_HELD")
+        # Scene 线程可在握手前后持续输出日志，写文件避免占满同步信道。
+        log = processes.enter_context((root / "scene-write.log").open("wb"))
+        writer = interactive([driver, "write"], driver_env, log)
 
         def writer_waits():
             """读取 InnoDB 真实锁等待；提前退出的写端直接报告失败。"""
             if writer.poll() is not None:
-                raise RuntimeError("数据驱动在锁等待前退出: " + writer.stdout.read().decode())
+                raise RuntimeError("数据驱动在锁等待前退出: " + writer.stderr.read().decode())
             rows = sql("SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) "
                        "FROM performance_schema.data_lock_waits w "
                        "JOIN performance_schema.data_locks l "
@@ -242,12 +247,12 @@ def run_fixture(driver, root, stack, passwords):
         retry("数据任务进入 InnoDB 行锁等待", writer_waits, timeout=15)
         writer.stdin.write(b"locked\n")
         writer.stdin.flush()
-        lines = wait_line(writer, b"SCENE_ADVANCED")
+        lines = wait_line(writer.stderr, b"SCENE_ADVANCED")
         lock.stdin.write(b"COMMIT;\n")
         lock.stdin.close()
         if lock.wait(timeout=5) != 0:
             raise RuntimeError("释放隔离锁事务失败")
-        output, _ = writer.communicate(timeout=25)
+        _, output = writer.communicate(timeout=25)
         if writer.returncode:
             raise RuntimeError("样例写入失败: " + output.decode())
         for line in lines:
