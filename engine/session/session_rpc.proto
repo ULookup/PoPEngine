@@ -1,12 +1,14 @@
 // 定义部署内受双向认证保护的 Auth、Player、Control 与 Scene 入场调用。
 syntax = "proto3";
 package pop.session;
+import "realtime.proto";
 
 service Auth {
   rpc Consume(Ticket) returns (Identity);
 }
 service Player {
   rpc Enter(Entry) returns (Outcome);
+  rpc Asset(PlayerAsset) returns (pop.wire.AssetReceipt);
 }
 service Control {
   rpc Reserve(Step) returns (Outcome);
@@ -20,6 +22,17 @@ service Scene {
 // 票据只在验证过 Gateway 身份的连接上传输。
 message Ticket { bytes value = 1; }
 message Identity { uint64 account = 1; }
+
+// Gateway 从当前连接补全身份；资产命令的路由与场景输入通道独立。
+message PlayerAsset {
+  uint64 account = 1;
+  uint64 character = 2;
+  uint64 session_epoch = 3;
+  pop.wire.MessageType operation = 4;
+  pop.wire.AssetCommand command = 5;
+  uint64 space = 6;
+  uint64 generation = 7;
+}
 
 // 稳定请求身份与物理连接同时参与幂等比较。
 message Entry {
@@ -42,6 +55,7 @@ message Route {
   float y = 7;
   float z = 8;
   uint64 tick = 9;
+  bool durable_effects = 10; // 目标 Scene 显式启用了持久道具。
 }
 message Step {
   Entry entry = 1;

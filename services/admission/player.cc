@@ -75,6 +75,7 @@ AdmissionOutcome Drive(const AdmissionRequest& request, Id epoch,
 
   auto occupied = finish(request, placed.m_route);
   if (occupied.m_code != AdmissionCode::Ready) return occupied;
+  occupied.m_route.m_durableEffects = placed.m_route.m_durableEffects;
   const auto done = ReadAdmissionResult(PlayerStep("finish", request));
   return done.m_code == AdmissionCode::Ready ? occupied : done;
 }

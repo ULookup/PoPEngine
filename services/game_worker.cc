@@ -295,6 +295,14 @@ class GameWorker::Runtime {
     return shard.submit(std::move(request), std::move(operation), deadline);
   }
 
+  // 入场与经济命令按相同的角色分片有序执行。
+  AdmissionCode runPlayerJob(Id character, std::function<void()> job,
+                             std::size_t payload_bytes, TimePoint deadline) {
+    if (m_players.empty()) return AdmissionCode::Retry;
+    return m_players[character % m_players.size()]->run(
+        std::move(job), payload_bytes, deadline).m_code;
+  }
+
   // 按只读 Space 路由表投递，以入口的单调时刻计量队列年龄。
   Admission post(SpaceId space_id, Id source, Payload payload,
                  std::string trace, InputReply reply = {}) {
@@ -458,6 +466,11 @@ AdmissionOutcome GameWorker::enterPlayer(
     TimePoint deadline) {
   return m_runtime->enterPlayer(std::move(request), std::move(operation),
                                 deadline);
+}
+
+AdmissionCode GameWorker::runPlayerJob(Id character, std::function<void()> job,
+                                       std::size_t payload_bytes, TimePoint deadline) {
+  return m_runtime->runPlayerJob(character, std::move(job), payload_bytes, deadline);
 }
 
 SpaceCommandResult GameWorker::manageSpace(SpaceId space_id,

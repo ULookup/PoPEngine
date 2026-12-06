@@ -9,12 +9,12 @@ endif()
 set(session_proto "${CMAKE_CURRENT_SOURCE_DIR}/session_rpc.proto")
 add_custom_command(
   OUTPUT session_rpc.pb.cc session_rpc.pb.h session_rpc.grpc.pb.cc session_rpc.grpc.pb.h
-  COMMAND pop_protoc "-I${CMAKE_CURRENT_SOURCE_DIR}" "--cpp_out=${CMAKE_CURRENT_BINARY_DIR}"
+  COMMAND pop_protoc "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${PROJECT_SOURCE_DIR}/proto" "--cpp_out=${CMAKE_CURRENT_BINARY_DIR}"
           "--grpc_out=${CMAKE_CURRENT_BINARY_DIR}" "--plugin=protoc-gen-grpc=${session_plugin}"
           "${session_proto}"
-  DEPENDS "${session_proto}" pop_protoc VERBATIM)
+  DEPENDS "${session_proto}" "${realtime_proto}" pop_protoc VERBATIM)
 add_library(pop_sessions economy.cc endpoints.cc directory.cc session_rpc.pb.cc session_rpc.grpc.pb.cc)
-target_include_directories(pop_sessions PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}")
-target_link_libraries(pop_sessions PRIVATE pop_admission pop_auth_backend pop_assets
+target_include_directories(pop_sessions PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}" "${PROJECT_BINARY_DIR}")
+target_link_libraries(pop_sessions PRIVATE pop_admission pop_auth_backend pop_assets pop_net
   pop_cluster_guard pop_control_endpoints etcd-cpp-api cpprestsdk::cpprest ${control_grpc} pop_protobuf)
 target_compile_options(pop_sessions PRIVATE -Wall -Wextra -Wpedantic)

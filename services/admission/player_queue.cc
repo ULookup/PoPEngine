@@ -17,15 +17,30 @@ PlayerQueue::~PlayerQueue() { close(); }
 AdmissionOutcome PlayerQueue::submit(
     AdmissionRequest request, std::shared_ptr<const PlayerOperation> operation,
     TimePoint deadline) {
-  const auto now = Clock::now();
-  if (!operation || !*operation || now >= deadline) {
+  if (!operation || !*operation) {
     return {AdmissionCode::Retry, "player_request_expired"};
   }
-  // 请求有一个自有字符串，结果保留原因和 UUID
-  // 的固定上限；业务适配器由监听器共享。
-  constexpr std::size_t RESULT_BYTES = 2 * 96;
-  const auto bytes = sizeof(Task) + 2 * sizeof(void*) +
-                     request.m_connection.capacity() + RESULT_BYTES;
+  auto result = std::make_shared<AdmissionOutcome>();
+  const auto bytes = sizeof(request) + request.m_connection.capacity() +
+                     sizeof(AdmissionOutcome) + 192;
+  auto completion =
+      run([request = std::move(request), operation = std::move(operation),
+           result] { *result = (*operation)(request); },
+          bytes, deadline);
+  if (completion.m_code == AdmissionCode::Ready) return std::move(*result);
+  return completion;
+}
+
+AdmissionOutcome PlayerQueue::run(std::function<void()> job,
+                                  std::size_t payload_bytes,
+                                  TimePoint deadline) {
+  const auto now = Clock::now();
+  if (!job || now >= deadline) {
+    return {AdmissionCode::Retry, "player_request_expired"};
+  }
+  if (payload_bytes > m_budget.m_bytes)
+    return {AdmissionCode::Retry, "player_queue_busy"};
+  const auto bytes = sizeof(Task) + payload_bytes;
   std::future<AdmissionOutcome> done;
   {
     std::lock_guard lock(m_mutex);
@@ -33,12 +48,8 @@ AdmissionOutcome PlayerQueue::submit(
         bytes > m_budget.m_bytes - m_used) {
       return {AdmissionCode::Retry, "player_queue_busy"};
     }
-    auto& task =
-        m_incoming.emplace_back(Task{std::move(request),
-                                     std::move(operation),
-                                     std::min(deadline, now + m_budget.m_age),
-                                     bytes,
-                                     {}});
+    auto& task = m_incoming.emplace_back(Task{
+        std::move(job), std::min(deadline, now + m_budget.m_age), bytes, {}});
     done = task.m_reply.get_future();
     m_used += bytes;
     ++m_count;
@@ -88,7 +99,8 @@ void PlayerQueue::execute() {
       if (Clock::now() >= task.m_expires) {
         task.m_result = {AdmissionCode::Retry, "player_request_expired"};
       } else {
-        task.m_result = (*task.m_operation)(task.m_request);
+        task.m_job();
+        task.m_result.m_code = AdmissionCode::Ready;
       }
     } catch (...) {
       task.m_result = {AdmissionCode::Unknown, "query_original_admission"};

@@ -27,7 +27,9 @@ std::unique_ptr<NetworkListener> ListenAdmissionControl(
 // Player 接收入场与重连，Scene 在单独的授权端点接受绑定指令。
 std::unique_ptr<NetworkListener> ListenPlayer(const SessionConfig& config,
                                               NetLimits limits,
-                                              GameWorker& worker);
+                                              const std::string& instance,
+                                              GameWorker& worker,
+                                              bool assets_enabled);
 // Scene 的绑定监听器只接收受信 Player 发来的权威席位信息。
 std::unique_ptr<NetworkListener> ListenScene(const SessionConfig& config,
                                              NetLimits limits,

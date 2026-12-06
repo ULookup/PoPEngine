@@ -21,6 +21,7 @@ struct SceneRoute {
   std::string m_worker;   // 目标 Worker 的本次进程实例标识。
   Id m_ownerEpoch;        // 建立路由时验证的 Space 承载代次。
   Endpoint m_endpoint{};  // 已注册实例的实时入口，预置路由使用网关配置。
+  bool m_durableEffects = false;  // 目标场在正式入场时确认可提交道具效果。
 };
 
 // 回环驱动通过本地凭据文件取得预置路由。

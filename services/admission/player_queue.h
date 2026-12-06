@@ -2,6 +2,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <functional>
 #include <future>
 #include <list>
 #include <memory>
@@ -25,6 +26,9 @@ class PlayerQueue {
   AdmissionOutcome submit(AdmissionRequest request,
                           std::shared_ptr<const PlayerOperation> operation,
                           TimePoint deadline);
+  // 把资产或会话工作发往同一角色执行器。完成值在所属分片回投后可读。
+  AdmissionOutcome run(std::function<void()> job, std::size_t payload_bytes,
+                       TimePoint deadline);
   // 由 Player 执行分片采纳请求、回投已完成操作，对外部 I/O 保持异步。
   void dispatch(TimePoint now);
   // 关闭新请求并回收待处理任务，多次调用安全。
@@ -33,12 +37,11 @@ class PlayerQueue {
  private:
   // 从收件、移交到完成回投只移动链表节点，任务和 future 一直对应原请求。
   struct Task {
-    AdmissionRequest m_request;  // 账号、角色及稳定请求身份。
-    std::shared_ptr<const PlayerOperation> m_operation;  // 持有共享业务适配器。
-    TimePoint m_expires;  // 未开始的任务最迟受理时间。
-    std::size_t m_bytes;  // 此任务占用的预算，直到结果回投才归还。
-    std::promise<AdmissionOutcome> m_reply;  // 由分片向调用线程发布完成状态。
-    AdmissionOutcome m_result{};             // 业务线程回投的值副本。
+    std::function<void()> m_job;  // 捕获值类型输入，业务线程独占执行。
+    TimePoint m_expires;          // 待受理截止时刻。
+    std::size_t m_bytes;          // 直到回投才归还的预算。
+    std::promise<AdmissionOutcome> m_reply;  // 分片回投业务执行状态。
+    AdmissionOutcome m_result{};             // 执行器的完成点。
   };
   // 只在独立线程运行阻塞业务。场景、Player 分片无需等待数据库。
   void execute();

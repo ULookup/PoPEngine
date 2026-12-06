@@ -7,6 +7,7 @@
 
 #include "engine/net/transport.h"
 #include "realtime.pb.h"
+#include "services/assets/assets.h"
 
 namespace pop {
 
@@ -16,6 +17,11 @@ inline constexpr std::size_t MAX_CONTROL_BYTES = 768;
 inline constexpr int MAX_INPUTS_PER_BATCH = 64;
 // 同一输入从可信 Gateway 收包起最多生效 250 毫秒。
 inline constexpr Milliseconds INPUT_LIFETIME{250};
+
+// 将领域事务状态映射为内外网一致的资产回执。
+wire::AssetStatus ToAssetStatus(AssetCode code);
+// 道具扣除与世界效果的持久完成点分别编码。
+wire::ItemProgress ToItemProgress(ItemUseProgress progress);
 
 // 接管已编码的载荷并加上实时信封，超过帧上限或序列化失败时返回空帧。
 WireBytes EncodeFrame(wire::MessageType type, std::string payload);

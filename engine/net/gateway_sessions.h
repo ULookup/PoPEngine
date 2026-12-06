@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "engine/net/settings.h"
+#include "services/assets/assets.h"
 
 namespace pop {
 
@@ -42,6 +43,10 @@ class GatewaySessionService {
   virtual EnterResult enter(Id account, Id request_id, Id character,
                             SpaceId space, std::string_view connection,
                             bool reconnect) = 0;
+
+  // 通过角色分片的受控入口提交或查询一笔资产操作。
+  virtual AssetResult asset(const AssetRequest& request, bool item_use,
+                            bool query, SpaceId space, Id generation) = 0;
 };
 
 }  // namespace pop

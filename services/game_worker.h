@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,6 +36,10 @@ class GameWorker {
   AdmissionOutcome enterPlayer(AdmissionRequest request,
                                std::shared_ptr<const PlayerOperation> operation,
                                TimePoint deadline);
+
+  // 将一次持久业务投给角色所属分片，执行器在截止前回投或报告结果未知。
+  AdmissionCode runPlayerJob(Id character, std::function<void()> job,
+                             std::size_t payload_bytes, TimePoint deadline);
 
   // 按目标 Space 投递完整输入，保留调用方的有效期与可选跟踪标识。
   Admission postInput(SpaceId space_id, ControlInput input,

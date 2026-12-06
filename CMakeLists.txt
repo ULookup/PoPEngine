@@ -68,6 +68,7 @@ add_library(pop_net
   engine/net/stream_replication.cc
   engine/net/observer_replication.cc
   engine/net/state_channel.cc
+  engine/net/gateway_assets.cc
   engine/net/gateway_admission.cc
   engine/net/gateway_worker_link.cc
   engine/net/realtime_gateway.cc
@@ -143,7 +144,10 @@ if(BUILD_TESTING)
     add_test(NAME SessionAdmission COMMAND Python3::Interpreter -B
       "${PROJECT_SOURCE_DIR}/tests/session_admission.py"
       $<TARGET_FILE_DIR:game_worker> $<TARGET_FILE:pop_protoc> "${POP_NGINX_EXECUTABLE}")
-    set_tests_properties(SessionAdmission PROPERTIES TIMEOUT 240)
+    add_test(NAME SessionAssets COMMAND Python3::Interpreter -B
+      "${PROJECT_SOURCE_DIR}/tests/session_admission.py"
+      $<TARGET_FILE_DIR:game_worker> $<TARGET_FILE:pop_protoc> "${POP_NGINX_EXECUTABLE}" --assets)
+    set_tests_properties(SessionAdmission SessionAssets PROPERTIES TIMEOUT 240)
   endif()
   if(POP_BUILD_CLUSTER)
     add_test(NAME ClusterHandoff COMMAND Python3::Interpreter -B

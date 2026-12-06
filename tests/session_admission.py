@@ -15,6 +15,7 @@ import tempfile
 from urllib.parse import urlencode
 
 from cluster_handoff import Service, endpoint
+from asset_client import asset_dependencies, check_assets
 from combat_client import action, check_actions, check_motion
 from network_fixture import (connect, framed, issue_certificates, quoted, quic_session,
                              read_exact, running_process, running_role)
@@ -107,7 +108,7 @@ class Client:
         return result
 
 
-def exercise(root, build, compiler, nginx, sql, redis):
+def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None):
     """在 Player 和权威 Scene 分属不同进程时沿目录解析真实归属。"""
     issue_certificates(root, ["worker", "gateway", "localhost", "coordinator", "platform"])
     os.environ.update(POP_CLUSTER_STORE=str(build / "cluster_store"),
@@ -172,6 +173,9 @@ def exercise(root, build, compiler, nginx, sql, redis):
                           rules_file=str(fixtures/"combat.lua"), view_radius_meters=8, near_radius_meters=0.5,
                           entities=[dict(entity_id=503, entity_generation=1, session_epoch=1,
                                          x=14, y=0, z=10)])
+        if broker_outage:
+            map_config["economy"] = {"item_health": {51: 7}}
+            map_config["entities"][0].update(x=4, z=8, reward={"item": 53, "quantity": 3})
         world = worker_config([dict(space_id=SPACE, scene_shard=0, scene=map_config)])
         world.update(network=dict(scene=scene, tls=tls_files(root, "worker", "gateway")),
                      cluster=dict(rpc=admin, tls=tls_files(root, "worker", "coordinator"), artifact="phase6"),
@@ -218,6 +222,10 @@ def exercise(root, build, compiler, nginx, sql, redis):
                 status = client.bind(ticket)
                 require(status in ("SESSION_READY", "SESSION_REJECTED"), f"uncertain bind {status}")
                 return status == "SESSION_READY"
+
+        if broker_outage:
+            check_assets(root, ports, tcp_client, issue, sql, broker_outage)
+            return
 
         issue(11, password="wrong", expected=401)
         check_restored_ticket(issue(11), "phase6", redis, bind_once)
@@ -295,8 +303,12 @@ def exercise(root, build, compiler, nginx, sql, redis):
 
 
 if __name__ == "__main__":
-    build, compiler, nginx = map(Path, sys.argv[1:])
+    build, compiler, nginx = map(Path, sys.argv[1:4])
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         with session_dependencies(build, root) as (sql, redis):
-            exercise(root, build, compiler, nginx, sql, redis)
+            if sys.argv[4:] == ["--assets"]:
+                with asset_dependencies(sql) as outage:
+                    exercise(root, build, compiler, nginx, sql, redis, outage)
+            else:
+                exercise(root, build, compiler, nginx, sql, redis)

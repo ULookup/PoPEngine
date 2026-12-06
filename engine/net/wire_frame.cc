@@ -13,6 +13,41 @@ namespace {
 constexpr unsigned PROTOCOL_ID = 1;
 }  // namespace
 
+// 将角色事务状态编码为稳定的公网完成点。
+wire::AssetStatus ToAssetStatus(AssetCode code) {
+  switch (code) {
+    case AssetCode::Committed:
+      return wire::ASSET_COMMITTED;
+    case AssetCode::Rejected:
+      return wire::ASSET_REJECTED;
+    case AssetCode::Conflict:
+      return wire::ASSET_CONFLICT;
+    case AssetCode::NotFound:
+      return wire::ASSET_NOT_FOUND;
+    case AssetCode::Busy:
+      return wire::ASSET_BUSY;
+    case AssetCode::Stale:
+      return wire::ASSET_STALE;
+    case AssetCode::Unknown:
+      return wire::ASSET_UNKNOWN;
+  }
+  return wire::ASSET_UNKNOWN;
+}
+
+wire::ItemProgress ToItemProgress(ItemUseProgress progress) {
+  switch (progress) {
+    case ItemUseProgress::None:
+      return wire::ITEM_PROGRESS_NONE;
+    case ItemUseProgress::Deducted:
+      return wire::ITEM_DEDUCTED;
+    case ItemUseProgress::ApplyCommitted:
+      return wire::ITEM_APPLY_COMMITTED;
+    case ItemUseProgress::Refunded:
+      return wire::ITEM_REFUNDED;
+  }
+  return wire::ITEM_PROGRESS_NONE;
+}
+
 WireBytes EncodeFrame(wire::MessageType type, std::string payload) {
   if (payload.size() > MAX_REALTIME_FRAME_BYTES) {
     return {};

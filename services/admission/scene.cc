@@ -44,6 +44,7 @@ AdmissionOutcome AttachScene(GameWorker& worker, const std::string& instance,
   if (!snapshot) return {AdmissionCode::Retry, "scene_owner_changed"};
   auto result = route;
   result.m_tick = snapshot->m_tick;
+  result.m_durableEffects = snapshot->m_durableEffects;
   return {AdmissionCode::Ready, {}, result};
 }
 

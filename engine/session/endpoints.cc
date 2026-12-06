@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "engine/net/grpc_tls.h"
+#include "engine/net/wire_frame.h"
 #include "engine/session/directory.h"
 #include "services/admission/admission.h"
 #include "services/auth/auth_backend.h"
@@ -70,7 +71,8 @@ AdmissionRoute ReadRoute(const session::Route& route) {
                         .m_generation = route.generation(),
                         .m_sessionEpoch = route.session_epoch()},
           .m_spawn = {route.x(), route.y(), route.z()},
-          .m_tick = route.tick()};
+          .m_tick = route.tick(),
+          .m_durableEffects = route.durable_effects()};
 }
 
 // 只在内部受控消息上传递出生位置与承载实例身份。
@@ -84,6 +86,7 @@ void WriteRoute(const AdmissionRoute& route, session::Route* out) {
   out->set_y(route.m_spawn.m_y);
   out->set_z(route.m_spawn.m_z);
   out->set_tick(route.m_tick);
+  out->set_durable_effects(route.m_durableEffects);
 }
 
 // 非法或更新版本的结果枚举按未知结果恢复。
@@ -272,7 +275,7 @@ class SceneService final : public session::Scene::Service {
 
 // 为同一部署的 Player 队列创建可共享的业务操作，所有通道独立于 RPC 回调寿命。
 std::shared_ptr<const PlayerOperation> PlayerEntryOperation(
-    const SessionConfig& config) {
+    const SessionConfig& config, std::string instance, bool assets_enabled) {
   std::shared_ptr<session::Control::Stub> stub =
       session::Control::NewStub(Channel(*config.m_control));
   auto control = [stub](auto method) -> AdmissionCall {
@@ -297,8 +300,16 @@ std::shared_ptr<const PlayerOperation> PlayerEntryOperation(
       [reserve = control(&session::Control::Stub::Reserve),
        finish = control(&session::Control::Stub::Finish),
        cancel = control(&session::Control::Stub::Cancel),
-       attach = std::move(attach)](const AdmissionRequest& request) {
-        return EnterPlayer(request, reserve, attach, finish, cancel);
+       attach = std::move(attach), instance = std::move(instance),
+       assets_enabled](const AdmissionRequest& request) {
+        auto result = EnterPlayer(request, reserve, attach, finish, cancel);
+        if (assets_enabled && result.m_code == AdmissionCode::Ready &&
+            !ActivateAssetOwner(request.m_account, request.m_character,
+                                result.m_route.m_binding.m_sessionEpoch,
+                                instance))
+          return AdmissionOutcome{AdmissionCode::Retry,
+                                  "player_owner_unavailable"};
+        return result;
       });
 }
 
@@ -306,8 +317,12 @@ std::shared_ptr<const PlayerOperation> PlayerEntryOperation(
 class PlayerService final : public session::Player::Service {
  public:
   // 受理的工作共享通道，连接提前断开时仍可按原请求完成。
-  PlayerService(const SessionConfig& config, GameWorker& worker)
-      : m_worker(worker), m_enter(PlayerEntryOperation(config)) {}
+  PlayerService(const SessionConfig& config, GameWorker& worker,
+                std::string instance, bool assets_enabled)
+      : m_worker(worker),
+        m_enter(PlayerEntryOperation(config, instance, assets_enabled)),
+        m_instance(std::move(instance)),
+        m_assetsEnabled(assets_enabled) {}
 
   // 返回角色分片回投的结果；写操作超时后只能凭原请求号查询。
   grpc::Status Enter(grpc::ServerContext* context, const session::Entry* s,
@@ -331,9 +346,77 @@ class PlayerService final : public session::Player::Service {
     }
   }
 
+  // 在与入场相同的角色分片内执行购买、扣除或查询，RPC 超时沿原号恢复。
+  grpc::Status Asset(grpc::ServerContext* context,
+                     const session::PlayerAsset* input,
+                     wire::AssetReceipt* out) override {
+    const auto kind = input->operation();
+    const bool query =
+        kind == wire::PURCHASE_QUERY || kind == wire::ITEM_USE_QUERY;
+    const bool use = kind == wire::ITEM_USE || kind == wire::ITEM_USE_QUERY;
+    const auto& data = input->command();
+    const AssetRequest request{.m_account = input->account(),
+                               .m_character = input->character(),
+                               .m_sessionEpoch = input->session_epoch(),
+                               .m_request = data.request_id(),
+                               .m_product = data.product_id(),
+                               .m_quantity = data.quantity()};
+    const auto space = input->space();
+    const auto generation = input->generation();
+    out->set_request_id(request.m_request);
+    if (!m_assetsEnabled) {
+      out->set_status(wire::ASSET_BUSY);
+      return grpc::Status::OK;
+    }
+    if ((!query && !use && kind != wire::PURCHASE) || !request.m_account ||
+        !request.m_character || !request.m_sessionEpoch || !request.m_request ||
+        !space || !generation ||
+        (query ? (request.m_quantity || request.m_product)
+               : (!request.m_quantity || !request.m_product))) {
+      out->set_status(wire::ASSET_REJECTED);
+      return grpc::Status::OK;
+    }
+    auto result = std::make_shared<AssetResult>();
+    auto work = [result, request, instance = m_instance, use, query, space,
+                 generation] {
+      const auto epoch =
+          ActivateAssetOwner(request.m_account, request.m_character,
+                             request.m_sessionEpoch, instance);
+      if (!epoch) {
+        result->m_code = AssetCode::Stale;
+      } else if (use) {
+        *result = query ? QueryItemUse(request, instance, epoch)
+                        : UseItem(request, instance, epoch, space, generation);
+      } else {
+        *result = query ? QueryPurchase(request, instance, epoch)
+                        : Purchase(request, instance, epoch);
+      }
+    };
+    const auto now = std::chrono::system_clock::now();
+    const auto deadline = std::min(context->deadline(), now + RPC_TIMEOUT);
+    const auto bytes =
+        sizeof(work) + m_instance.size() + sizeof(AssetResult) + 160;
+    const auto code =
+        m_worker.runPlayerJob(request.m_character, std::move(work), bytes,
+                              Clock::now() + (deadline - now));
+    if (code != AdmissionCode::Ready) {
+      out->set_status(code == AdmissionCode::Retry ? wire::ASSET_BUSY
+                                                   : wire::ASSET_UNKNOWN);
+    } else {
+      out->set_status(ToAssetStatus(result->m_code));
+      out->set_operation_id(result->m_purchaseId);
+      out->set_balance(result->m_balance);
+      out->set_item_count(result->m_count);
+      out->set_progress(ToItemProgress(result->m_useProgress));
+    }
+    return grpc::Status::OK;
+  }
+
  private:
   GameWorker& m_worker;  // 角色分片及其有界任务执行器。
   std::shared_ptr<const PlayerOperation> m_enter;  // 入场事务和跨服务步骤。
+  std::string m_instance;  // 本进程独立启动身份，用于角色写入隔离。
+  bool m_assetsEnabled;    // 本 Player 是否显式装配资产后台。
 };
 
 // 一个 Gateway 按配置共享受信的 Auth 和角色分片通道，RPC 在其后台执行器运行。
@@ -390,8 +473,73 @@ class GatewayClient final : public GatewaySessionService {
                     .m_worker = std::move(route.m_instance),
                     .m_ownerEpoch = route.m_ownerEpoch,
                     .m_endpoint = {out.scene_host(), static_cast<std::uint16_t>(
-                                                         out.scene_port())}},
+                                                         out.scene_port())},
+                    .m_durableEffects = route.m_durableEffects},
         .m_tick = route.m_tick};
+  }
+
+  // 按角色选择 Player 分片，查询与提交都保留客户端首次生成的业务号。
+  AssetResult asset(const AssetRequest& request, bool item_use, bool query,
+                    SpaceId space, Id generation) override {
+    session::PlayerAsset command;
+    command.set_account(request.m_account);
+    command.set_character(request.m_character);
+    command.set_session_epoch(request.m_sessionEpoch);
+    command.set_space(space);
+    command.set_generation(generation);
+    command.set_operation(
+        item_use ? (query ? wire::ITEM_USE_QUERY : wire::ITEM_USE)
+                 : (query ? wire::PURCHASE_QUERY : wire::PURCHASE));
+    auto* payload = command.mutable_command();
+    payload->set_request_id(request.m_request);
+    payload->set_product_id(request.m_product);
+    payload->set_quantity(request.m_quantity);
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
+    wire::AssetReceipt out;
+    auto& stub = m_players[request.m_character % m_players.size()];
+    if (!stub->Asset(&context, command, &out).ok() ||
+        out.request_id() != request.m_request)
+      return {};
+    AssetCode code;
+    switch (out.status()) {
+      case wire::ASSET_COMMITTED:
+        code = AssetCode::Committed;
+        break;
+      case wire::ASSET_CONFLICT:
+        code = AssetCode::Conflict;
+        break;
+      case wire::ASSET_REJECTED:
+        code = AssetCode::Rejected;
+        break;
+      case wire::ASSET_NOT_FOUND:
+        code = AssetCode::NotFound;
+        break;
+      case wire::ASSET_BUSY:
+        code = AssetCode::Busy;
+        break;
+      case wire::ASSET_STALE:
+        code = AssetCode::Stale;
+        break;
+      default:
+        return {};
+    }
+    AssetResult result{code, out.operation_id(), out.balance(),
+                       out.item_count()};
+    switch (out.progress()) {
+      case wire::ITEM_DEDUCTED:
+        result.m_useProgress = ItemUseProgress::Deducted;
+        break;
+      case wire::ITEM_APPLY_COMMITTED:
+        result.m_useProgress = ItemUseProgress::ApplyCommitted;
+        break;
+      case wire::ITEM_REFUNDED:
+        result.m_useProgress = ItemUseProgress::Refunded;
+        break;
+      default:
+        break;
+    }
+    return result;
   }
 
  private:
@@ -418,9 +566,11 @@ std::unique_ptr<NetworkListener> ListenAdmissionControl(
 }
 std::unique_ptr<NetworkListener> ListenPlayer(const SessionConfig& config,
                                               NetLimits limits,
-                                              GameWorker& worker) {
-  return std::make_unique<Listener<PlayerService>>(*config.m_listen, limits,
-                                                   config, worker);
+                                              const std::string& instance,
+                                              GameWorker& worker,
+                                              bool assets_enabled) {
+  return std::make_unique<Listener<PlayerService>>(
+      *config.m_listen, limits, config, worker, instance, assets_enabled);
 }
 std::unique_ptr<NetworkListener> ListenScene(const SessionConfig& config,
                                              NetLimits limits,

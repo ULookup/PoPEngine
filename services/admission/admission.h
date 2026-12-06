@@ -28,6 +28,7 @@ struct AdmissionRoute {
   EntityBinding m_binding{};  // 玩家控制的 Avatar、生命周期和会话代次。
   Position m_spawn{};         // 游戏配置的初次出生位置，单位米。
   Tick m_tick = 0;            // 已确认场景绑定的发布 Tick。
+  bool m_durableEffects = false;  // 所属 Scene 可提交持久效果。
 };
 
 // 每个子调用都有独立完成点，只有 Player 的 Ready 可用于安装连接路由。

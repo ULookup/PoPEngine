@@ -24,7 +24,13 @@ enum MessageType {
   PLAYER_ACTION = 17;     // 已绑定角色在可靠通道提交离散动作。
   ROUTED_ACTION = 18;     // Gateway 通过 mTLS 将可信绑定与动作交给 Scene。
   ACTION_RECEIPT = 19;    // 可靠回送动作执行状态及其原始权威步。
+  PURCHASE = 20;          // 以角色首次保存的请求号购买游戏定义的商品。
+  PURCHASE_QUERY = 21;    // 在当前角色下按首次请求号查询购买结果。
+  ASSET_RESULT = 22;      // 可靠回送交易终态或查询状态。
+  ITEM_USE = 23;          // 以稳定请求号提交当前角色消耗品的扣除。
   REPLICA_WARNING = 24;   // 仅向实际受威胁的观察者可靠发送来袭预警。
+  ITEM_USE_QUERY = 25;    // 按角色和原请求号查询道具扣除。
+  ITEM_USE_PROGRESS = 26; // 原道具扣除的查询应答，额外给出世界决定或补偿进度。
 }
 
 // 传输层完成边界检查后，应用再验证类型与载荷声明的字节数。
@@ -300,4 +306,40 @@ message ActionReceipt {
   uint64 server_tick = 3;            // 原动作的权威提交步。
   InputStatus status = 4;            // 受理前拒绝、结果未知或权威终态。
   uint64 forward_id = 5;             // 仅用于内网关联，公网回执为零。
+}
+
+// 购买填写商品号，消耗填写物品号；数量由服务端校验。查询仅填写请求号。
+message AssetCommand {
+  uint64 request_id = 1;  // 发送前由客户端持久保存，在本角色内解释。
+  uint64 product_id = 2;  // 接入游戏提供的商品或物品标识。
+  uint64 quantity = 3;    // 本次请求的份数。
+}
+
+// 明确区分持久提交、确定拒绝和需要用原号查询的结果。
+enum AssetStatus {
+  ASSET_UNKNOWN = 0;    // 暂无法确认，以原请求号继续查询。
+  ASSET_COMMITTED = 1;  // 本次资产事务已经持久提交。
+  ASSET_REJECTED = 2;   // 输入或业务条件不满足。
+  ASSET_CONFLICT = 3;   // 已登记的同号请求与本次参数不同。
+  ASSET_NOT_FOUND = 4;  // 本次在主写端未查到原操作。
+  ASSET_BUSY = 5;       // 当前队列已满或在受理前过期。
+  ASSET_STALE = 6;      // 当前会话或持有者代次已失效。
+}
+
+// 角色主写端已观察到的道具进度。实际权威生命值随 Scene 状态发布。
+enum ItemProgress {
+  ITEM_PROGRESS_NONE = 0;   // 普通购买或尚无此操作。
+  ITEM_DEDUCTED = 1;        // 物品扣除已持久提交。
+  ITEM_APPLY_COMMITTED = 2; // 已收到世界分片持久生效决定。
+  ITEM_REFUNDED = 3;        // 确定取消后的补偿已经入账。
+}
+
+// 总是回显首次请求号；成交后同时给出原交易号及该次提交时的资产值。
+message AssetReceipt {
+  uint64 request_id = 1;  // 调用方保存的请求号。
+  AssetStatus status = 2; // 该业务或查询已确认的状态。
+  string operation_id = 3; // 服务端 128 位业务号，以小写十六进制表示。
+  uint64 balance = 4;     // 该次事务完成后的货币余额。
+  uint64 item_count = 5;  // 该次事务完成后的物品数量。
+  ItemProgress progress = 6; // 仅查询消耗品时返回角色分片已确认的进度。
 }

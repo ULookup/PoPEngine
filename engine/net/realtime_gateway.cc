@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "engine/net/gateway_admission.h"
+#include "engine/net/gateway_assets.h"
 #include "engine/net/gateway_worker_link.h"
 #include "engine/net/quic_transport.h"
 #include "engine/net/realtime.h"
@@ -56,6 +57,7 @@ class RealtimeGateway final : public NetworkListener {
       m_fixtureLink = std::make_unique<GatewayWorkerLink>(config, limits);
     }
     if (service) {
+      m_assets = std::make_unique<GatewayAssets>(limits, service);
       m_admission = std::make_unique<GatewayAdmission>(config, limits,
                                                        std::move(service));
     }
@@ -211,6 +213,16 @@ class RealtimeGateway final : public NetworkListener {
       return;
     }
     switch (frame->message_type()) {
+      case wire::PURCHASE:
+      case wire::PURCHASE_QUERY:
+      case wire::ITEM_USE:
+      case wire::ITEM_USE_QUERY:
+        if (m_assets) {
+          m_assets->submit(*frame, connection.m_peer,
+                           channel != QuicChannel::Datagram, std::move(reply));
+          return;
+        }
+        break;
       case wire::BIND_CONNECTION:
       case wire::ENTER_WORLD:
       case wire::RECONNECT:
@@ -246,6 +258,7 @@ class RealtimeGateway final : public NetworkListener {
   std::unique_ptr<GatewayWorkerLink> m_fixtureLink;  // 静态验收的 Worker 通道。
   std::unique_ptr<GatewayAdmission>
       m_admission;                          // 正式会话与动态 Worker 通道。
+  std::unique_ptr<GatewayAssets> m_assets;  // 角色分片资产通道。
   std::unique_ptr<NetworkListener> m_tcp;   // TCP/TLS 兼容入口。
   std::unique_ptr<NetworkListener> m_quic;  // MsQuic 公网入口。
 };

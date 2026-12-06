@@ -143,8 +143,9 @@ int RunProcess(Role role, int argc, char** argv) {
         case Role::GameWorker:
           session_listeners.push_back(
               ListenScene(settings, network.m_limits, instance, *worker));
-          session_listeners.push_back(
-              ListenPlayer(settings, network.m_limits, *worker));
+          session_listeners.push_back(ListenPlayer(settings, network.m_limits,
+                                                   instance, *worker,
+                                                   bool(asset_delivery)));
           break;
       }
     }
