@@ -12,6 +12,7 @@ target_include_directories(pop_checkpoint PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(pop_checkpoint PUBLIC pop_protobuf)
 target_sources(pop_runtime PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/combat_space.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/combat_threats.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/combat_checkpoint.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/space_management.cc")
 target_link_libraries(pop_runtime PUBLIC pop_checkpoint)

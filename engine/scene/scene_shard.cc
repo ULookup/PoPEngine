@@ -35,8 +35,8 @@ Id SpaceChannel::ownerEpoch() const {
   return m_ownerEpoch;
 }
 
-std::optional<ObserverView> SpaceChannel::observe(EntityBinding binding,
-                                                  Id epoch) const {
+std::optional<ObserverView> SpaceChannel::observe(
+    EntityBinding binding, Id epoch, std::size_t max_entities) const {
   std::shared_ptr<const ObservationFrame> frame;
   Tick tick;
   {
@@ -50,7 +50,10 @@ std::optional<ObserverView> SpaceChannel::observe(EntityBinding binding,
   if (!tick) {
     return ObserverView{.m_tick = 0, .m_entities = {}, .m_busy = true};
   }
-  return frame ? frame->observe(binding, tick) : std::nullopt;
+  return frame ? frame->observe(
+                     binding, tick,
+                     std::min<std::size_t>(max_entities, MAX_STREAM_ENTITIES))
+               : std::nullopt;
 }
 
 void SpaceChannel::publish(const Snapshot& snapshot, Id active_epoch,
@@ -362,6 +365,9 @@ void SceneShard::step(Space& space, TimePoint now) {
     }
   }
 
+  state.m_phases = active && space.m_simulation
+                       ? space.m_simulation->phaseMetrics()
+                       : PhaseMetrics{};
   state.m_entities = space.m_entities.size();
   channel.publish(
       state, active ? space.m_epoch : 0,
@@ -408,6 +414,17 @@ void SceneShard::step(Space& space, TimePoint now) {
         state.m_inputs, state.m_dispatched, state.m_resultCommits,
         space.m_droppedResults, lag.count(), elapsed.count(),
         space.m_managed ? state.m_tick - space.m_savedTick : 0);
+
+    const auto& phase = state.m_phases;
+    LOG_INFO(
+        "event=scene_phases space={} tick={} contact_pairs={} projectiles={} "
+        "skill_candidates={} observer_candidates={} worker_batches={} "
+        "wait_us={} "
+        "collision_us={} projectile_us={} lua_us={} observer_us={}",
+        config.m_id, state.m_tick, phase.m_contactPairs, phase.m_projectiles,
+        phase.m_skillCandidates, phase.m_observerCandidates,
+        phase.m_workerBatches, phase.m_waitMicros, phase.m_collisionMicros,
+        phase.m_projectileMicros, phase.m_ruleMicros, phase.m_observerMicros);
 
     for (Lane lane :
          {Lane::Control, Lane::Input, Lane::Result, Lane::Background}) {

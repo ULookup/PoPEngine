@@ -123,6 +123,12 @@ std::shared_ptr<const MapConfig> ReadMap(const YAML::Node& node,
   map->m_ruleConfigFile = file("rule_config_file");
   map->m_rulesFile = file("rules_file");
   map->m_viewRadius = node["view_radius_meters"].as<float>();
+  if (node["near_radius_meters"]) {
+    map->m_nearRadius = node["near_radius_meters"].as<float>();
+    if (!(map->m_nearRadius > 0 && map->m_nearRadius <= map->m_viewRadius)) {
+      throw std::invalid_argument("near_radius_meters outside view radius");
+    }
+  }
   const auto entities = node["entities"];
   if (!entities.IsSequence()) {
     throw std::runtime_error("scene.entities must be a sequence");

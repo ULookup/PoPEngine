@@ -6,7 +6,10 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -20,6 +23,7 @@
 #include "engine/core/log.h"
 #include "engine/runtime/execution_shard.h"
 #include "engine/scene/map_simulation.h"
+#include "engine/scene/phase_queries.h"
 #include "engine/scene/scene_shard.h"
 #include "engine/scene/space_management.h"
 #include "services/admission/player_queue.h"
@@ -28,7 +32,7 @@ namespace pop {
 namespace {
 
 // 跨 Space 轮流领取后台任务的计算池，工作线程将结果投回来源通道。
-class ComputePool {
+class ComputePool : public PhaseQueries {
  public:
   // 借用由 Runtime 持有的通道，工作线程结束前它们必须保持有效。
   explicit ComputePool(std::vector<SpaceChannel*> channels)
@@ -36,9 +40,48 @@ class ComputePool {
 
   // 创建 threads 个计算线程，等待可领取的快照任务。
   void start(unsigned threads) {
+    m_width = std::min(threads, 32u);
     for (unsigned i = 0; i < threads; ++i) {
       m_threads.emplace_back([this](std::stop_token stop) { run(stop); });
     }
+  }
+
+  // 分片协助领取当前批次的分段。队列饱和或停机时在调用线程继续计算。
+  void run(QueryPhase phase, std::size_t count, const PhaseQuery& query,
+           PhaseMetrics& metrics) override {
+    const auto parts = std::min<std::size_t>(count, 2 * m_width);
+    if (!parts) {
+      for (std::size_t i = 0; i < count; ++i) query(i);
+      return;
+    }
+    auto batch = std::make_shared<Batch>(phase, count, parts, query);
+    {
+      std::lock_guard guard(m_mutex);
+      if (!m_stopping) {
+        const auto capacity = 2 * m_width - m_stages.size();
+        const auto helpers =
+            std::min({capacity, parts - 1, std::size_t(m_width)});
+        for (std::size_t i = 0; i < helpers; ++i) m_stages.push_back(batch);
+        if (helpers) m_available.notify_all();
+      }
+    }
+    batch->compute(false);
+    const auto waiting = Clock::now();
+    std::unique_lock done(batch->m_mutex);
+    if (batch->m_completed != parts) {
+      batch->m_finished.wait(done, [&] { return batch->m_completed == parts; });
+      metrics.m_waitMicros +=
+          std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() -
+                                                                waiting)
+              .count();
+    }
+    metrics.m_workerBatches += batch->m_workerParts;
+    done.unlock();
+    {
+      std::lock_guard guard(m_mutex);
+      std::erase(m_stages, batch);
+    }
+    if (batch->m_error) std::rethrow_exception(batch->m_error);
   }
 
   // 以 now 为任务创建时刻投递到 channel，受理后唤醒一个计算线程。
@@ -57,6 +100,11 @@ class ComputePool {
 
   // 向所有计算线程请求停止，并等待它们完成退出。
   void stop() {
+    {
+      std::lock_guard guard(m_mutex);
+      m_stopping = true;
+      m_stages.clear();
+    }
     for (auto& thread : m_threads) {
       thread.request_stop();
     }
@@ -64,15 +112,58 @@ class ComputePool {
   }
 
  private:
+  // 活动阶段由发起线程共享持有。最后一个分段完成后调用方才可提交或修改快照。
+  struct Batch {
+    // 绑定不可变的空间、Tick 与资源标识，并借用当前调用栈内的分段函数。
+    Batch(QueryPhase phase, std::size_t count, std::size_t parts,
+          const PhaseQuery& query)
+        : m_phase(phase), m_count(count), m_parts(parts), m_query(query) {}
+
+    // 原子领取互不重叠的区间。即使工作线程仍在做导航，Scene 也能接手剩余分段。
+    void compute(bool worker) {
+      for (;;) {
+        const auto part = m_next.fetch_add(1);
+        if (part >= m_parts) return;
+        std::exception_ptr error;
+        try {
+          for (auto i = m_count * part / m_parts;
+               i < m_count * (part + 1) / m_parts; ++i)
+            m_query(i);
+        } catch (...) {
+          error = std::current_exception();
+        }
+        std::lock_guard guard(m_mutex);
+        if (error && !m_error) m_error = error;
+        m_workerParts += worker;
+        if (++m_completed == m_parts) m_finished.notify_one();
+      }
+    }
+    const QueryPhase m_phase;            // 本次输入及输出唯一所属的阶段。
+    const std::size_t m_count;           // 该步的独立计算项数。
+    const std::size_t m_parts;           // 受 Worker 宽度约束的分段总数。
+    const PhaseQuery& m_query;           // 所有分段结束后即失效。
+    std::atomic_size_t m_next{0};        // 下一个可领取的分段。
+    std::mutex m_mutex;                  // 保护阶段完成、异常和实际线程统计。
+    std::condition_variable m_finished;  // 唤醒唯一的有序提交者。
+    std::size_t m_completed = 0;         // 可合并的分段数。
+    std::size_t m_workerParts = 0;       // 工作线程算出的分段数。
+    std::exception_ptr m_error{};        // 交回调用方的首个阶段异常。
+  };
   // 由计算线程运行；每次从一个 Space 取一批任务，在锁外计算并回投。
   void run(std::stop_token stop) {
     while (!stop.stop_requested()) {
       // channel 是本批任务的来源，也是结果回投的目的地；batch 持有取出的消息。
       SpaceChannel* channel = nullptr;
       std::vector<Delivery> batch;
+      std::shared_ptr<Batch> stage;
       {
         std::unique_lock lock(m_mutex);
         m_available.wait(lock, stop, [&] {
+          if (!m_stages.empty()) {
+            stage = std::move(m_stages.front());
+            m_stages.pop_front();
+            return true;
+          }
           // 轮询各通道时使用同一取件时刻 now，最多扫描一遍通道表。
           auto now = Clock::now();
           for (std::size_t i = 0; i < m_channels.size(); ++i) {
@@ -85,6 +176,11 @@ class ComputePool {
           }
           return false;
         });
+      }
+
+      if (stage) {
+        stage->compute(true);
+        continue;
       }
 
       for (const auto& item : batch) {
@@ -116,7 +212,10 @@ class ComputePool {
   std::mutex m_mutex;
   std::condition_variable_any m_available;  // 空闲线程等待任务或停止请求。
 
-  std::vector<std::jthread> m_threads;  // 计算池拥有的工作线程。
+  std::vector<std::jthread> m_threads;          // 计算池拥有的工作线程。
+  std::deque<std::shared_ptr<Batch>> m_stages;  // 有界阶段协作队列。
+  std::size_t m_width = 0;                      // 允许的最大并行协作宽度。
+  bool m_stopping = false;                      // 停机期间执行同步降级。
 };
 
 }  // namespace
@@ -227,10 +326,10 @@ class GameWorker::Runtime {
 
   // 从不可变的路由表找到观察者所在场的已发布索引。
   std::optional<ObserverView> observe(SpaceId space_id, EntityBinding binding,
-                                      Id epoch) const {
+                                      Id epoch, std::size_t max_entities) const {
     const auto it = m_channels.find(space_id);
     return it == m_channels.end() ? std::nullopt
-                                  : it->second->observe(binding, epoch);
+                                  : it->second->observe(binding, epoch, max_entities);
   }
 
   // 完成停机，并将分片保存的异常重新抛给进程入口。
@@ -297,7 +396,8 @@ class GameWorker::Runtime {
           throw std::invalid_argument(
               "duplicate simulation for configured scene");
         }
-        simulation = CreateMapSimulation(vm, id, *channel->m_config.m_scene);
+        simulation = CreateMapSimulation(vm, id, *channel->m_config.m_scene,
+                                         m_compute.get());
       }
       prepared.emplace_back(channel.get(), std::move(simulation));
     }
@@ -339,8 +439,8 @@ std::optional<Snapshot> GameWorker::snapshot(SpaceId space_id, Id epoch) const {
 
 std::optional<ObserverView> GameWorker::observe(SpaceId space_id,
                                                 EntityBinding binding,
-                                                Id epoch) const {
-  return m_runtime->observe(space_id, binding, epoch);
+                                                Id epoch, std::size_t max_entities) const {
+  return m_runtime->observe(space_id, binding, epoch, max_entities);
 }
 
 Id GameWorker::ownerEpoch(SpaceId space_id) const {

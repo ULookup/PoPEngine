@@ -4,12 +4,15 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
 
 #include "engine/runtime/mailbox.h"
 #include "engine/scene/combat_action.h"
+#include "engine/scene/observer_view.h"
+#include "engine/scene/phase_queries.h"
 #include "engine/script/space_rules.h"
 #include "engine/spatial/spatial_map.h"
 
@@ -39,13 +42,15 @@ struct CombatActor {
   Id m_highRequest = 0;                  // 本生命周期已处理的最大请求号。
   std::map<Id, CombatRecord> m_history;  // 可返回原终态的请求窗口。
   std::map<Id, Tick> m_cooldowns;        // 动作再次可受理的最早服务器步。
+  Id m_lastAction = 0;                   // 最近一次成功受理的游戏动作标识。
 };
 
 // 一场战斗的唯一可变状态，Scene 在实例存活期间独占调用。
 class CombatSpace {
  public:
   // 借用与 Space 同寿命的烘焙地图，空间索引沿用该地图的格边长。
-  explicit CombatSpace(const SpatialMap& map);
+  explicit CombatSpace(const SpatialMap& map, SpaceId space = 0,
+                       PhaseQueries* pool = nullptr);
 
   // 同代重绑保留当前位姿和请求身份，新代使用规则给定的初始状态。
   bool bind(EntityBinding binding, Position position,
@@ -53,6 +58,16 @@ class CombatSpace {
 
   // 读取刚刚提交的各实体状态以更新本步发布帧。
   const std::map<Id, CombatActor>& actors() const { return m_actors; }
+
+  // 刚提交步的真实工作量和单调时钟耗时。
+  const PhaseMetrics& metrics() const { return m_metrics; }
+
+  // 对各目标仍有效或刚刚到期的威胁预警，列表按预期生效步排序。
+  const std::map<Id, std::vector<ThreatNotice>>& threats() const {
+    return m_threats;
+  }
+  // 本步某目标收到的独立威胁超过单条观察结果可携带的数量。
+  const std::set<Id>& threatOverflow() const { return m_overflow; }
 
   // destinations 是每名实体本步意图终点。返回与输入逐项对应的动作回执。
   std::vector<CombatReceipt> step(Tick tick, TimePoint now,
@@ -95,6 +110,22 @@ class CombatSpace {
   // 该步运动阶段内各次接触后的坐标，时间为 [0,1] 的归一化模拟步。
   using Trajectory = std::vector<std::pair<float, Position>>;
 
+  // 等待道具事务期间，只延后与目标生命有关的效果；两种终态各保留一个
+  // 已按权威顺序应用后续生命变化的绝对值，容量与等待时长无关。
+  struct ItemBarrier {
+    std::string m_operation;  // 已提交扣除的操作号。
+    Id m_character;           // 被保护的实体。
+    Id m_generation;          // 屏障建立时的目标生命周期。
+    int m_decidedHealth;      // 原决定提交给世界分片的绝对生命。
+    int m_applyHealth;        // 生效后再叠加在途命中的结果。
+    int m_cancelHealth;       // 取消后再叠加相同在途命中的结果。
+  };
+
+  // 收取已持久的出生、死亡和道具决定。启动恢复期间暂缓战斗提交。
+  bool advanceEconomy(bool allow_decisions);
+  // 当前生命周期的发起者是否正处于道具决定屏障中。
+  bool itemLocked(const CombatActor& actor) const;
+
   // 依据地图、各自起点与预定终点共同裁定该步的角色运动。
   void moveActors(const std::map<Id, Position>& destinations,
                   const CombatDefaults& defaults);
@@ -123,11 +154,19 @@ class CombatSpace {
   // 沿弹体轨迹和各角色本步运动轨迹找最早接触，掩体与目标并列时掩体优先。
   void fly(Effect effect, Tick tick, const CombatDefaults& defaults);
 
+  // 以当前有效的前摇和弹道生成观察预警，权威命中独立于发送容量。
+  void updateThreats(Tick tick, const SpaceRules& rules);
+
   // 将本次效果提交至指定实体；击退使用本场的地图与动态阻挡。
   void apply(const Effect& effect, CombatActor& target, Tick tick,
              Position origin, const CombatDefaults& defaults);
 
   const SpatialMap& m_map;             // 借用已预热的不可变几何资源。
+  PhaseQueries* m_pool;                // Worker 的本地 CPU 计算池，允许单线程。
+  QueryPhase m_phase;                  // 本步只读任务的 Space、Tick 和资源。
+  mutable PhaseMetrics m_metrics{};    // 只有分片线程在屏障前后计数。
+  std::map<Id, std::vector<ThreatNotice>> m_threats;  // 按目标索引的预警。
+  std::set<Id> m_overflow;             // 单个观察者的预警超出传输预算。
   SpatialGrid m_grid;                  // 当前步的权威坐标索引。
   std::map<Id, CombatActor> m_actors;  // 按身份有序的实体。
   std::vector<Effect> m_pending;       // 已受理但尚未结束的效果。

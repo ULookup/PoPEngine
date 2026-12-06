@@ -3,6 +3,7 @@
 #include "engine/scene/map_simulation.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -104,44 +105,101 @@ struct PublishedActor {
   int m_health = 0;         // 角色临时生命。
   int m_resource = 0;       // 本人的动作资源余额。
   Id m_inputSeq = 0;        // 该位姿最后处理的连续控制序号。
+  Id m_actionId = 0;        // 最近成功的动作，远景使用其稳定摘要。
+
+  bool m_deathPending = false;  // NPC 的死亡仍在等待世界提交。
 
   // 相同的发布内容可沿用上一步的只读帧。
   bool operator==(const PublishedActor&) const = default;
+};
+
+// 观察请求在发布后由网络读线程消费，分片在下一个 Tick 汇总该期间的工作量。
+struct ObserverMetrics {
+  std::atomic<Id> m_count{0};    // 进入观察精筛的实体关系数。
+  std::atomic<Id> m_time{0};     // AOI 处理累计微秒数。
+  std::atomic<Id> m_batches{0};  // 计算线程处理的分段数。
+  std::atomic<Id> m_wait{0};     // 读者等待工作线程的微秒数。
 };
 
 // 一次已发布的空间状态。下一次写入会复制仍被通道或网络读者持有的帧。
 class MapFrame final : public ObservationFrame {
  public:
   // 创建与本地图一致的格子尺寸及可见半径。
-  MapFrame(float cell_size, float radius)
-      : m_grid(cell_size), m_radius(radius) {}
+  MapFrame(float cell_size, float radius, float near_radius, SpaceId space,
+           Id resource, PhaseQueries* pool,
+           std::shared_ptr<ObserverMetrics> metrics)
+      : m_grid(cell_size),
+        m_radius(radius),
+        m_near(near_radius),
+        m_space(space),
+        m_resource(resource),
+        m_pool(pool),
+        m_metrics(std::move(metrics)) {}
 
   // 按当前可信绑定和同一个快照内的位置计算观察集合。
-  std::optional<ObserverView> observe(EntityBinding binding,
-                                      Tick tick) const override {
+  std::optional<ObserverView> observe(EntityBinding binding, Tick tick,
+                                      std::size_t max_entities) const override {
     const auto it = m_actors.find(binding.m_entity);
-    if (it == m_actors.end() || it->second.m_binding != binding) {
-      return std::nullopt;
-    }
+    if (it == m_actors.end() || it->second.m_binding != binding) return {};
     ObserverView view{tick, {}};
-    // 被扫描但不在圆内的格与实体也占预算，以限制一次网络采样的 CPU 开销。
-    constexpr std::size_t MAX_GRID_VISITS = 4 * MAX_OBSERVER_BLOCKS;
-    const auto visible =
-        m_grid.nearby(it->second.m_position, m_radius, MAX_GRID_VISITS);
-    if (!visible || visible->size() > MAX_OBSERVER_BLOCKS) {
+    const auto start = Clock::now();
+    const auto center = it->second.m_position;
+    const auto candidates =
+        m_grid.candidates(center, m_radius, 4 * max_entities);
+    if (!candidates) {
       view.m_busy = true;
       return view;
     }
-    for (Id id : *visible) {
-      const auto& actor = m_actors.at(id);
-      const auto& pos = actor.m_position;
-      const bool self = actor.m_binding == binding;
-      view.m_entities.push_back(
-          {id, actor.m_binding.m_generation, pos.m_x, pos.m_y, pos.m_z,
-           static_cast<double>(actor.m_health),
-           self ? static_cast<double>(actor.m_resource) : 0,
-           self ? actor.m_inputSeq : 0});
+    PhaseMetrics stats;
+    std::vector<VisibleEntity> rows(candidates->size());
+    const double radius_squared = double(m_radius) * m_radius;
+    const double near_squared = double(m_near) * m_near;
+    const double distant = (double(m_near) + m_radius) / 2;
+    RunPhase(
+        m_pool, {m_space, tick, m_resource}, rows.size(),
+        [&](std::size_t i) {
+          const auto id = (*candidates)[i];
+          const auto& actor = m_actors.at(id);
+          const auto pos = actor.m_position;
+          const double dx = double(pos.m_x) - center.m_x;
+          const double dz = double(pos.m_z) - center.m_z;
+          const auto squared = dx * dx + dz * dz;
+          if (squared > radius_squared) return;
+          const bool self = actor.m_binding == binding;
+          rows[i] = {id,
+                     actor.m_binding.m_generation,
+                     pos.m_x,
+                     pos.m_y,
+                     pos.m_z,
+                     double(actor.m_health),
+                     self ? double(actor.m_resource) : 0,
+                     self ? actor.m_inputSeq : 0,
+                     squared <= near_squared,
+                     actor.m_actionId,
+                     squared > distant * distant,
+                     actor.m_deathPending};
+        },
+        stats);
+    std::erase_if(rows, [](const auto& row) { return !row.m_entity; });
+    m_metrics->m_count.fetch_add(candidates->size(), std::memory_order_relaxed);
+    m_metrics->m_batches.fetch_add(stats.m_workerBatches,
+                                   std::memory_order_relaxed);
+    m_metrics->m_wait.fetch_add(stats.m_waitMicros, std::memory_order_relaxed);
+    m_metrics->m_time.fetch_add(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() -
+                                                              start)
+            .count(),
+        std::memory_order_relaxed);
+    if (rows.size() > max_entities) {
+      view.m_busy = true;
+      return view;
     }
+    view.m_entities = std::move(rows);
+    if (auto threats = m_threats.find(binding.m_entity);
+        threats != m_threats.end()) {
+      view.m_threats = threats->second;
+    }
+    view.m_threatOverflow = m_overflow.contains(binding.m_entity);
     return view;
   }
 
@@ -151,11 +209,19 @@ class MapFrame final : public ObservationFrame {
     m_actors.insert_or_assign(actor.m_binding.m_entity, actor);
   }
 
+  std::map<Id, std::vector<ThreatNotice>>
+      m_threats;                          // 与本步位置同发布的预警。
+  std::set<Id> m_overflow;                // 本步预警超过单观察者预算的实体。
   std::map<Id, PublishedActor> m_actors;  // 当前场内实体的完整发布状态。
 
  private:
   SpatialGrid m_grid;  // 和实体表来自同一次 Scene 提交。
   float m_radius;      // 观察者在 XZ 平面的可见半径（米）。
+  float m_near;        // 精细更新半径（米）。
+  SpaceId m_space;     // 不可变发布帧所属 Space。
+  Id m_resource;       // 发布帧的碰撞资源版本。
+  PhaseQueries* m_pool;  // 观察期间由 Worker 持有的 CPU 线程池。
+  std::shared_ptr<ObserverMetrics> m_metrics;  // 并发读者各自提交工作量。
 };
 
 // 一场已装配的样例模拟，脚本只产生本步意图，位姿在查询结果提交点变更。
@@ -163,20 +229,23 @@ class MapSimulation final : public SpaceSimulation {
  public:
   // 装配资源并验证所有预置出生点。规则上下文属于这个 Space。
   MapSimulation(lua_State* vm, SpaceId space_id, const MapConfig& config,
-                std::shared_ptr<const SpatialMap> map, const RulePackage& rules)
+                std::shared_ptr<const SpatialMap> map, const RulePackage& rules,
+                PhaseQueries* pool)
       : m_map(std::move(map)),
         m_query(std::make_shared<MapQuery>(m_map)),
         m_vm(vm),
         m_spaceId(space_id),
         m_radius(config.m_viewRadius),
+        m_near(config.m_nearRadius > 0 ? config.m_nearRadius
+                                       : config.m_viewRadius / 4),
+        m_pool(pool),
         m_rules(std::make_unique<SpaceRules>(vm, space_id, rules)),
-        m_frame(std::make_shared<MapFrame>(m_map->cellSize(),
-                                           config.m_viewRadius)) {
+        m_frame(makeFrame()) {
     if (!std::isfinite(config.m_viewRadius) || config.m_viewRadius <= 0) {
       throw std::invalid_argument("invalid view_radius_meters");
     }
     if (m_rules->combatDefaults().m_health > 0) {
-      m_combat = std::make_unique<CombatSpace>(*m_map);
+      m_combat = std::make_unique<CombatSpace>(*m_map, m_spaceId, m_pool);
     }
     for (const auto& spawn : config.m_spawns) {
       if (!spawn.m_binding.valid() ||
@@ -210,6 +279,9 @@ class MapSimulation final : public SpaceSimulation {
     }
     return bindActor(binding, position);
   }
+
+  // 读取当前分片上一发布间隔内的实际阶段耗时与候选数。
+  PhaseMetrics phaseMetrics() const override { return m_metrics; }
 
   // 将任务的资源标识固定在这份不可变地图上。
   Id resourceVersion() const override { return m_map->version(); }
@@ -253,10 +325,10 @@ class MapSimulation final : public SpaceSimulation {
     }
     std::unique_ptr<CombatSpace> next_combat;
     if (combat) {
-      next_combat = std::make_unique<CombatSpace>(*m_map);
+      next_combat = std::make_unique<CombatSpace>(*m_map, m_spaceId, m_pool);
       next_combat->restore(image, selected->combatDefaults());
     }
-    auto next = std::make_shared<MapFrame>(m_map->cellSize(), m_radius);
+    auto next = makeFrame();
     for (const auto& entity : image.entities()) {
       Position position{entity.x(), entity.y(), entity.z()};
       if (!entity.has_x() || !entity.has_y() || !entity.has_z() ||
@@ -274,6 +346,7 @@ class MapSimulation final : public SpaceSimulation {
         const auto& state = next_combat->actors().at(entity.entity_id());
         actor.m_health = state.m_health;
         actor.m_resource = state.m_resource;
+        actor.m_actionId = state.m_lastAction;
       }
       next->place(actor);
     }
@@ -386,6 +459,11 @@ class MapSimulation final : public SpaceSimulation {
   std::vector<CombatReceipt> finishStep(
       Tick tick, TimePoint now,
       std::span<const CombatAction> actions) override {
+    m_metrics = {};
+    m_metrics.m_observerCandidates = m_observerMetrics->m_count.exchange(0);
+    m_metrics.m_observerMicros = m_observerMetrics->m_time.exchange(0);
+    m_metrics.m_workerBatches = m_observerMetrics->m_batches.exchange(0);
+    m_metrics.m_waitMicros = m_observerMetrics->m_wait.exchange(0);
     if (!m_combat) {
       return SpaceSimulation::finishStep(tick, now, actions);
     }
@@ -394,12 +472,29 @@ class MapSimulation final : public SpaceSimulation {
       const auto& prior = m_frame->m_actors.at(id);
       auto seq = m_inputSeqs.find(id);
       PublishedActor state{
-          actor.m_binding, actor.m_position, actor.m_health, actor.m_resource,
-          seq == m_inputSeqs.end() ? prior.m_inputSeq : seq->second};
+          actor.m_binding,
+          actor.m_position,
+          actor.m_health,
+          actor.m_resource,
+          seq == m_inputSeqs.end() ? prior.m_inputSeq : seq->second,
+          actor.m_lastAction};
       if (prior != state) {
         writableFrame().place(state);
       }
     }
+    const auto& threats = m_combat->threats();
+    const auto& overflow = m_combat->threatOverflow();
+    if (m_frame->m_threats != threats || m_frame->m_overflow != overflow) {
+      auto& frame = writableFrame();
+      frame.m_threats = threats;
+      frame.m_overflow = overflow;
+    }
+    auto stats = m_combat->metrics();
+    stats.m_observerCandidates = m_metrics.m_observerCandidates;
+    stats.m_observerMicros = m_metrics.m_observerMicros;
+    stats.m_workerBatches += m_metrics.m_workerBatches;
+    stats.m_waitMicros += m_metrics.m_waitMicros;
+    m_metrics = stats;
     m_inputSeqs.clear();
     m_destinations.clear();
     m_paths.clear();
@@ -436,6 +531,7 @@ class MapSimulation final : public SpaceSimulation {
       actor.m_position = state.m_position;
       actor.m_health = state.m_health;
       actor.m_resource = state.m_resource;
+      actor.m_actionId = state.m_lastAction;
     }
     writableFrame().place(actor);
     return true;
@@ -465,6 +561,13 @@ class MapSimulation final : public SpaceSimulation {
             static_cast<float>(std::to_integer<unsigned>(state[2]))};
   }
 
+  // 新帧共享只读查询池与该场的观测计数器。
+  std::shared_ptr<MapFrame> makeFrame() const {
+    return std::make_shared<MapFrame>(m_map->cellSize(), m_radius, m_near,
+                                      m_spaceId, m_map->version(), m_pool,
+                                      m_observerMetrics);
+  }
+
   // 每次写入前分离读者仍在使用的帧；本 Tick 内的后续写入复用同一副本。
   MapFrame& writableFrame() {
     if (!m_frame.unique()) {
@@ -478,6 +581,11 @@ class MapSimulation final : public SpaceSimulation {
   lua_State* m_vm;                               // 仅由所属分片访问的 Lua VM。
   SpaceId m_spaceId;                             // 出现在规则回调中的本场身份。
   float m_radius;                       // 重建空间索引使用的观察半径（米）。
+  float m_near;                         // 精细更新半径（米）。
+  PhaseQueries* m_pool;                 // 分片与观察读者借用的计算入口。
+  std::shared_ptr<ObserverMetrics> m_observerMetrics =
+      std::make_shared<ObserverMetrics>();  // 跨读者发布实际工作量。
+  PhaseMetrics m_metrics{};                 // 最近提交步的工作量。
   std::unique_ptr<SpaceRules> m_rules;  // 分片 VM 内独立的本场规则。
   std::shared_ptr<MapFrame> m_frame;             // 当前整步的实体与空间索引。
   std::map<Id, Position> m_spawns;               // 已配置实体的出生位置。
@@ -491,7 +599,8 @@ class MapSimulation final : public SpaceSimulation {
 
 std::unique_ptr<SpaceSimulation> CreateMapSimulation(lua_State* vm,
                                                      SpaceId space_id,
-                                                     const MapConfig& config) {
+                                                     const MapConfig& config,
+                                                     PhaseQueries* pool) {
   auto map = SpatialMap::Load(config.m_mapFile);
   auto rules = LoadRulePackage(config.m_ruleConfigFile, config.m_rulesFile);
   if (rules.m_resourceId != map->version()) {
@@ -499,7 +608,7 @@ std::unique_ptr<SpaceSimulation> CreateMapSimulation(lua_State* vm,
         "rule package and map resource versions differ");
   }
   return std::make_unique<MapSimulation>(vm, space_id, config, std::move(map),
-                                         rules);
+                                         rules, pool);
 }
 
 }  // namespace pop

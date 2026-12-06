@@ -48,17 +48,17 @@ class Arena {
  public:
   // 启动预热的 Space；需要恢复时由用例显式激活新代次。
   Arena(const Config& config, Position a, Position b, bool reversed = false,
-        bool standby = false)
+        bool standby = false, PhaseQueries* pool = nullptr)
       : m_channel(Placement(config, a, b, reversed), config.m_budgets),
         m_scene([](SpaceChannel& channel, Work work, TimePoint now) {
           return channel.m_mailbox.post(
               {work.m_key.m_entity, now, Compute(work), {}}, now);
         }) {
     const auto& placement = m_channel.m_config;
-    m_scene.addSpace(
-        m_channel, m_now,
-        CreateMapSimulation(m_vm.get(), placement.m_id, *placement.m_scene),
-        true);
+    m_scene.addSpace(m_channel, m_now,
+                     CreateMapSimulation(m_vm.get(), placement.m_id,
+                                         *placement.m_scene, pool),
+                     true);
     if (!standby) manage({SpaceAction::Activate, 1});
   }
 
@@ -108,6 +108,14 @@ class Arena {
     m_now += TICK_STEP;
     m_scene.advance(m_now);
   }
+
+  // 读取当前步的观测数据，包括对该绑定的威胁。
+  ObserverView view(EntityBinding binding) const {
+    return m_channel.observe(binding).value();
+  }
+
+  // 返回正式场景的已发布计数。
+  PhaseMetrics metrics() const { return m_channel.snapshot().m_phases; }
 
   // 读取观察者可见实体的已发布状态。
   VisibleEntity observe(EntityBinding who, Id id) const {
@@ -381,6 +389,63 @@ void Cooldown(const Config& config) {
         "cooldown changed target effects or actor costs");
 }
 
+// 工作线程完成上半段，Scene 完成下半段，按任意完成顺序合并相同快照。
+class SplitQueries final : public PhaseQueries {
+ public:
+  // 使用两个真实线程核对各段只能写自己的结果槽；关闭时走相同的单线程实现。
+  void run(QueryPhase phase, size_t count, const PhaseQuery& query,
+           PhaseMetrics& metrics) override {
+    Check(phase.m_space && phase.m_tick && phase.m_resource,
+          "unversioned phase query");
+    auto other = std::async(std::launch::async, [&] {
+      for (size_t i = count; i > count / 2; --i) query(i - 1);
+    });
+    for (size_t i = 0; i < count / 2; ++i) query(i);
+    other.get();
+    ++metrics.m_workerBatches;
+  }
+};
+
+// 两个观察者分处不同精度区，范围和弹道使用完整战斗集合；预警先于实际伤害。
+void ParallelCandidates(const Config& config) {
+  SplitQueries workers;
+  for (auto* pool : {static_cast<PhaseQueries*>(nullptr),
+                     static_cast<PhaseQueries*>(&workers)}) {
+    Arena arena(config, {1, 0, 2}, {14, 0, 2}, false, false, pool);
+    auto cast = arena.action(FIRST, 1, 10);
+    arena.step();
+    Result(cast, InputResult::Applied);
+    const auto warned = arena.view(SECOND);
+    const auto& notice = warned.m_threats.at(0);
+    Check(arena.observe(SECOND, FIRST.m_entity).m_distant &&
+              notice.m_source == FIRST.m_entity && notice.m_request == 1 &&
+              notice.m_impactTick > warned.m_tick &&
+              arena.observe(SECOND, SECOND.m_entity).m_health == 100,
+          "far source was not independently identified before impact");
+    for (Tick t = warned.m_tick; t < notice.m_impactTick; ++t) arena.step();
+    Check(arena.observe(SECOND, SECOND.m_entity).m_health == 99 &&
+              arena.metrics().m_skillCandidates == 2,
+          "far or partitioned area changed damage");
+
+    arena.action(FIRST, 2, 4);
+    arena.step();
+    arena.step();
+    Check(arena.metrics().m_projectiles == 1, "projectile stage not observed");
+    arena.step();
+    arena.step();
+    Check(arena.observe(SECOND, SECOND.m_entity).m_health == 84,
+          "partitioned projectile reduction missed or duplicated a contact");
+    arena.move(FIRST, 1, 'x');
+    arena.move(SECOND, 1, 'X');
+    arena.step();
+    Check(arena.observe(FIRST, FIRST.m_entity).m_x == 2 &&
+              arena.observe(SECOND, SECOND.m_entity).m_x == 13,
+          "parallel movement used different snapshots");
+    if (pool)
+      Check(arena.metrics().m_workerBatches > 0, "no partitioned candidates");
+  }
+}
+
 }  // namespace
 
 // 从显式部署的测试资源启动各场，失败时打印第一个可观察差异。
@@ -400,6 +465,7 @@ int main(int argc, char** argv) {
     ScriptGeometry(config);
     NavigationRelease(config);
     Cooldown(config);
+    ParallelCandidates(config);
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

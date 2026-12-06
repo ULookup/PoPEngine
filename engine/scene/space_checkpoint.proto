@@ -36,6 +36,7 @@ message CombatActorImage {
   uint64 dodge_until = 3;
   uint64 high_request = 4;
   repeated CombatRecordImage records = 5;
+  uint64 last_action = 7;  // 最近成功动作，远景摘要在恢复后继续可见。
   map<uint64, uint64> cooldowns = 6;  // 动作编号到再次可受理的 Tick。
 }
 

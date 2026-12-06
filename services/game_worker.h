@@ -52,8 +52,9 @@ class GameWorker {
   std::optional<Snapshot> snapshot(SpaceId space_id, Id epoch = 0) const;
 
   // 按可信观察者绑定读取该场最近发布的可见集合，未知或失效返回空值。
-  std::optional<ObserverView> observe(SpaceId space_id, EntityBinding binding,
-                                      Id epoch = 0) const;
+  std::optional<ObserverView> observe(
+      SpaceId space_id, EntityBinding binding, Id epoch = 0,
+      std::size_t max_entities = MAX_OBSERVER_BLOCKS) const;
 
   // 停止处理新工作并回收线程，分片的运行异常在此报告给调用方。
   void stop();

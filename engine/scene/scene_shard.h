@@ -38,8 +38,9 @@ class SpaceChannel {
   Id ownerEpoch() const;
 
   // 从同一发布点读取观察者可见实体，读者在快照锁外计算可见集合。
-  std::optional<ObserverView> observe(EntityBinding binding,
-                                      Id epoch = 0) const;
+  std::optional<ObserverView> observe(
+      EntityBinding binding, Id epoch = 0,
+      std::size_t max_entities = MAX_OBSERVER_BLOCKS) const;
 
  private:
   friend class SceneShard;

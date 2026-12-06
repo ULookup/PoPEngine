@@ -56,6 +56,9 @@ class SpaceSimulation {
   // 本场模拟的规则与配置标识，未装配规则时为零。
   virtual std::pair<Id, Id> ruleVersions() const { return {}; }
 
+  // 获取刚提交步的碰撞、规则、查询等待和观察工作量，空场返回零值。
+  virtual PhaseMetrics phaseMetrics() const { return {}; }
+
   // 在分片线程拷贝已提交的模块状态；未声明恢复能力的模块拒绝交接。
   virtual void save(checkpoint::SpaceImage&) const {
     throw std::logic_error("simulation does not support checkpoints");

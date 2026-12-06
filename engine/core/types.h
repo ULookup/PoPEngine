@@ -63,6 +63,20 @@ struct SpaceConfig {
   std::shared_ptr<const MapConfig> m_scene{};  // 空值表示沿用空载运行时。
 };
 
+// 一个已提交 Tick 的实际工作量与阶段耗时；时间来自本机单调时钟。
+struct PhaseMetrics {
+  Id m_contactPairs = 0;        // 各接触子步精筛的不同角色对数量之和。
+  Id m_projectiles = 0;         // 本步推进过的弹体数。
+  Id m_skillCandidates = 0;     // 对范围或指定目标进行精筛的次数。
+  Id m_observerCandidates = 0;  // 已发布的观察者与可见实体关系数。
+  Id m_workerBatches = 0;       // 由本地计算线程实际完成的分段数。
+  Id m_waitMicros = 0;          // Scene 完成自身分段后等待其他线程的微秒数。
+  Id m_collisionMicros = 0;     // 运动接触阶段耗时，微秒。
+  Id m_projectileMicros = 0;    // 本步弹体扫掠耗时，微秒。
+  Id m_ruleMicros = 0;          // 离散动作 Lua 回调与宿主查询耗时，微秒。
+  Id m_observerMicros = 0;      // AOI 候选准备耗时，微秒。
+};
+
 // Scene 分片在每次提交后发布的运行统计，可由其他线程读取副本。
 struct Snapshot {
   Tick m_tick = 0;             // 已完成的模拟步编号。
@@ -70,6 +84,7 @@ struct Snapshot {
   Id m_inputs = 0;             // 已处理的匹配绑定及序号的输入数，含到期停止。
   Id m_dispatched = 0;         // 已成功投递到后台队列的任务总数。
   Id m_resultCommits = 0;      // 已通过校验且在分片提交的结果总数。
+  PhaseMetrics m_phases{};     // 当前发布步完整的并行查询与战斗统计。
 };
 
 }  // namespace pop

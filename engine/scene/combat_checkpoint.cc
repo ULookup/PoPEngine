@@ -88,6 +88,7 @@ void CombatSpace::save(checkpoint::SpaceImage& image) const {
     out->set_resource(actor.m_resource);
     out->set_dodge_until(actor.m_dodgeUntil);
     out->set_high_request(actor.m_highRequest);
+    out->set_last_action(actor.m_lastAction);
     for (const auto& [action, until] : actor.m_cooldowns) {
       if (until > image.tick()) (*out->mutable_cooldowns())[action] = until;
     }
@@ -135,7 +136,7 @@ void CombatSpace::restore(const checkpoint::SpaceImage& image,
   Require(image.schema() == 2 && defaults.m_health > 0 &&
               static_cast<size_t>(image.combat_effects_size()) <= MAX_PENDING,
           "invalid combat checkpoint schema or capacity");
-  CombatSpace next(m_map);
+  CombatSpace next(m_map, m_phase.m_space, m_pool);
   for (const auto& entity : image.entities()) {
     const auto& saved = entity.combat();
     EntityBinding binding{entity.entity_id(), entity.generation(),
@@ -152,6 +153,7 @@ void CombatSpace::restore(const checkpoint::SpaceImage& image,
     actor.m_resource = saved.resource();
     actor.m_dodgeUntil = saved.dodge_until();
     actor.m_highRequest = saved.high_request();
+    actor.m_lastAction = saved.last_action();
     for (const auto& [action, until] : saved.cooldowns()) {
       Require(action && until > image.tick(), "invalid cooldown image");
       actor.m_cooldowns.emplace(action, until);

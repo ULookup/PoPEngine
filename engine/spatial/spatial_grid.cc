@@ -72,14 +72,13 @@ std::vector<Id> SpatialGrid::cellEntities(Position point) const {
   return {members->second.begin(), members->second.end()};
 }
 
-std::optional<std::vector<Id>> SpatialGrid::nearby(Position point, float radius,
-                                                   std::size_t budget) const {
+std::optional<std::vector<Id>> SpatialGrid::candidates(
+    Position point, float radius, std::size_t budget) const {
   if (!Finite(point) || !std::isfinite(radius) || radius < 0) {
     return {};
   }
   const double x = point.m_x;
   const double z = point.m_z;
-  const double squared_radius = static_cast<double>(radius) * radius;
   const auto first = cell(x - radius, z - radius);
   const auto last = cell(x + radius, z + radius);
   std::vector<Id> result;
@@ -93,15 +92,24 @@ std::optional<std::vector<Id>> SpatialGrid::nearby(Position point, float radius,
     for (Id entity : it->second) {
       if (!budget) return std::nullopt;
       --budget;
-      const auto& position = m_positions.at(entity);
-      const double dx = position.m_x - x;
-      const double dz = position.m_z - z;
-      if (dx * dx + dz * dz <= squared_radius) {
-        result.push_back(entity);
-      }
+      result.push_back(entity);
     }
   }
   std::sort(result.begin(), result.end());
+  return result;
+}
+
+std::optional<std::vector<Id>> SpatialGrid::nearby(Position point, float radius,
+                                                   std::size_t budget) const {
+  auto result = candidates(point, radius, budget);
+  if (!result) return {};
+  const double squared = double(radius) * radius;
+  std::erase_if(*result, [&](Id id) {
+    const auto position = m_positions.at(id);
+    const double dx = double(position.m_x) - point.m_x;
+    const double dz = double(position.m_z) - point.m_z;
+    return dx * dx + dz * dz > squared;
+  });
   return result;
 }
 

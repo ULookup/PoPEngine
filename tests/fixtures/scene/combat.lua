@@ -25,6 +25,9 @@ elseif ctx.action_id == "4" then
   ctx.effect(5, -15, 0, 0)
 elseif ctx.action_id == "5" then
   ctx.effect(1, -1, 3, 0)
+elseif ctx.action_id == "10" then
+  -- 留出前摇，使真实远端观察者能在范围效果生效前收到可靠预警。
+  ctx.effect(0, -1, 0, 0)
 elseif ctx.action_id == "6" then
   ctx.effect(9, -20, 0, 0)
   ctx.abort()

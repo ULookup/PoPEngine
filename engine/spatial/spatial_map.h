@@ -89,6 +89,10 @@ class SpatialGrid {
   std::optional<std::vector<Id>> nearby(Position point, float radius,
                                         std::size_t budget) const;
 
+  // 列出与查询方框相交的非空格中的候选，调用方从同一帧并行精筛。
+  std::optional<std::vector<Id>> candidates(Position point, float radius,
+                                            std::size_t budget) const;
+
  private:
   // 一对取整后的水平格坐标，支持浮点世界坐标的整个有限范围。
   using Cell = std::pair<double, double>;

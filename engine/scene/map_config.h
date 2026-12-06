@@ -22,6 +22,7 @@ struct MapConfig {
   std::string m_rulesFile;          // 当前规则包的 Lua 源文件。
   float m_viewRadius;               // 观察者在 XZ 平面的可见半径，单位米。
   std::vector<MapEntity> m_spawns;  // 显式预置，可为空。
+  float m_nearRadius = 0;         // 精细同步半径（米），零按视距四分之一计算。
 };
 
 }  // namespace pop
