@@ -1,4 +1,4 @@
-"""经 HTTPS、双向认证 RPC、QUIC 和 TCP/TLS 验证双账号入场与跨网关重连。"""
+"""经 HTTPS、mTLS RPC、QUIC 和 TCP/TLS 验证双账号入场、战斗和跨网关重连。"""
 
 import ast
 from contextlib import ExitStack, contextmanager
@@ -15,6 +15,7 @@ import tempfile
 from urllib.parse import urlencode
 
 from cluster_handoff import Service, endpoint
+from combat_client import action, check_actions, check_motion
 from network_fixture import (connect, framed, issue_certificates, quoted, quic_session,
                              read_exact, running_process, running_role)
 from process_lifecycle import worker_config
@@ -45,9 +46,10 @@ class Client:
         else:
             self.transport.sendall(framed(frame))
 
-    def read(self, kind, message):
+    def read(self, kind, message, reliable=False):
         if self.quic:
-            _, frame = self.transport.read()
+            channel, frame = self.transport.read()
+            require(not reliable or channel == b"S", f"{kind} 未走 QUIC 可靠流")
         else:
             length, = struct.unpack("!I", read_exact(self.transport, 4))
             require(0 < length <= 65536, "invalid session frame size")
@@ -159,8 +161,8 @@ def exercise(root, build, compiler, nginx, sql, redis):
 
         fixtures = build / "tests/fixtures/scene"
         map_config = dict(map_file=str(fixtures/"courtyard.map.yaml"),
-                          rule_config_file=str(fixtures/"movement.pb"),
-                          rules_file=str(fixtures/"movement.lua"), view_radius_meters=8,
+                          rule_config_file=str(fixtures/"combat.pb"),
+                          rules_file=str(fixtures/"combat.lua"), view_radius_meters=8,
                           entities=[dict(entity_id=503, entity_generation=1, session_epoch=1,
                                          x=14, y=0, z=10)])
         world = worker_config([dict(space_id=SPACE, scene_shard=0, scene=map_config)])
@@ -240,7 +242,10 @@ def exercise(root, build, compiler, nginx, sql, redis):
         initial = first.sample(21)
         require(initial[0]["kind"] == "BLOCK_BASELINE", "first client missed full baseline")
         require(first.move(1, "x").get("status") == "REJECTED", "input before baseline accepted")
+        require(action(first, 100, 2).get("status") == "REJECTED",
+                "未确认本人基线即可发起战斗动作")
         first.confirm(22)
+        sql(f"UPDATE admission_space SET spawn_x=4 WHERE space_id={SPACE}")
         b = second.enter(502, 31)
         require(b.get("status") == "SESSION_READY", f"TLS entry failed {b}")
         second.sample(31)
@@ -251,10 +256,11 @@ def exercise(root, build, compiler, nginx, sql, redis):
                 "clients did not install two distinct avatars")
         repeated = second.enter(502, 31)
         require(repeated == b, f"repeated request changed the admission result: {repeated}")
-        for client in (first, second):
-            result = client.move(1, "x")
-            require(result.get("status") == "APPLIED" and int(result.get("server_tick", 0)) > 0,
-                    f"authoritative input receipt missing {result}")
+        hit = check_actions(first, second, a, b)
+        check_motion(first, second, int(a["entity_id"]))
+        result = second.move(1, "x")
+        require(result.get("status") == "APPLIED" and int(result.get("server_tick", 0)) > 0,
+                f"authoritative input receipt missing {result}")
         new = stack.enter_context(tcp_client(ports[1]))
         require(new.bind(issue(11)) == "SESSION_READY", "reconnect auth failed")
         restored = new.enter(501, 41, reconnect=True)
@@ -262,15 +268,20 @@ def exercise(root, build, compiler, nginx, sql, redis):
                 restored["entity_id"] == a["entity_id"] and
                 int(restored["session_epoch"]) > int(a["session_epoch"]), f"invalid reconnect {restored}")
         blocks = new.sample(41)
-        require(len(blocks) == 2 and all(b["kind"] == "BLOCK_BASELINE" for b in blocks),
-                "reconnect did not rebuild both baselines")
-        old = first.move(2, "x")
+        require({block["entity_id"] for block in blocks} == {a["entity_id"], b["entity_id"]} and
+                all(block["kind"] == "BLOCK_BASELINE" for block in blocks),
+                f"reconnect did not rebuild both baselines {blocks}")
+        old = first.move(4, "x")
         require(old.get("status") == "STALE", f"obsolete gateway retained control {old}")
+        require(action(first, 102, 1, b).get("status") == "STALE",
+                "旧会话仍能发布新的战斗动作")
         new.confirm(42)
+        require(action(new, 101, 1, b) == hit, "重连未按原号恢复战斗结果")
         require(new.move(1, "0").get("status") == "APPLIED", "new binding could not control avatar")
         require(sql("SELECT COUNT(*) FROM admission_seat WHERE state='ACTIVE'") == "2",
                 "reconnect or duplicate request allocated another seat")
         print(f"正式双端入场 space={SPACE} entities={a['entity_id']},{b['entity_id']} "
+              f"combat_request={hit['request_id']} combat_tick={hit['server_tick']} "
               f"reconnect={a['session_epoch']}->{restored['session_epoch']} "
               f"old_input={old['status']} seats=2", flush=True)
 

@@ -15,11 +15,17 @@ void OnTimeout(const ReplyRoute& route, Id request) {
                wire::UNKNOWN);
 }
 
+// 已投递动作超时仍可使用原动作号查询执行结果。
+void OnActionTimeout(const ReplyRoute& route, Id) {
+  ReplyToAction(route.m_send, 0, route.m_clientId, route.m_space, 0,
+                wire::UNKNOWN);
+}
+
 }  // namespace
 
 GatewayWorkerLink::GatewayWorkerLink(const GatewayNetwork& config,
                                      NetLimits limits)
-    : m_pending(limits, OnTimeout) {
+    : m_pending(limits, OnTimeout), m_actions(limits, OnActionTimeout) {
   m_scene = StartTlsClient(
       config.m_scene, config.m_internalTls, limits,
       [this](WireBytes bytes, SendFrame) { receiveReceipt(bytes); });
@@ -29,6 +35,32 @@ GatewayWorkerLink::GatewayWorkerLink(const GatewayNetwork& config,
         finish(request, seq, space, 0, status);
       });
   m_states = StartStateChannel(config, limits);
+}
+
+void GatewayWorkerLink::action(const SceneRoute& route,
+                               wire::PlayerAction action, SendFrame send) {
+  const auto request = action.request_id();
+  const auto& target = route.m_target;
+  const Id forward = m_actions.reserve(request, target.m_space, send);
+  if (!forward) {
+    ReplyToAction(send, 0, request, target.m_space, 0, wire::BUSY);
+    return;
+  }
+  wire::RoutedAction routed;
+  routed.set_forward_id(forward);
+  routed.set_space_id(target.m_space);
+  routed.set_space_owner_epoch(route.m_ownerEpoch);
+  routed.set_worker_instance_id(route.m_worker);
+  routed.set_entity_id(target.m_binding.m_entity);
+  routed.set_entity_generation(target.m_binding.m_generation);
+  routed.set_session_epoch(target.m_binding.m_sessionEpoch);
+  *routed.mutable_action() = std::move(action);
+
+  auto frame = EncodeFrame(wire::ROUTED_ACTION, routed.SerializeAsString());
+  if (m_scene->send(std::move(frame)) != SendStatus::Queued &&
+      m_actions.take(forward, target.m_space, request)) {
+    ReplyToAction(send, 0, request, target.m_space, 0, wire::BUSY);
+  }
 }
 
 bool GatewayWorkerLink::waitReady(TimePoint deadline) {
@@ -67,6 +99,20 @@ void GatewayWorkerLink::finish(Id request, Id sequence, SpaceId space,
 
 void GatewayWorkerLink::receiveReceipt(const WireBytes& bytes) {
   auto frame = DecodeFrame(bytes);
+  if (frame && frame->message_type() == wire::ACTION_RECEIPT) {
+    wire::ActionReceipt result;
+    if (result.ParseFromString(frame->payload()) &&
+        wire::InputStatus_IsValid(result.status()) &&
+        (result.status() != wire::APPLIED || result.server_tick())) {
+      auto route = m_actions.take(result.forward_id(), result.space_id(),
+                                  result.request_id());
+      if (route) {
+        ReplyToAction(route->m_send, 0, result.request_id(), result.space_id(),
+                      result.server_tick(), result.status());
+      }
+    }
+    return;
+  }
   wire::InputReceipt receipt;
   if (frame && frame->message_type() == wire::INPUT_RECEIPT &&
       receipt.ParseFromString(frame->payload()) &&

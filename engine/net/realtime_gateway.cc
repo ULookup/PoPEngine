@@ -92,6 +92,25 @@ class RealtimeGateway final : public NetworkListener {
       avatar = peer->m_avatar;
       revoked = peer->m_revoked;
     }
+    if (frame.message_type() == wire::PLAYER_ACTION) {
+      wire::PlayerAction action;
+      if (!action.ParseFromString(frame.payload()) || !ValidAction(action) ||
+          channel == QuicChannel::Datagram || !avatar || revoked ||
+          !avatar->m_observer->controlReady()) {
+        ReplyToAction(reply, 0, action.request_id(), 0, 0,
+                      revoked ? wire::STALE : wire::REJECTED);
+        return;
+      }
+      // 网关可以收紧客户端截止时间。当前已过期的重试也交给 Scene 查原结果。
+      action.DiscardUnknownFields();
+      if (!action.expires_at_unix_ms() ||
+          action.expires_at_unix_ms() > expires) {
+        action.set_expires_at_unix_ms(expires);
+      }
+      avatar->m_link->action(avatar->m_route, std::move(action),
+                             BoundReply(peer, avatar, std::move(reply), true));
+      return;
+    }
     if (frame.message_type() == wire::PLAYER_INPUT) {
       wire::PlayerInput input;
       if (!input.ParseFromString(frame.payload()) ||
@@ -194,6 +213,7 @@ class RealtimeGateway final : public NetworkListener {
         }
         break;
       case wire::PLAYER_INPUT:
+      case wire::PLAYER_ACTION:
       case wire::REPLICA_POLL:
         characterMessage(*frame, std::move(reply), connection.m_peer, channel,
                          expires);

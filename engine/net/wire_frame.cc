@@ -2,6 +2,7 @@
 #include "engine/net/wire_frame.h"
 
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 #include "engine/core/log.h"
@@ -69,6 +70,28 @@ std::int64_t UnixMilliseconds() {
   return std::chrono::duration_cast<Milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+bool ValidAction(const wire::PlayerAction& action) {
+  return action.request_id() && action.action_id() &&
+         bool(action.target_entity_id()) == bool(action.target_generation()) &&
+         std::isfinite(action.aim_x()) && std::isfinite(action.aim_z()) &&
+         action.expires_at_unix_ms() >= 0;
+}
+
+void ReplyToAction(const SendFrame& send, Id forward, Id request, SpaceId space,
+                   Tick tick, wire::InputStatus status) {
+  wire::ActionReceipt receipt;
+  receipt.set_forward_id(forward);
+  receipt.set_request_id(request);
+  receipt.set_space_id(space);
+  receipt.set_server_tick(tick);
+  receipt.set_status(status);
+  if (send(EncodeFrame(wire::ACTION_RECEIPT, receipt.SerializeAsString()),
+           {}) != SendStatus::Queued) {
+    LOG_INFO("event=action_receipt_undelivered request={} space={} tick={}",
+             request, space, tick);
+  }
 }
 
 }  // namespace pop

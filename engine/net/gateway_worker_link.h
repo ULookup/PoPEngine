@@ -24,6 +24,10 @@ class GatewayWorkerLink {
   void input(const SceneRoute& route, Id sequence, std::string state,
              std::int64_t deadline_ms, SendFrame send);
 
+  // 可靠转发一个独立动作，作用域由当前绑定指定，重试沿用客户端原号。
+  void action(const SceneRoute& route, wire::PlayerAction action,
+              SendFrame send);
+
   // 借出该 Worker 的状态连接，调用方持有本对象直至入队完成。
   StateChannel& states() { return *m_states; }
 
@@ -36,6 +40,7 @@ class GatewayWorkerLink {
               wire::InputStatus status);
 
   PendingReplies m_pending;                     // 本 Worker 的输入回执表。
+  PendingReplies m_actions;                     // 离散动作独立关联及等待预算。
   std::unique_ptr<TlsClient> m_scene;           // 单独承载重要输入和回执。
   std::unique_ptr<InputForwarder> m_forwarder;  // 按 Space、代次和实体成批。
   std::unique_ptr<StateChannel> m_states;       // 普通采样的独立长连接。

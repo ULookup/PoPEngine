@@ -38,6 +38,7 @@ class ObserverReplication {
     wire::VisiblePose m_base;  // 已发送的完整绝对姿态。
     Id m_visibility = 0;       // 最近一次进入视野的序号。
     Id m_snapshot = 0;         // 基线或移除的快照号。
+    Tick m_baseTick = 0;       // 缓存基线的实际采样步，重发沿用。
     bool m_sent = false;       // 本基线或移除已在原物理连接可靠排队。
     bool m_installed = false;  // 接收端已确认基线。
     bool m_removed = false;    // 此代实体已离开视野。

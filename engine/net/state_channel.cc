@@ -218,6 +218,12 @@ void ServeObserverQuery(const wire::Envelope& envelope,
         pose->set_x(entity.m_x);
         pose->set_y(entity.m_y);
         pose->set_z(entity.m_z);
+        pose->set_health(entity.m_health);
+        if (entity.m_entity == binding.m_entity &&
+            entity.m_generation == binding.m_generation) {
+          pose->set_resource(entity.m_resource);
+          pose->set_last_input_seq(entity.m_lastInputSeq);
+        }
       }
     }
   } else {

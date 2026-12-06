@@ -94,6 +94,7 @@ void ObserverReplication::publish(const ReplicationRequest& request,
     if (!slot.m_snapshot) {
       slot.m_base = *pose;
       slot.m_snapshot = ++m_sequence;
+      slot.m_baseTick = m_tick;
     }
   }
 
@@ -141,6 +142,14 @@ void ObserverReplication::publish(const ReplicationRequest& request,
       block.set_x(pose.x() - slot.m_base.x());
       block.set_y(pose.y() - slot.m_base.y());
       block.set_z(pose.z() - slot.m_base.z());
+    }
+    if (current != visible.end()) {
+      const bool baseline = block.kind() == wire::BLOCK_BASELINE;
+      const auto& pose = baseline ? slot.m_base : *current->second;
+      block.set_pose_tick(baseline ? slot.m_baseTick : m_tick);
+      block.set_health(pose.health());
+      block.set_resource(pose.resource());
+      block.set_last_input_seq(pose.last_input_seq());
     }
     const auto status = SendBlock(send, block);
     if (block.kind() != wire::BLOCK_DELTA && status == SendStatus::Queued) {

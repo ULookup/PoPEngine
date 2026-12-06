@@ -9,6 +9,7 @@
 #include "engine/net/state_channel.h"
 #include "engine/net/tls_transport.h"
 #include "engine/net/wire_frame.h"
+#include "engine/scene/combat_action.h"
 #include "services/game_worker.h"
 
 namespace pop {
@@ -92,6 +93,59 @@ void PostInput(GameWorker& worker, SpaceId space, Id epoch,
     ReplyToInput(send, request, sequence, space, 0, Refusal(admission));
   }
 }
+
+// 核对网关指定的实例、Space 和角色代次，动作身份跨网络重试保持稳定。
+void PostAction(GameWorker& worker, const std::string& instance,
+                const wire::Envelope& frame, const SendFrame& send) {
+  wire::RoutedAction routed;
+  const bool parsed = routed.ParseFromString(frame.payload());
+  const auto& action = routed.action();
+  const SpaceId space = routed.space_id();
+  const Id forward = routed.forward_id();
+  const Id request = action.request_id();
+  auto reply = [send, forward, request, space](wire::InputStatus status,
+                                               Tick tick) {
+    ReplyToAction(send, forward, request, space, tick, status);
+  };
+  const EntityBinding binding{
+      .m_entity = routed.entity_id(),
+      .m_generation = routed.entity_generation(),
+      .m_sessionEpoch = routed.session_epoch(),
+  };
+  if (!parsed || !forward || !space || !binding.valid() ||
+      !ValidAction(action) || !action.expires_at_unix_ms()) {
+    reply(wire::REJECTED, 0);
+    return;
+  }
+  if (routed.worker_instance_id() != instance || !routed.space_owner_epoch() ||
+      worker.ownerEpoch(space) != routed.space_owner_epoch()) {
+    reply(wire::STALE_ROUTE, 0);
+    return;
+  }
+
+  const auto now = Clock::now();
+  const auto remaining =
+      std::clamp<std::int64_t>(action.expires_at_unix_ms() - UnixMilliseconds(),
+                               0, INPUT_LIFETIME.count());
+  CombatAction command{
+      .m_binding = binding,
+      .m_ownerEpoch = routed.space_owner_epoch(),
+      .m_requestId = request,
+      .m_actionId = action.action_id(),
+      .m_target = action.target_entity_id(),
+      .m_targetGeneration = action.target_generation(),
+      .m_aimX = action.aim_x(),
+      .m_aimZ = action.aim_z(),
+      .m_validUntil = now + Milliseconds(remaining),
+  };
+  const auto admission = worker.postAction(
+      space, std::move(command), [reply](InputResult result, Tick tick) {
+        reply(WireResult(result), tick);
+      });
+  if (admission != Admission::Accepted) {
+    reply(Refusal(admission), 0);
+  }
+}
 }  // namespace
 
 std::unique_ptr<NetworkListener> StartSceneIngress(const SceneNetwork& config,
@@ -118,6 +172,10 @@ std::unique_ptr<NetworkListener> StartSceneIngress(const SceneNetwork& config,
       [&worker, instance, fixture = config.m_fixture](WireBytes bytes,
                                                       SendFrame send) {
         auto envelope = DecodeFrame(bytes);
+        if (envelope && envelope->message_type() == wire::ROUTED_ACTION) {
+          PostAction(worker, instance, *envelope, send);
+          return;
+        }
         if (envelope && envelope->message_type() == wire::OBSERVER_QUERY) {
           ServeObserverQuery(*envelope, instance, worker, send);
           return;

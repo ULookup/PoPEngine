@@ -21,6 +21,9 @@ enum MessageType {
   SESSION_RESULT = 14;    // 可靠回送本次认证或角色接入结果。
   PLAYER_INPUT = 15;      // 已绑定连接的连续完整控制状态。
   REPLICA_POLL = 16;      // 已绑定观察者确认基线并请求下一次采样。
+  PLAYER_ACTION = 17;     // 已绑定角色在可靠通道提交离散动作。
+  ROUTED_ACTION = 18;     // Gateway 通过 mTLS 将可信绑定与动作交给 Scene。
+  ACTION_RECEIPT = 19;    // 可靠回送动作执行状态及其原始权威步。
 }
 
 // 传输层完成边界检查后，应用再验证类型与载荷声明的字节数。
@@ -147,6 +150,9 @@ message VisiblePose {
   float x = 3;                   // 水平 X 坐标，米。
   float y = 4;                   // 垂直 Y 坐标，米。
   float z = 5;                   // 水平 Z 坐标，米。
+  double health = 6;             // 此步公开的当前生命值。
+  double resource = 7;           // 仅本人，本步当前临时资源。
+  uint64 last_input_seq = 8;     // 仅本人，与位姿对应的已处理连续输入水位。
 }
 
 // 内网一次 AOI 采样的结果；可见集合来自同一个已发布 Tick。
@@ -182,6 +188,10 @@ message ReplicaBlock {
   float y = 12;                 // 米，语义与 x 相同。
   float z = 13;                 // 米，语义与 x 相同。
   uint32 block_count = 14;      // 本次请求发出的实体块数，空批次为零。
+  double health = 15;           // 当前绝对生命值，基线与增量口径相同。
+  double resource = 16;         // 仅本人，当前绝对临时资源。
+  uint64 last_input_seq = 17;   // 仅本人，校正后从下一条连续输入开始重演。
+  uint64 pose_tick = 18;        // 位姿的原始采样步，重发完整基线时沿用原步。
 }
 
 // Gateway 通过受控 Auth 接口消费随机票据并将账号绑定到本连接。
@@ -228,4 +238,36 @@ message PlayerInput {
 message ReplicaPoll {
   uint64 query_id = 1;              // 当前连接内的采样编号。
   repeated BlockFeedback feedback = 2;  // 各独立实体块的确认或重建请求。
+}
+
+// 由客户端在可靠流提交。角色生命周期内动作请求号递增，重试复用原参数。
+message PlayerAction {
+  uint64 request_id = 1;             // 首次发送前保存的离散命令身份。
+  uint64 action_id = 2;              // 当前游戏规则包定义的动作标识。
+  uint64 target_entity_id = 3;       // 指定目标时与其生命周期一起提供。
+  uint64 target_generation = 4;      // 目标实体生命周期代次。
+  float aim_x = 5;                   // 世界坐标系中瞄准方向的 X 分量。
+  float aim_z = 6;                   // 世界坐标系中瞄准方向的 Z 分量。
+  int64 expires_at_unix_ms = 7;      // 可选客户端截止时间，零使用网关有效期上限。
+}
+
+// Gateway 根据当前会话填充全部路由字段。一次转发有独立于动作的关联号。
+message RoutedAction {
+  uint64 forward_id = 1;             // Worker 链路在途号。
+  uint64 space_id = 2;               // 已绑定角色所在场。
+  uint64 space_owner_epoch = 3;      // 受理请求的承载代次。
+  string worker_instance_id = 4;     // 可信路由登记的 Worker 实例。
+  uint64 entity_id = 5;              // 发起动作的角色实体。
+  uint64 entity_generation = 6;      // 发起者实体生命周期。
+  uint64 session_epoch = 7;          // 发起者当前控制绑定。
+  PlayerAction action = 8;           // 经网关校验的意图及受限后的截止时间。
+}
+
+// APPLIED 表示权威动作已提交，生命、资源及位置由对应实体块提供。
+message ActionReceipt {
+  uint64 request_id = 1;             // 原动作请求号。
+  uint64 space_id = 2;               // 已验证的场景。
+  uint64 server_tick = 3;            // 原动作的权威提交步。
+  InputStatus status = 4;            // 受理前拒绝、结果未知或权威终态。
+  uint64 forward_id = 5;             // 仅用于内网关联，公网回执为零。
 }

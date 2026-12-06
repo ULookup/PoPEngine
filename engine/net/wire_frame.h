@@ -27,6 +27,13 @@ std::optional<wire::Envelope> DecodeFrame(const WireBytes& bytes);
 void ReplyToInput(const SendFrame& send, Id request, Id sequence, SpaceId space,
                   Tick tick, wire::InputStatus status);
 
+// 公网及 mTLS 入口共同校验动作身份、目标代次和有限瞄准分量。
+bool ValidAction(const wire::PlayerAction& action);
+
+// 在可靠流回送原动作号及提交步，内网转发另附独立的在途号。
+void ReplyToAction(const SendFrame& send, Id forward, Id request, SpaceId space,
+                   Tick tick, wire::InputStatus status);
+
 // 跨主机传递网关采样的截止时间；本地入队后等待与有效期使用单调时钟。
 std::int64_t UnixMilliseconds();
 
