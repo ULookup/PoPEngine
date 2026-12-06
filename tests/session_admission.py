@@ -23,6 +23,7 @@ from realtime_integration import Protocol, SPACE, require, tls_files
 from replication_integration import Receiver
 from session_dependencies import session_dependencies
 from session_ticket_check import check_restored_ticket
+from stream_client import check_stream
 
 ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "fixture\0suffix"
@@ -46,18 +47,24 @@ class Client:
         else:
             self.transport.sendall(framed(frame))
 
-    def read(self, kind, message, reliable=False):
+    def packet(self):
+        """返回一条完整帧的通道、类型及原始载荷，持续推流允许异步交错。"""
+        channel = b"S"
         if self.quic:
             channel, frame = self.transport.read()
-            require(not reliable or channel == b"S", f"{kind} 未走 QUIC 可靠流")
         else:
             length, = struct.unpack("!I", read_exact(self.transport, 4))
             require(0 < length <= 65536, "invalid session frame size")
             frame = read_exact(self.transport, length)
         envelope = self.protocol.decode("Envelope", frame)
-        require(envelope["message_type"] == kind, f"expected {kind}, got {envelope['message_type']}")
         data = ast.literal_eval("b" + envelope["payload"])
         require(len(data) == int(envelope["payload_length"]), "invalid envelope size")
+        return channel, envelope["message_type"], data
+
+    def read(self, kind, message, reliable=False):
+        channel, received, data = self.packet()
+        require(received == kind, f"expected {kind}, got {received}")
+        require(not reliable or channel == b"S", f"{kind} 未走可靠通道")
         return self.protocol.decode(message, data)
 
     def result(self, rid):
@@ -162,7 +169,7 @@ def exercise(root, build, compiler, nginx, sql, redis):
         fixtures = build / "tests/fixtures/scene"
         map_config = dict(map_file=str(fixtures/"courtyard.map.yaml"),
                           rule_config_file=str(fixtures/"combat.pb"),
-                          rules_file=str(fixtures/"combat.lua"), view_radius_meters=8,
+                          rules_file=str(fixtures/"combat.lua"), view_radius_meters=8, near_radius_meters=0.5,
                           entities=[dict(entity_id=503, entity_generation=1, session_epoch=1,
                                          x=14, y=0, z=10)])
         world = worker_config([dict(space_id=SPACE, scene_shard=0, scene=map_config)])
@@ -284,6 +291,7 @@ def exercise(root, build, compiler, nginx, sql, redis):
               f"combat_request={hit['request_id']} combat_tick={hit['server_tick']} "
               f"reconnect={a['session_epoch']}->{restored['session_epoch']} "
               f"old_input={old['status']} seats=2", flush=True)
+        check_stream(new, second, a, b)
 
 
 if __name__ == "__main__":

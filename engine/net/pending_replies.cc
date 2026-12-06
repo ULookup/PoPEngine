@@ -29,7 +29,8 @@ Id PendingReplies::reserve(Id client_id, SpaceId space, const SendFrame& send,
 }
 
 std::optional<ReplyRoute> PendingReplies::take(
-    Id request, SpaceId space, std::optional<Id> expected_client) {
+    Id request, SpaceId space, std::optional<Id> expected_client,
+    bool final_page) {
   std::unique_lock lock(m_mutex);
   auto it = m_entries.find(request);
   if (it == m_entries.end() || it->second.m_route.m_space != space ||
@@ -37,6 +38,9 @@ std::optional<ReplyRoute> PendingReplies::take(
     return {};
   }
   const bool expired = Clock::now() >= it->second.m_deadline;
+  if (!expired && !final_page) {
+    return it->second.m_route;
+  }
   auto route = std::move(it->second.m_route);
   m_entries.erase(it);
   lock.unlock();

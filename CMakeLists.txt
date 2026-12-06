@@ -65,6 +65,7 @@ add_library(pop_net
   engine/net/pending_replies.cc
   engine/net/scene_ingress.cc
   engine/net/input_forwarder.cc
+  engine/net/stream_replication.cc
   engine/net/observer_replication.cc
   engine/net/state_channel.cc
   engine/net/gateway_admission.cc
@@ -119,6 +120,10 @@ if(BUILD_TESTING)
   add_executable(transport_queue_test tests/transport_queue_test.cc)
   target_link_libraries(transport_queue_test PRIVATE pop_net OpenSSL::SSL)
   add_test(NAME TransportQueue COMMAND transport_queue_test)
+  add_executable(stream_replication_test tests/stream_replication_test.cc)
+  target_include_directories(stream_replication_test PRIVATE "${PROJECT_BINARY_DIR}")
+  target_link_libraries(stream_replication_test PRIVATE pop_net pop_protobuf)
+  add_test(NAME ReplicaScheduling COMMAND stream_replication_test)
   add_executable(input_forwarder_test tests/input_forwarder_test.cc)
   target_include_directories(input_forwarder_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(input_forwarder_test PRIVATE pop_net pop_protobuf)

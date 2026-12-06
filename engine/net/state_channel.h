@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 
+#include "engine/net/pending_replies.h"
 #include "engine/net/settings.h"
 #include "realtime.pb.h"
 
@@ -12,6 +13,7 @@ namespace pop {
 
 class GameWorker;
 class ObserverReplication;
+class ObserverPageBudget;
 struct ReplicationRequest;
 
 // 网关持有一条专用 mTLS 连接，按内网请求号将采样结果送回原观察连接。
@@ -30,11 +32,20 @@ class StateChannel {
   virtual void replicate(ReplicationRequest request, const SceneRoute& route,
                          std::shared_ptr<ObserverReplication> observer,
                          SendFrame reply) = 0;
+
+  // 在已绑定连接上安装或更新持续复制，连接释放后自动回收采样任务。
+  virtual void subscribe(ReplicationRequest request, const SceneRoute& route,
+                         std::shared_ptr<ObserverReplication> observer,
+                         SendFrame reply) = 0;
 };
 
 // 建立普通状态专用连接和有界回送表，独立执行重连与超时处理。
 std::unique_ptr<StateChannel> StartStateChannel(const GatewayNetwork& config,
                                                 NetLimits limits);
+
+// 装配一个在途观察查询的全部页。只向调用方交付完整快照或明确的失败状态。
+ObserverReply AssembleObserverPages(
+    ObserverReply complete, std::shared_ptr<ObserverPageBudget> budget = {});
 
 // 向原观察连接返回无快照的查询结果，使用与状态数据相同的传输类别。
 void ReplyStateStatus(const SendFrame& reply, Id query_id, SpaceId space,

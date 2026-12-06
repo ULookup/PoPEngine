@@ -58,7 +58,21 @@ void ObserverReplication::acceptFeedback(const ReplicationRequest& request) {
 
 void ObserverReplication::publish(const ReplicationRequest& request,
                                   const wire::ObserverView& view,
-                                  const SendFrame& send) {
+                                  const SendFrame& send,
+                                  const NetLimits* stream_limits) {
+  std::lock_guard lock(m_mutex);
+  if (stream_limits) {
+    if (view.status() == wire::STATE_AVAILABLE && view.server_tick() &&
+        view.server_tick() >= m_tick && view.poses_size() <= MAX_STREAM_ENTITIES) {
+      publishStream(view, send, *stream_limits);
+    }
+    return;
+  }
+  if (m_streaming.load()) {
+    ReplyReplicaStatus(send, request.m_queryId, view.space_id(),
+                       wire::STATE_AVAILABLE, m_tick);
+    return;
+  }
   if (view.status() != wire::STATE_AVAILABLE) {
     ReplyReplicaStatus(send, request.m_queryId, view.space_id(), view.status());
     return;
@@ -96,6 +110,9 @@ void ObserverReplication::publish(const ReplicationRequest& request,
       slot.m_snapshot = ++m_sequence;
       slot.m_baseTick = m_tick;
     }
+    slot.m_fine = true;
+    slot.m_health = pose->health();
+    slot.m_deathPending = pose->death_pending();
   }
 
   const auto own = m_slots.find(m_owner.m_entity);
@@ -148,6 +165,7 @@ void ObserverReplication::publish(const ReplicationRequest& request,
       const auto& pose = baseline ? slot.m_base : *current->second;
       block.set_pose_tick(baseline ? slot.m_baseTick : m_tick);
       block.set_health(pose.health());
+      block.set_death_pending(pose.death_pending());
       block.set_resource(pose.resource());
       block.set_last_input_seq(pose.last_input_seq());
     }

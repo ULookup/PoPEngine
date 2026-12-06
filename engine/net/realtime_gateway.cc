@@ -127,18 +127,30 @@ class RealtimeGateway final : public NetworkListener {
     }
     wire::ReplicaPoll poll;
     if (!poll.ParseFromString(frame.payload()) || !poll.query_id() ||
-        poll.feedback_size() > MAX_OBSERVER_BLOCKS || !avatar || revoked) {
+        poll.feedback_size() > MAX_OBSERVER_BLOCKS || !avatar || revoked ||
+        ((poll.subscribe() || avatar->m_observer->streaming()) &&
+         (channel == QuicChannel::Datagram ||
+          bool(poll.focus_entity_id()) != bool(poll.focus_generation())))) {
       ReplyReplicaStatus(
           reply, poll.query_id(), 0,
           revoked ? wire::STATE_STALE_ROUTE : wire::STATE_REJECTED);
       return;
     }
     poll.DiscardUnknownFields();
-    avatar->m_link->states().replicate(
-        {.m_queryId = poll.query_id(),
-         .m_feedback = std::move(*poll.mutable_feedback())},
-        avatar->m_route, avatar->m_observer,
-        BoundReply(peer, avatar, std::move(reply)));
+    ReplicationRequest request{
+        .m_queryId = poll.query_id(),
+        .m_feedback = std::move(*poll.mutable_feedback()),
+        .m_focus = poll.focus_entity_id(),
+        .m_focusGeneration = poll.focus_generation()};
+    auto bound = BoundReply(peer, avatar, std::move(reply));
+    auto& states = avatar->m_link->states();
+    if (poll.subscribe() || avatar->m_observer->streaming()) {
+      states.subscribe(std::move(request), avatar->m_route, avatar->m_observer,
+                       std::move(bound));
+    } else {
+      states.replicate(std::move(request), avatar->m_route, avatar->m_observer,
+                       std::move(bound));
+    }
   }
 
   // 仅处理已发布的隔离驱动消息，样例令牌无法授予账号或正式路由。

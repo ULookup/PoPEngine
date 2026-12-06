@@ -42,7 +42,8 @@ class PendingReplies {
 
   // 以请求号和目标取回路径；输入回执还须核对原序号。已到期的项走超时回送。
   std::optional<ReplyRoute> take(Id request, SpaceId space,
-                                 std::optional<Id> expected_client = {});
+                                 std::optional<Id> expected_client = {},
+                                 bool final_page = true);
 
  private:
   // 从建表时刻计时，序号越小截止越早。

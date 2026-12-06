@@ -24,6 +24,7 @@ enum MessageType {
   PLAYER_ACTION = 17;     // 已绑定角色在可靠通道提交离散动作。
   ROUTED_ACTION = 18;     // Gateway 通过 mTLS 将可信绑定与动作交给 Scene。
   ACTION_RECEIPT = 19;    // 可靠回送动作执行状态及其原始权威步。
+  REPLICA_WARNING = 24;   // 仅向实际受威胁的观察者可靠发送来袭预警。
 }
 
 // 传输层完成边界检查后，应用再验证类型与载荷声明的字节数。
@@ -141,6 +142,7 @@ message ObserverQuery {
   uint64 entity_id = 5;          // 观察者自身实体。
   uint64 entity_generation = 6;  // 观察者自身实体代次。
   uint64 session_epoch = 7;      // 观察者的有效绑定。
+  bool streaming = 8;            // 请求同一快照的完整有界分页视图。
 }
 
 // 服务端以米为单位表达右手坐标系中的一个实体中心。
@@ -153,6 +155,10 @@ message VisiblePose {
   double health = 6;             // 此步公开的当前生命值。
   double resource = 7;           // 仅本人，本步当前临时资源。
   uint64 last_input_seq = 8;     // 仅本人，与位姿对应的已处理连续输入水位。
+  bool nearby = 9;               // 此实体位于观察者的配置近景半径内。
+  uint64 action_id = 10;         // 最近提交的游戏动作，零表示尚无动作。
+  bool death_pending = 11;       // 致死效果等待世界分片的持久决定。
+  bool distant = 12;             // 超出中景范围，未升档时使用远景精度和频率。
 }
 
 // 内网一次 AOI 采样的结果；可见集合来自同一个已发布 Tick。
@@ -162,6 +168,11 @@ message ObserverView {
   StateStatus status = 3;          // 采样结果。
   uint64 server_tick = 4;          // 权威采样 Tick。
   repeated VisiblePose poses = 5;  // 仅包括当前观察者可见的实体。
+  repeated ReplicaWarning threats = 6;  // 此观察者受到的近期威胁，只随首页。
+  uint32 page_index = 7;           // 同一已发布 Tick 的页序号，从零开始。
+  uint32 page_count = 8;           // 旧 Worker 的零值按单页处理。
+  uint32 total_entities = 9;       // 全部页中可见实体的总数。
+  bool threat_overflow = 10;       // 当前保留的威胁详情已到预算。
 }
 
 // 一个实体一个复制块。创建、移除及重建可靠传输，位姿按实体替换。
@@ -192,6 +203,9 @@ message ReplicaBlock {
   double resource = 16;         // 仅本人，当前绝对临时资源。
   uint64 last_input_seq = 17;   // 仅本人，校正后从下一条连续输入开始重演。
   uint64 pose_tick = 18;        // 位姿的原始采样步，重发完整基线时沿用原步。
+  bool coarse = 19;             // 远景位置按米取整，模型仍保留独立身份。
+  uint64 action_id = 20;        // 最近提交的游戏动作摘要。
+  bool death_pending = 21;      // 待持久确认的致死状态，切换时可靠发布。
 }
 
 // Gateway 通过受控 Auth 接口消费随机票据并将账号绑定到本连接。
@@ -238,6 +252,22 @@ message PlayerInput {
 message ReplicaPoll {
   uint64 query_id = 1;              // 当前连接内的采样编号。
   repeated BlockFeedback feedback = 2;  // 各独立实体块的确认或重建请求。
+  bool subscribe = 3;               // 经可靠通道开启持续复制，同连接内持续有效。
+  uint64 focus_entity_id = 4;       // 单个关注目标。身份为零时清除关注。
+  uint64 focus_generation = 5;      // 与实体生命周期、可见集合同时匹配后升档。
+}
+
+// 发给威胁范围内角色的可靠通知；同一来源生命周期和请求号只安装一次。
+message ReplicaWarning {
+  uint64 space_id = 1;            // 危险所在场景。
+  uint64 source_entity_id = 2;    // 攻击发起者。
+  uint64 source_generation = 3;   // 发起者的实体生命周期。
+  uint64 request_id = 4;          // 来源生命周期内的动作身份。
+  uint64 action_id = 5;           // 游戏规则包中的动作。
+  uint64 created_tick = 6;        // Scene 首次识别对本观察者的威胁时刻。
+  uint64 impact_tick = 7;         // 按当前轨迹预计的最早生效步。
+  uint64 server_tick = 8;         // 网关读到这份权威观察视图的 Tick。
+  bool overflow = 9;              // 为真时表示还有其他威胁，来源字段可为空。
 }
 
 // 由客户端在可靠流提交。角色生命周期内动作请求号递增，重试复用原参数。
