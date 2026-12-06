@@ -2,11 +2,16 @@
 #pragma once
 
 #include <string_view>
+#include <utility>
 
 #include "engine/net/settings.h"
 #include "services/assets/assets.h"
 
 namespace pop {
+namespace business {
+class Request;
+class Reply;
+}  // namespace business
 
 // 内部会话操作的完成状态，对端失败后由原操作标识关联重试。
 enum class SessionStatus {
@@ -39,10 +44,23 @@ class GatewaySessionService {
   // 原子消费完整短期票据。调用者在回包前持有该视图。
   virtual TicketResult consume(std::string_view ticket) = 0;
 
+  // 独立选角，返回是否确认绑定和角色分片提交的会话代次。
+  virtual std::pair<SessionStatus, Id> select(Id account, Id character,
+                                              Id request,
+                                              std::string_view connection) = 0;
+
+  // 核对当前物理连接的角色代次，在角色或公共业务执行域取得结果。
+  virtual business::Reply publicCall(Id account, Id character, Id epoch,
+                                     std::string_view connection,
+                                     const business::Request& request) = 0;
+
+  // 清理物理连接已结束的频道订阅，超时由订阅租期回收。
+  virtual void disconnectChat(Id character, std::string_view connection) = 0;
+
   // 在可信账号下选角、预约和激活；同一请求重试保持参数和物理连接身份。
   virtual EnterResult enter(Id account, Id request_id, Id character,
                             SpaceId space, std::string_view connection,
-                            bool reconnect) = 0;
+                            bool reconnect, Id match_id) = 0;
 
   // 通过角色分片的受控入口提交或查询一笔资产操作。
   virtual AssetResult asset(const AssetRequest& request, bool item_use,

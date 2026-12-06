@@ -1,0 +1,29 @@
+// 定义正式连接上的公共业务请求和回执，各业务独立解释自己的参数与完成点。
+syntax = "proto3";
+package pop.business;
+
+import "community.proto";
+import "market.proto";
+import "season.proto";
+
+// 账号、角色和会话由 Gateway 从物理连接注入，不接受公网自报身份。
+message Request {
+  uint64 request_id = 1;  // 本次调用的关联号，业务幂等键由具体命令定义。
+  oneof command {
+    pop.community.Command community = 2;
+    pop.season.SeasonRequest season = 3;
+    pop.market.Command market = 4;
+  }
+}
+
+// DONE 表示取得业务结果，成交、授权安装和领取以各自的业务状态为准。
+message Reply {
+  enum Code { UNKNOWN = 0; DONE = 1; REJECTED = 2; BUSY = 3; }
+  uint64 request_id = 1;  // 主动分发频道消息时为零。
+  Code code = 2;
+  oneof result {
+    pop.community.Result community = 3;
+    pop.season.SeasonReply season = 4;
+    pop.market.Result market = 5;
+  }
+}

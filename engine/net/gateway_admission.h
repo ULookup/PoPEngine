@@ -27,6 +27,8 @@ struct GatewayPeer {
   std::mutex m_mutex;      // 保护身份、路由与同连接在途请求的状态。
   std::string m_identity;  // 后台生成的随机连接身份，跨进程调用保持稳定。
   Id m_account = 0;        // 票据消费成功后设置一次。
+  Id m_selected = 0;       // 当前连接已经由 Player 校验的角色身份。
+  Id m_epoch = 0;          // 已选角色或已激活 Avatar 的持久会话代次。
   bool m_pending = false;  // 此连接已经有一个会话流程正在排队或执行。
   bool m_revoked = false;  // 本网关已在另一物理连接安装更新代次。
   std::shared_ptr<GatewayAvatar> m_avatar;  // 当前已安装的角色路由。
@@ -56,6 +58,7 @@ class GatewayAdmission {
     Id m_request = 0;                   // 客户端请求标识。
     Id m_character = 0;                 // 本次选定角色。
     SpaceId m_space = 0;                // 请求的目标场景。
+    Id m_match = 0;                     // 匹配首次入场的原组局号。
     std::string m_ticket;               // 仅认证命令持有的短期票据。
     std::weak_ptr<GatewayPeer> m_peer;  // 原始连接生命周期。
     SendFrame m_reply;                  // 向原物理连接可靠回送。

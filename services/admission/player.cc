@@ -12,7 +12,8 @@
 namespace pop {
 
 bool ValidAdmission(const AdmissionRequest& request) {
-  return request.m_account && request.m_character && request.m_space &&
+  return !(request.m_reconnect && request.m_match) &&
+         request.m_account && request.m_character && request.m_space &&
          request.m_request && request.m_connection.size() == 32 &&
          request.m_connection.find_first_not_of("0123456789abcdef") ==
              std::string::npos;
@@ -34,11 +35,11 @@ YAML::Node PlayerStep(std::string_view op, const AdmissionRequest& request,
                       std::string_view reason = {}) {
   auto db = OpenSessionMysql("POP_PLAYER_MYSQL_");
   return YAML::Load(ExecuteWorldScalar(
-      *db, "CALL pop_player_entry(?,?,?,?,?,?,?,?)",
+      *db, "CALL pop_player_entry_v3(?,?,?,?,?,?,?,?,?)",
       {op, std::to_string(request.m_account),
        std::to_string(request.m_character), std::to_string(request.m_space),
        std::to_string(request.m_request), request.m_connection,
-       request.m_reconnect ? "1" : "0", reason}));
+       request.m_reconnect ? "1" : "0", reason, std::to_string(request.m_match)}));
 }
 
 // 对角色分片已受理的单个原请求运行到终态或可重试边界。各子步骤均幂等。
@@ -82,6 +83,41 @@ AdmissionOutcome Drive(const AdmissionRequest& request, Id epoch,
 
 }  // namespace
 
+Id SelectPlayer(const AdmissionRequest& request) {
+  if (!request.m_account || !request.m_character || !request.m_request ||
+      request.m_connection.size() != 32) {
+    return 0;
+  }
+  {
+    auto db = OpenSessionMysql("POP_AUTH_MYSQL_");
+    if (!AccountOwnsCharacter(*db, request.m_account, request.m_character)) {
+      return 0;
+    }
+  }
+  auto db = OpenSessionMysql("POP_PLAYER_MYSQL_");
+  return std::stoull(ExecuteWorldScalar(
+      *db, "CALL pop_select_character(?,?,?,?)",
+      {std::to_string(request.m_account), std::to_string(request.m_character),
+       std::to_string(request.m_request), request.m_connection}));
+}
+
+Id CurrentPlayerEpoch(const AdmissionRequest& request, Id epoch) {
+  auto db = OpenSessionMysql("POP_PLAYER_MYSQL_");
+  const auto current = ExecuteWorldScalar(
+      *db,
+      "SELECT IFNULL((SELECT p.session_epoch FROM player_character p WHERE "
+      "p.character_id=? AND p.account_id=? AND (EXISTS(SELECT 1 FROM "
+      "player_entry_request e WHERE e.character_id=p.character_id AND "
+      "e.session_epoch=p.session_epoch AND e.session_epoch=? AND "
+      "e.connection_id=? AND e.state='ACTIVE') OR EXISTS(SELECT 1 FROM "
+      "player_selected_binding s WHERE s.character_id=p.character_id AND "
+      "s.selected_epoch=? AND s.connection_id=?))),0)",
+      {std::to_string(request.m_character), std::to_string(request.m_account),
+       std::to_string(epoch), request.m_connection, std::to_string(epoch),
+       request.m_connection});
+  return std::stoull(current);
+}
+
 AdmissionOutcome EnterPlayer(const AdmissionRequest& request,
                              const AdmissionCall& reserve,
                              const AdmissionCall& attach,
@@ -103,6 +139,7 @@ AdmissionOutcome EnterPlayer(const AdmissionRequest& request,
       auto previous = request;
       previous.m_request = step["previous_request"].as<Id>();
       previous.m_space = step["previous_space"].as<Id>();
+      previous.m_match = step["previous_match"].as<Id>();
       previous.m_connection = step["previous_connection"].as<std::string>();
       previous.m_reconnect = step["previous_reconnect"].as<unsigned>() != 0;
       const auto prior = Drive(previous, step["epoch"].as<Id>(), reserve,

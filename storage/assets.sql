@@ -29,6 +29,13 @@ CREATE TABLE IF NOT EXISTS asset_balance (
   FOREIGN KEY(character_id) REFERENCES player_character(character_id)
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS asset_capacity_reservation (
+  trade CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  actor BIGINT UNSIGNED NOT NULL, kind ENUM('CURRENCY','ITEM') NOT NULL,
+  asset BIGINT UNSIGNED NOT NULL, amount BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY(trade,actor,kind,asset), KEY capacity_by_asset(actor,kind,asset)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS asset_operation (
   character_id BIGINT UNSIGNED NOT NULL, request_id BIGINT UNSIGNED NOT NULL,
   operation_type ENUM('BUY','USE') NOT NULL,
@@ -63,7 +70,22 @@ CREATE TABLE IF NOT EXISTS asset_delivery_pending (
 ) ENGINE=InnoDB;
 
 DELIMITER //
-CREATE PROCEDURE IF NOT EXISTS pop_asset_owner(IN acct BIGINT UNSIGNED,
+-- 汇总该角色本资产的市场占位。调用方已持有角色守卫，退款占位在扣除流水中登记。
+CREATE PROCEDURE IF NOT EXISTS pop_asset_capacity(IN who BIGINT UNSIGNED,IN k VARCHAR(12),
+    IN a BIGINT UNSIGNED,OUT held DECIMAL(65,0))
+READS SQL DATA SQL SECURITY INVOKER
+BEGIN
+  SELECT COALESCE(SUM(amount),0) INTO held FROM asset_capacity_reservation
+    WHERE actor=who AND kind=k AND asset=a;
+  IF k='ITEM' THEN
+    SELECT held+COALESCE(SUM(quantity),0) INTO held FROM asset_operation
+      WHERE character_id=who AND product_id=a AND use_state='DEDUCTED';
+  END IF;
+END//
+
+
+DROP PROCEDURE IF EXISTS pop_asset_owner//
+CREATE PROCEDURE pop_asset_owner(IN acct BIGINT UNSIGNED,
     IN who BIGINT UNSIGNED, IN sess BIGINT UNSIGNED, IN instance_key VARCHAR(96))
 SQL SECURITY INVOKER
 BEGIN
@@ -73,7 +95,8 @@ BEGIN
   DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
   START TRANSACTION;
   SELECT owner_instance_id INTO curr FROM player_owner_guard WHERE character_id=who FOR UPDATE;
-  SELECT (account_id=acct AND session_epoch=sess AND has_session) INTO ok
+  SELECT (account_id=acct AND session_epoch=sess AND (has_session OR EXISTS (
+    SELECT 1 FROM player_selected_binding WHERE character_id=who AND session_epoch=sess))) INTO ok
     FROM player_character WHERE character_id=who FOR SHARE;
   IF ok AND sess>0 AND LENGTH(instance_key)>0 AND curr IS NULL THEN
     INSERT INTO player_owner_guard(character_id,owner_instance_id,player_owner_epoch)
@@ -88,7 +111,8 @@ BEGIN
 END//
 
 -- 本过程管理事务。旧 owner、旧会话和命令冲突不会带来资产副作用。
-CREATE PROCEDURE IF NOT EXISTS pop_asset_operation(IN command_kind VARCHAR(12),
+DROP PROCEDURE IF EXISTS pop_asset_operation//
+CREATE PROCEDURE pop_asset_operation(IN command_kind VARCHAR(12),
     IN acct BIGINT UNSIGNED, IN who BIGINT UNSIGNED, IN sess BIGINT UNSIGNED,
     IN rid BIGINT UNSIGNED, IN product BIGINT UNSIGNED, IN amount BIGINT UNSIGNED,
     IN target_space BIGINT UNSIGNED, IN generation BIGINT UNSIGNED,
@@ -153,8 +177,7 @@ BEGIN
       SELECT quantity INTO items FROM asset_balance
         WHERE character_id=who AND asset_kind='ITEM' AND asset_id=item_key FOR UPDATE;
       IF command_kind='BUY' THEN
-        SELECT COALESCE(SUM(quantity),0) INTO holds FROM asset_operation WHERE character_id=who
-          AND product_id=item_key AND use_state='DEDUCTED';
+        CALL pop_asset_capacity(who,'ITEM',item_key,holds);
       END IF;
       IF command_kind='BUY' AND take_items+items+holds>18446744073709551615 THEN
         SET why='capacity_exceeded'; LEAVE change_assets;
@@ -219,7 +242,8 @@ BEGIN
 END//
 
 -- Tick 以外的 Player 资产执行器按实际持有的写权处理一个待投递事件。
-CREATE PROCEDURE IF NOT EXISTS pop_asset_apply_one(IN instance_key VARCHAR(96))
+DROP PROCEDURE IF EXISTS pop_asset_apply_one//
+CREATE PROCEDURE pop_asset_apply_one(IN instance_key VARCHAR(96))
 SQL SECURITY INVOKER
 BEGIN
   DECLARE eid VARCHAR(80); DECLARE who,epoch_value,version_value,ikey,amount BIGINT UNSIGNED;
@@ -274,9 +298,11 @@ BEGIN
         AND effect_kind=IF(kind='death_reward','REWARD','REFUND')) THEN
       SELECT quantity INTO before_value FROM asset_balance WHERE character_id=who
         AND asset_kind='ITEM' AND asset_id=ikey FOR UPDATE;
-      SELECT COALESCE(SUM(quantity),0) INTO holds FROM asset_operation
-        WHERE character_id=who AND product_id=ikey AND use_state='DEDUCTED'
-          AND operation_id<>stable_id;
+      -- 退款占位与余额同事务转换，其他资产域的容量校验只计算仍待兑现的占位。
+      IF kind='use_cancelled' THEN
+        UPDATE asset_operation SET use_state='REFUNDED' WHERE operation_id=stable_id;
+      END IF;
+      CALL pop_asset_capacity(who,'ITEM',ikey,holds);
       IF CAST(before_value AS DECIMAL(65,0))+amount+holds>18446744073709551615 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='item capacity exceeded';
       END IF;
@@ -285,9 +311,6 @@ BEGIN
         ON DUPLICATE KEY UPDATE quantity=after_value;
       INSERT INTO asset_ledger VALUES(stable_id,IF(kind='death_reward','REWARD','REFUND'),
         who,'ITEM',ikey,version_value,before_value,amount,after_value);
-      IF kind='use_cancelled' THEN
-        UPDATE asset_operation SET use_state='REFUNDED' WHERE operation_id=stable_id;
-      END IF;
       UPDATE player_owner_guard SET asset_version=version_value WHERE character_id=who;
       INSERT INTO asset_outbox(event_id,event_type,destination,character_id,operation_id,
           aggregate_version,payload) VALUES(CONCAT('posted:',stable_id),'asset_posted','AUDIT',

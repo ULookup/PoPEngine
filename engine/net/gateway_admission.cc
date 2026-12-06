@@ -107,6 +107,11 @@ void GatewayAdmission::submit(const wire::Envelope& frame,
     valid = bind.ParseFromString(frame.payload()) && bind.ticket().size() == 32;
     command.m_request = bind.request_id();
     command.m_ticket = std::move(*bind.mutable_ticket());
+  } else if (command.m_operation == wire::SELECT_CHARACTER) {
+    wire::SelectCharacter input;
+    valid = input.ParseFromString(frame.payload()) && input.character_id();
+    command.m_request = input.request_id();
+    command.m_character = input.character_id();
   } else {
     wire::EnterWorld enter;
     valid = enter.ParseFromString(frame.payload()) && enter.character_id() &&
@@ -114,6 +119,7 @@ void GatewayAdmission::submit(const wire::Envelope& frame,
     command.m_request = enter.request_id();
     command.m_character = enter.character_id();
     command.m_space = enter.space_id();
+    command.m_match = enter.match_id();
   }
   if (!reliable || !valid || !command.m_request) {
     Reply(command.m_reply, command.m_request, SessionStatus::Rejected);
@@ -129,7 +135,7 @@ void GatewayAdmission::submit(const wire::Envelope& frame,
   const bool valid_identity =
       bind ? peer->m_account == 0 : peer->m_account != 0;
   if (peer->m_revoked || !valid_identity ||
-      (peer->m_avatar && peer->m_avatar->m_character != command.m_character)) {
+      (peer->m_selected && peer->m_selected != command.m_character)) {
     Reply(command.m_reply, command.m_request, SessionStatus::Rejected);
     return;
   }
@@ -223,9 +229,29 @@ void GatewayAdmission::process(const Command& command) {
     identity = peer->m_identity;
   }
   peer.reset();
+  if (command.m_operation == wire::SELECT_CHARACTER) {
+    const auto [status, epoch] = m_service->select(account, command.m_character,
+                                                   command.m_request, identity);
+    if (auto active = command.m_peer.lock()) {
+      std::lock_guard lock(active->m_mutex);
+      wire::SessionResult result;
+      result.set_status(WireStatus(status));
+      result.set_request_id(command.m_request);
+      if (status == SessionStatus::Ready && epoch) {
+        active->m_selected = command.m_character;
+        active->m_epoch = epoch;
+        result.set_character_id(command.m_character);
+        result.set_session_epoch(epoch);
+      }
+      active->m_pending = false;
+      command.m_reply(
+          EncodeFrame(wire::SESSION_RESULT, result.SerializeAsString()), {});
+    }
+    return;
+  }
   const auto result = m_service->enter(
       account, command.m_request, command.m_character, command.m_space,
-      identity, command.m_operation == wire::RECONNECT);
+      identity, command.m_operation == wire::RECONNECT, command.m_match);
   auto status = result.m_status;
   if (status == SessionStatus::Ready) {
     const auto& route = result.m_route;
@@ -293,6 +319,8 @@ void GatewayAdmission::install(const Command& command,
         .m_link = std::move(link),
         .m_observer =
             std::make_shared<ObserverReplication>(route.m_target.m_binding)});
+    peer->m_selected = command.m_character;
+    peer->m_epoch = route.m_target.m_binding.m_sessionEpoch;
     peer->m_avatar = avatar;
     owner = peer;
     Reply(command.m_reply, command.m_request, SessionStatus::Ready,

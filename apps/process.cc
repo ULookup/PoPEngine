@@ -25,6 +25,9 @@
 #include "services/assets/delivery.h"
 #include "services/auth/auth_backend.h"
 #include "services/auth/auth_http.h"
+#include "services/market/market.h"
+#include "services/season/authority.h"
+#include "services/season/season.h"
 #endif
 #include "engine/core/config.h"
 #include "engine/core/log.h"
@@ -89,6 +92,15 @@ int RunProcess(Role role, int argc, char** argv) {
 
     SceneEconomyFactory economy;
 #ifdef POP_BUILD_SESSIONS
+    std::unique_ptr<MarketWorker> market;
+    std::unique_ptr<SeasonDelivery> season;
+    if (config.m_sessions && role == Role::GameWorker) {
+      market = StartMarketWorker(instance);
+      season = StartSeasonDelivery(true);
+    } else if (config.m_sessions && role == Role::Platform) {
+      market = StartMarketCoordinator();
+      season = StartSeasonDelivery(false);
+    }
     std::unique_ptr<AssetDelivery> asset_delivery;
     if (role == Role::GameWorker && config.m_sessions)
       asset_delivery = StartAssetDelivery(instance);
@@ -129,6 +141,10 @@ int RunProcess(Role role, int argc, char** argv) {
       const auto& settings = *config.m_sessions;
       switch (role) {
         case Role::Platform:
+          if (settings.m_seasonAuthority) {
+            session_listeners.push_back(StartSeasonAuthority(
+                *settings.m_seasonAuthority, network.m_limits));
+          }
           auth = std::make_shared<AuthBackend>();
           session_listeners.push_back(
               ListenAuth(settings, network.m_limits, auth));
@@ -191,6 +207,8 @@ int RunProcess(Role role, int argc, char** argv) {
       worker.reset();
     }
 #ifdef POP_BUILD_SESSIONS
+    season.reset();
+    market.reset();
     asset_delivery.reset();
 #endif
     for (auto it = assembly.m_services.rbegin();

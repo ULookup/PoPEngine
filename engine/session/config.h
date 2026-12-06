@@ -17,6 +17,8 @@ struct SessionEndpoint {
 // 当前进程实际启用的阶段六服务；角色无关的端点保持空置。
 struct SessionConfig {
   std::optional<SessionEndpoint> m_listen;        // Auth、Player 或 Control。
+  std::optional<SessionEndpoint>
+      m_seasonAuthority;  // Platform 接受游戏积分与发信命令。
   std::optional<SessionEndpoint> m_attachListen;  // Scene 仅接受 Player。
   std::optional<SessionEndpoint> m_auth;          // Gateway 消费票据。
   std::vector<SessionEndpoint> m_players;         // 固定的角色分片端点序列。

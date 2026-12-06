@@ -12,8 +12,10 @@
 #include "engine/net/grpc_tls.h"
 #include "engine/net/wire_frame.h"
 #include "engine/session/directory.h"
+#include "engine/session/public_services.h"
 #include "services/admission/admission.h"
 #include "services/auth/auth_backend.h"
+#include "services/community/control.h"
 #include "services/game_worker.h"
 #include "session_rpc.grpc.pb.h"
 
@@ -50,7 +52,8 @@ AdmissionRequest ReadEntry(const session::Entry& input) {
           .m_space = input.space(),
           .m_request = input.request(),
           .m_connection = input.connection(),
-          .m_reconnect = input.reconnect()};
+          .m_reconnect = input.reconnect(),
+          .m_match = input.match_id()};
 }
 
 // 重试与逐跳调用沿用首次受理的全部身份字段。
@@ -61,6 +64,7 @@ void WriteEntry(const AdmissionRequest& request, session::Entry* out) {
   out->set_request(request.m_request);
   out->set_connection(request.m_connection);
   out->set_reconnect(request.m_reconnect);
+  out->set_match_id(request.m_match);
 }
 
 // 从持久席位及场景回执中还原目标承载、会话代次和出生位姿。
@@ -150,12 +154,15 @@ class Listener final : public NetworkListener {
     quota.SetMaxThreads(
         static_cast<int>(std::max<std::size_t>(2, limits.m_maxConnections)));
     builder.SetResourceQuota(quota);
-    builder.SetMaxReceiveMessageSize(4096);
+    builder.SetMaxReceiveMessageSize(MAX_REALTIME_FRAME_BYTES + 512);
     builder.SetSyncServerOption(grpc::ServerBuilder::MIN_POLLERS, 1);
     builder.SetSyncServerOption(grpc::ServerBuilder::MAX_POLLERS, 4);
     builder.AddListeningPort(Address(local.m_endpoint),
                              ControlCredentials(local.m_tls));
     builder.RegisterService(&m_service);
+    if constexpr (requires { m_service.m_public; }) {
+      builder.RegisterService(&m_service.m_public);
+    }
     m_server = builder.BuildAndStart();
     if (!m_server) throw std::runtime_error("cannot start session RPC");
   }
@@ -174,8 +181,10 @@ class Listener final : public NetworkListener {
 class AuthService final : public session::Auth::Service {
  public:
   // 与 HTTPS 签发入口共用认证后端。
-  explicit AuthService(std::shared_ptr<AuthBackend> backend)
-      : m_backend(std::move(backend)) {}
+  AuthService(std::shared_ptr<AuthBackend> backend, NetLimits limits)
+      : m_public(limits), m_backend(std::move(backend)) {}
+
+  PublicPlatform m_public;  // 同一受控地址上的公共业务服务，各域有独立预算。
   // 将验证过长度的票据编码为与 HTTPS 签发一致的摘要键输入。
   grpc::Status Consume(grpc::ServerContext*, const session::Ticket* input,
                        session::Identity* out) override {
@@ -208,7 +217,9 @@ class AuthService final : public session::Auth::Service {
 class ControlService final : public session::Control::Service {
  public:
   // holder 为与同进程节点代理共享的 Control 实例 UUID。
-  explicit ControlService(std::string holder) : m_holder(std::move(holder)) {}
+  explicit ControlService(std::string holder)
+      : m_holder(std::move(holder)),
+        m_matchSeats(StartCommunityControl(m_holder, ReadControlCandidate)) {}
   // 申请或重读稳定席位。
   grpc::Status Reserve(grpc::ServerContext*, const session::Step* s,
                        session::Outcome* out) override {
@@ -246,7 +257,8 @@ class ControlService final : public session::Control::Service {
       return {grpc::StatusCode::UNAVAILABLE, "seat result unavailable"};
     }
   }
-  std::string m_holder;  // 本次 Control 进程的 UUID。
+  std::string m_holder;       // 本次 Control 进程的 UUID。
+  std::jthread m_matchSeats;  // 以本实例任期消费整组席位请求。
 };
 
 // Scene 在受信的 Player 专用入口检查进程、承载和绑定，等待 Tick 发布。
@@ -321,9 +333,27 @@ class PlayerService final : public session::Player::Service {
                 std::string instance, bool assets_enabled)
       : m_worker(worker),
         m_enter(PlayerEntryOperation(config, instance, assets_enabled)),
+        m_public(worker, instance, assets_enabled),
         m_instance(std::move(instance)),
         m_assetsEnabled(assets_enabled) {}
 
+  // 选角成功后只有角色会话，席位由后续首次入场建立。
+  grpc::Status Select(grpc::ServerContext* ctx, const session::Entry* in,
+                      session::Outcome* out) override {
+    return m_public.select(ctx, *in, *out);
+  }
+  // Gateway 在转发公共业务前核实连接仍持有本角色。
+  grpc::Status Authorize(grpc::ServerContext* ctx,
+                         const session::PublicCall* in,
+                         session::Outcome* out) override {
+    return m_public.authorize(ctx, *in, *out);
+  }
+  // Player 在角色分片完成邮件授权消费和资产入账。
+  grpc::Status Claim(grpc::ServerContext* ctx, const session::PublicCall* in,
+                     business::Reply* out) override {
+    session::Outcome outcome;
+    return m_public.authorize(ctx, *in, outcome, out);
+  }
   // 返回角色分片回投的结果；写操作超时后只能凭原请求号查询。
   grpc::Status Enter(grpc::ServerContext* context, const session::Entry* s,
                      session::Outcome* out) override {
@@ -415,6 +445,7 @@ class PlayerService final : public session::Player::Service {
  private:
   GameWorker& m_worker;  // 角色分片及其有界任务执行器。
   std::shared_ptr<const PlayerOperation> m_enter;  // 入场事务和跨服务步骤。
+  PublicPlayer m_public;   // 角色选择和公共业务身份校验。
   std::string m_instance;  // 本进程独立启动身份，用于角色写入隔离。
   bool m_assetsEnabled;    // 本 Player 是否显式装配资产后台。
 };
@@ -424,7 +455,8 @@ class GatewayClient final : public GatewaySessionService {
  public:
   // 同一角色在部署固定的目录中始终选中同一 Player 分片端点。
   explicit GatewayClient(const SessionConfig& config)
-      : m_auth(session::Auth::NewStub(Channel(*config.m_auth))) {
+      : m_auth(session::Auth::NewStub(Channel(*config.m_auth))),
+        m_platform(session::Platform::NewStub(Channel(*config.m_auth))) {
     for (const auto& remote : config.m_players) {
       m_players.push_back(session::Player::NewStub(Channel(remote)));
     }
@@ -444,16 +476,95 @@ class GatewayClient final : public GatewaySessionService {
                 : SessionStatus::Unknown,
             0};
   }
+  // 取得可信角色身份与会话代次，场景接入随后独立进行。
+  std::pair<SessionStatus, Id> select(Id account, Id character, Id request,
+                                      std::string_view connection) override {
+    session::Entry entry;
+    entry.set_character(character);
+    entry.set_account(account);
+    entry.set_request(request);
+    entry.set_connection(std::string(connection));
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
+    session::Outcome out;
+    if (!m_players[character % m_players.size()]
+             ->Select(&ctx, entry, &out)
+             .ok())
+      return {SessionStatus::Unknown, 0};
+    if (out.code() == session::Outcome::REJECTED)
+      return {SessionStatus::Rejected, 0};
+    if (out.code() == session::Outcome::RETRY) return {SessionStatus::Retry, 0};
+    if (out.code() == session::Outcome::READY && out.route().session_epoch())
+      return {SessionStatus::Ready, out.route().session_epoch()};
+    return {SessionStatus::Unknown, 0};
+  }
+
+  // Player 核对绑定，领取直接进入本角色的资产执行域，其余业务交给 Platform。
+  business::Reply publicCall(Id account, Id character, Id epoch,
+                             std::string_view connection,
+                             const business::Request& request) override {
+    session::PublicCall input;
+    auto* identity = input.mutable_identity();
+    identity->set_account(account);
+    identity->set_character(character);
+    identity->set_connection(std::string(connection));
+    input.set_session_epoch(epoch);
+    *input.mutable_request() = request;
+    grpc::ClientContext ctx;
+    const auto deadline = std::chrono::system_clock::now() + RPC_TIMEOUT;
+    ctx.set_deadline(deadline);
+    auto& player = m_players[character % m_players.size()];
+    business::Reply reply;
+    reply.set_request_id(request.request_id());
+    if (request.has_season() &&
+        request.season().command() == season::SeasonRequest::CLAIM_MAIL) {
+      business::Reply claimed;
+      if (player->Claim(&ctx, input, &claimed).ok() &&
+          claimed.request_id() == request.request_id())
+        return claimed;
+      return reply;
+    }
+    session::Outcome authorized;
+    if (!player->Authorize(&ctx, input, &authorized).ok()) return reply;
+    if (authorized.code() != session::Outcome::READY) {
+      if (authorized.code() == session::Outcome::REJECTED)
+        reply.set_code(business::Reply::REJECTED);
+      if (authorized.code() == session::Outcome::RETRY)
+        reply.set_code(business::Reply::BUSY);
+      return reply;
+    }
+    grpc::ClientContext service_ctx;
+    service_ctx.set_deadline(deadline);
+    business::Reply result;
+    if (m_platform->Public(&service_ctx, input, &result).ok() &&
+        result.request_id() == request.request_id())
+      return result;
+    return reply;
+  }
+
+  // 按原物理连接清理频道订阅，后继连接不能被迟到的清理影响。
+  void disconnectChat(Id character, std::string_view connection) override {
+    session::Entry input;
+    input.set_character(character);
+    input.set_connection(std::string(connection));
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
+    session::Outcome out;
+    m_platform->DisconnectChannel(&ctx, input, &out);
+  }
+
   // 绑定成功结果同时携带可信实体、承载代次和已核实的实际网络端点。
   EnterResult enter(Id account, Id request_id, Id character, SpaceId space,
-                    std::string_view connection, bool reconnect) override {
+                    std::string_view connection, bool reconnect,
+                    Id match_id) override {
     session::Entry entry;
     WriteEntry({.m_account = account,
                 .m_character = character,
                 .m_space = space,
                 .m_request = request_id,
                 .m_connection = std::string(connection),
-                .m_reconnect = reconnect},
+                .m_reconnect = reconnect,
+                .m_match = match_id},
                &entry);
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
@@ -544,6 +655,8 @@ class GatewayClient final : public GatewaySessionService {
 
  private:
   std::unique_ptr<session::Auth::Stub> m_auth;  // 登录票据消费。
+  std::unique_ptr<session::Platform::Stub>
+      m_platform;  // 认证网关专用的公共服务端口。
   std::vector<std::unique_ptr<session::Player::Stub>>
       m_players;  // 按角色分片。
 };
@@ -557,7 +670,7 @@ std::unique_ptr<NetworkListener> ListenAuth(const SessionConfig& config,
                                             NetLimits limits,
                                             std::shared_ptr<AuthBackend> auth) {
   return std::make_unique<Listener<AuthService>>(*config.m_listen, limits,
-                                                 std::move(auth));
+                                                 std::move(auth), limits);
 }
 std::unique_ptr<NetworkListener> ListenAdmissionControl(
     const SessionConfig& config, NetLimits limits, std::string holder) {

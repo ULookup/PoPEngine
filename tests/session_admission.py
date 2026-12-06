@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 from cluster_handoff import Service, endpoint
@@ -108,9 +109,12 @@ class Client:
         return result
 
 
-def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None):
+def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domain=None):
     """在 Player 和权威 Scene 分属不同进程时沿目录解析真实归属。"""
-    issue_certificates(root, ["worker", "gateway", "localhost", "coordinator", "platform"])
+    identities = ["worker", "gateway", "localhost", "coordinator", "platform"]
+    if domain == "Season":
+        identities.append("season-game")
+    issue_certificates(root, identities)
     os.environ.update(POP_CLUSTER_STORE=str(build / "cluster_store"),
                       POP_CLUSTER_WORKER=str(build / "cluster_worker"),
                       POP_CLUSTER_CA=str(root / "ca.crt"),
@@ -118,8 +122,12 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None):
                       POP_CLUSTER_KEY=str(root / "coordinator.key"),
                       POP_CLUSTER_SERVER_NAME="worker")
     sql(f"INSERT INTO phase6_auth.account VALUES (11,'{PASSWORD_HASH}'),(12,'{PASSWORD_HASH}');"
-        "INSERT INTO phase6_auth.account_character(account_id,character_id) VALUES(11,501),(12,502),(11,503);"
-        "INSERT INTO phase6_player.player_character(character_id,account_id) VALUES(501,11),(502,12),(503,11);")
+        "INSERT INTO phase6_auth.account_character(account_id,character_id) VALUES(11,501),(12,502),(11,503);")
+    if domain == "Market":
+        sql("INSERT INTO phase6_player.player_character(character_id,account_id) VALUES(502,12);"
+            "INSERT INTO market_player_1.player_character(character_id,account_id) VALUES(501,11),(503,11);")
+    else:
+        sql("INSERT INTO phase6_player.player_character(character_id,account_id) VALUES(501,11),(502,12),(503,11);")
 
     def config(name, body):
         path = root / (name + ".yaml")
@@ -130,12 +138,16 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None):
         return dict(**address, tls=tls_files(root, role, peer))
 
     auth, platform_http, control, player = (endpoint() for _ in range(4))
-    scene, attach, admin = (endpoint() for _ in range(3))
+    scene, attach, admin, scene_player = (endpoint() for _ in range(4))
     protocol = Protocol(compiler)
     with ExitStack() as stack:
+        platform_sessions = dict(listen=rpc(auth, "platform", "gateway"))
+        if domain == "Season":
+            season_admin = endpoint()
+            platform_sessions["season_authority"] = rpc(season_admin, "platform", "season-game")
         platform_config = config("platform", dict(role="platform", log_entries=128,
             network=dict(http=platform_http, limits=dict(max_connections=1, queue_entries=8,
-                queue_bytes=32768, timeout_ms=4000)), sessions=dict(listen=rpc(auth, "platform", "gateway"))))
+                queue_bytes=32768, timeout_ms=4000)), sessions=platform_sessions))
         stack.enter_context(running_role(build / "platform", platform_config))
         https = endpoint()["port"]
         template = (ROOT / "tests/fixtures/network/platform.conf.in").read_text()
@@ -179,7 +191,7 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None):
         world = worker_config([dict(space_id=SPACE, scene_shard=0, scene=map_config)])
         world.update(network=dict(scene=scene, tls=tls_files(root, "worker", "gateway")),
                      cluster=dict(rpc=admin, tls=tls_files(root, "worker", "coordinator"), artifact="phase6"),
-                     sessions=worker_sessions(endpoint(), attach))
+                     sessions=worker_sessions(scene_player, attach))
         worker = Service(stack, sys.executable, "-B", ROOT/"tools/worker_node.py",
                          "--worker", build/"game_worker", "--config", config("scene", world),
                          "--artifact", "phase6", "--endpoint", f"127.0.0.1:{admin['port']}",
@@ -189,7 +201,15 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None):
         shard = worker_config([])
         shard.update(network=dict(scene=endpoint(), tls=tls_files(root, "worker", "gateway")),
                      sessions=worker_sessions(player, endpoint()))
-        stack.enter_context(running_role(build/"game_worker", config("player", shard)))
+        player_config = config("player", shard)
+        if domain == "Market":
+            # 首个 GameWorker 同时承载场景和偶数角色，另一个实际 Player 独占奇数角色库。
+            players = [scene_player, player]
+            with patch.dict(os.environ, POP_ASSET_PLAYER_SHARD="1", POP_PLAYER_MYSQL_DATABASE="market_player_1"):
+                stack.enter_context(running_role(build / "game_worker", player_config))
+        else:
+            players = [player]
+            stack.enter_context(running_role(build / "game_worker", player_config))
         ctl = [sys.executable, "-B", ROOT/"tools/space_manager.py", "--socket", root/"control.sock"]
         ctl_config = config("control", dict(role="control", log_entries=128,
             network=dict(rpc=endpoint(), tls=tls_files(root, "coordinator", "worker")),
@@ -208,7 +228,7 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None):
                             tls=tls_files(root, "gateway", "worker"))
             gateway = config("gateway-" + str(index), dict(role="gateway", log_entries=128,
                 network=settings, sessions=dict(auth=rpc(auth, "gateway", "platform"),
-                                                players=[rpc(player, "gateway", "worker")])))
+                                                players=[rpc(address, "gateway", "worker") for address in players])))
             stack.enter_context(running_role(build/"gateway", gateway))
             ports.append(ingress["port"])
 
@@ -223,6 +243,27 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None):
                 require(status in ("SESSION_READY", "SESSION_REJECTED"), f"uncertain bind {status}")
                 return status == "SESSION_READY"
 
+        if domain == "Community":
+            from community_client import check_community
+            from public_client import check_selection
+
+            check_selection(tcp_client, ports, issue)
+
+            @contextmanager
+            def quic_client(port):
+                with quic_session(build / "quic_driver", port, root / "ca.crt") as stream:
+                    yield Client(protocol, stream, quic=True)
+
+            check_community(tcp_client, ports, issue, sql, quic_client)
+            return
+        if domain == "Season":
+            from season_client import check_season
+            check_season(tcp_client, ports, issue, sql, redis, root, build, season_admin["port"])
+            return
+        if domain == "Market":
+            from market_client import check_market
+            check_market(tcp_client, ports, issue, sql)
+            return
         if broker_outage:
             check_assets(root, ports, tcp_client, issue, sql, broker_outage)
             return
@@ -307,7 +348,27 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         with session_dependencies(build, root) as (sql, redis):
-            if sys.argv[4:] == ["--assets"]:
+            domain = sys.argv[4] if len(sys.argv) > 4 else None
+            os.environ["POP_TEST_BUSINESS_CODEC"] = str(build / "business_codec")
+            if domain == "Community":
+                os.environ["POP_COMMUNITY_MATCH"] = "1"
+                sql("SOURCE storage/community.sql\n")
+                exercise(root, build, compiler, nginx, sql, redis, domain=domain)
+            elif domain in ("Season", "Market"):
+                with asset_dependencies(sql):
+                    if domain == "Season":
+                        os.environ["POP_SEASON_AMQP_URI"] = os.environ["POP_ASSET_AMQP_URI"]
+                    else:
+                        os.environ.update(POP_MARKET_ENABLED="1", POP_ASSET_PLAYER_SHARDS="2",
+                                          POP_ASSET_PLAYER_SHARD="0")
+                        sql("CREATE DATABASE market_player_1; GRANT ALL ON market_player_1.* TO 'pop'@'%';"
+                            "USE market_player_1;\nSOURCE storage/player.sql\nSOURCE storage/assets.sql\n"
+                            "SOURCE storage/market_player.sql\n")
+                    schema = domain.lower()
+                    sql(f"SOURCE storage/{schema}.sql\nUSE phase6_player;\n"
+                        f"SOURCE storage/{schema}_player.sql\n")
+                    exercise(root, build, compiler, nginx, sql, redis, domain=domain)
+            elif domain == "--assets":
                 with asset_dependencies(sql) as outage:
                     exercise(root, build, compiler, nginx, sql, redis, outage)
             else:

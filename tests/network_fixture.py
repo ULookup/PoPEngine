@@ -31,7 +31,7 @@ class QuicSession:
         self.process = process
 
     def send(self, channel, frame):
-        """把一个完整信封交给指定通道，S 代表可靠流，D 代表数据报。"""
+        """把一个完整信封交给指定通道，S 为主可靠流，C 为聊天流，D 为数据报。"""
         self.process.stdin.write(channel + framed(frame))
         self.process.stdin.flush()
 
@@ -43,7 +43,7 @@ class QuicSession:
         if len(header) != 5:
             raise RuntimeError(f"QUIC 驱动提前退出 {self.process.stderr.read()!r}")
         size, = struct.unpack("!I", header[1:])
-        if not 0 < size <= 65536 or header[:1] not in (b"D", b"S"):
+        if not 0 < size <= 65536 or header[:1] not in (b"D", b"S", b"C"):
             raise RuntimeError(f"QUIC 驱动返回错误长度或通道 {header!r}")
         data = self.process.stdout.read(size)
         if len(data) != size:

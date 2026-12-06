@@ -31,13 +31,13 @@ AdmissionOutcome SeatStep(std::string_view op, const std::string& holder,
         {holder, candidate});
     if (term == "0") return {AdmissionCode::Retry, "control_fenced"};
     const auto value = YAML::Load(ExecuteWorldScalar(
-        *db, "CALL pop_world_admission(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        *db, "CALL pop_world_admission_v2(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         {op, holder, std::to_string(request.m_account),
          std::to_string(request.m_character), std::to_string(request.m_space),
          std::to_string(request.m_request), request.m_connection,
          std::to_string(route.m_binding.m_sessionEpoch), route.m_instance,
          std::to_string(route.m_ownerEpoch), std::to_string(route.m_tick),
-         candidate, term}));
+         candidate, term, std::to_string(request.m_match)}));
     auto result = ReadAdmissionResult(value);
     if (result.m_code == AdmissionCode::Ready) {
       result.m_route = route;

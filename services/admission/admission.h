@@ -19,6 +19,7 @@ struct AdmissionRequest {
   Id m_request;              // 本角色范围的稳定请求号。
   std::string m_connection;  // Gateway 生成的 32 位小写十六进制连接身份。
   bool m_reconnect;          // 新连接是否申请接替此角色的现有会话。
+  Id m_match = 0;            // 首次匹配入场对应组局号，普通入场与重连为零。
 };
 
 // 世界协调器在事务中读取的实际归属和为该角色预留的位姿。
@@ -53,6 +54,12 @@ using AdmissionCall = std::function<AdmissionOutcome(const AdmissionRequest&,
 // 固定于 Player 监听器的业务操作，后台线程借此运行数据库与跨进程步骤。
 using PlayerOperation =
     std::function<AdmissionOutcome(const AdmissionRequest&)>;
+
+// 独立选角，核验账号目录后提交新的会话代次。返回零表示确定拒绝。
+Id SelectPlayer(const AdmissionRequest& request);
+
+// 在角色主写库核对连接与选角或入场代次，返回当前持久会话代次，失效时为零。
+Id CurrentPlayerEpoch(const AdmissionRequest& request, Id epoch);
 
 // 在角色分片验证归属、串行分配代次，再预约席位并在所属 Scene 安装绑定。
 // finish 和 cancel 均核对同一预约；结果未知时保留请求以便按原号继续。

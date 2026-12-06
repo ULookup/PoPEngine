@@ -18,6 +18,8 @@
 
 阶段 9 接通购买、角色资产查询、持久死亡奖励和消耗品的生效或补偿。游戏项目提供商品与规则数据。[安装与结算完成点](docs/Phase9.md)
 
+阶段 10 提供首次匹配入场、在线频道、社交关系、赛季排行、邮件附件与跨分片市场。无界面协议驱动可经正式 Gateway 选角并执行公共业务。[部署、调用与验收入口](docs/Phase10.md)
+
 ## 数据表
 
 世界分片的集群控制使用四张守卫、交接和发布表。[control_guard](storage/tables/control_guard.sql) · [space_guard](storage/tables/space_guard.sql) · [space_transfer](storage/tables/space_transfer.sql) · [space_release](storage/tables/space_release.sql)

@@ -13,8 +13,8 @@ add_custom_command(
           "--grpc_out=${CMAKE_CURRENT_BINARY_DIR}" "--plugin=protoc-gen-grpc=${session_plugin}"
           "${session_proto}"
   DEPENDS "${session_proto}" "${realtime_proto}" pop_protoc VERBATIM)
-add_library(pop_sessions economy.cc endpoints.cc directory.cc session_rpc.pb.cc session_rpc.grpc.pb.cc)
+add_library(pop_sessions public_services.cc economy.cc endpoints.cc directory.cc session_rpc.pb.cc session_rpc.grpc.pb.cc)
 target_include_directories(pop_sessions PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}" "${PROJECT_BINARY_DIR}")
-target_link_libraries(pop_sessions PRIVATE pop_admission pop_auth_backend pop_assets pop_net
+target_link_libraries(pop_sessions PRIVATE pop_admission pop_auth_backend pop_assets pop_net pop_community pop_market pop_season pop_business_proto
   pop_cluster_guard pop_control_endpoints etcd-cpp-api cpprestsdk::cpprest ${control_grpc} pop_protobuf)
 target_compile_options(pop_sessions PRIVATE -Wall -Wextra -Wpedantic)

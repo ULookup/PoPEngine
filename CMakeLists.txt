@@ -37,6 +37,19 @@ add_custom_command(
   DEPENDS "${realtime_proto}" pop_protoc
   VERBATIM)
 
+set(business_sources)
+foreach(schema IN ITEMS community season market business)
+  set(input "${PROJECT_SOURCE_DIR}/proto/${schema}.proto")
+  add_custom_command(OUTPUT "${schema}.pb.cc" "${schema}.pb.h"
+    COMMAND pop_protoc "-I${PROJECT_SOURCE_DIR}/proto"
+            "--cpp_out=${PROJECT_BINARY_DIR}" "${input}"
+    DEPENDS "${input}" pop_protoc VERBATIM)
+  list(APPEND business_sources "${schema}.pb.cc")
+endforeach()
+add_library(pop_business_proto ${business_sources})
+target_include_directories(pop_business_proto PUBLIC "${PROJECT_BINARY_DIR}")
+target_link_libraries(pop_business_proto PUBLIC pop_protobuf)
+
 add_subdirectory(engine/spatial)
 add_subdirectory(services/auth)
 
@@ -68,6 +81,8 @@ add_library(pop_net
   engine/net/stream_replication.cc
   engine/net/observer_replication.cc
   engine/net/state_channel.cc
+  engine/net/business_queue.cc
+  engine/net/gateway_business.cc
   engine/net/gateway_assets.cc
   engine/net/gateway_admission.cc
   engine/net/gateway_worker_link.cc
@@ -75,7 +90,7 @@ add_library(pop_net
   "${CMAKE_CURRENT_BINARY_DIR}/realtime.pb.cc")
 target_include_directories(pop_net PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(pop_net PUBLIC pop_runtime PRIVATE Boost::headers
-  OpenSSL::SSL OpenSSL::Crypto MsQuic::MsQuic pop_protobuf)
+  OpenSSL::SSL OpenSSL::Crypto MsQuic::MsQuic pop_protobuf pop_business_proto)
 target_compile_options(pop_net PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pop_apps apps/process.cc)
@@ -93,9 +108,12 @@ if(POP_BUILD_SESSIONS)
   target_link_libraries(pop_control_endpoints PRIVATE pop_auth_backend)
   add_subdirectory(services/admission)
   add_subdirectory(services/assets)
+  add_subdirectory(services/community)
+  add_subdirectory(services/market)
+  add_subdirectory(services/season)
   add_subdirectory(engine/session)
   target_compile_definitions(pop_apps PRIVATE POP_BUILD_SESSIONS)
-  target_link_libraries(pop_apps PRIVATE pop_sessions pop_auth_backend)
+  target_link_libraries(pop_apps PRIVATE pop_sessions pop_auth_backend pop_market pop_season)
 endif()
 
 foreach(role IN ITEMS gateway game_worker platform control)
@@ -141,6 +159,14 @@ if(BUILD_TESTING)
   set_tests_properties(SceneReplication PROPERTIES TIMEOUT 45)
   include(tests/scene.cmake)
   if(POP_BUILD_SESSIONS)
+    add_executable(business_codec tests/business_codec.cc)
+    target_link_libraries(business_codec PRIVATE pop_business_proto)
+    foreach(domain IN ITEMS Community Season Market)
+      add_test(NAME Session${domain} COMMAND Python3::Interpreter -B
+        "${PROJECT_SOURCE_DIR}/tests/session_admission.py"
+        $<TARGET_FILE_DIR:game_worker> $<TARGET_FILE:pop_protoc> "${POP_NGINX_EXECUTABLE}" ${domain})
+      set_tests_properties(Session${domain} PROPERTIES TIMEOUT 240)
+    endforeach()
     add_test(NAME SessionAdmission COMMAND Python3::Interpreter -B
       "${PROJECT_SOURCE_DIR}/tests/session_admission.py"
       $<TARGET_FILE_DIR:game_worker> $<TARGET_FILE:pop_protoc> "${POP_NGINX_EXECUTABLE}")

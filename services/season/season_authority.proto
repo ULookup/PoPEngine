@@ -1,0 +1,59 @@
+// 可信游戏服务以独立 mTLS 身份登记赛季规则、持久积分与邮件，不由 Gateway 转发。
+syntax = "proto3";
+package pop.season.internal;
+
+service SeasonAuthority {
+  rpc Apply(GameCommand) returns (GameResult);
+}
+
+// 开赛时声明名次对应的奖励；未声明的名次没有奖励。
+message Prize {
+  uint64 rank = 1;
+  string kind = 2;    // ITEM 或 CURRENCY。
+  uint64 asset = 3;   // 游戏资源标识。
+  uint64 quantity = 4;
+  string body = 5;    // 收件人看到的邮件正文。
+  uint64 expires = 6; // UTC Unix 秒。
+}
+message Open {
+  repeated uint64 sources = 1;
+  repeated Prize prizes = 2;
+}
+message Score {
+  uint64 source = 1;
+  uint64 sequence = 2;    // 来源本季已提交记录的连续序号，从一开始。
+  uint64 character = 3;
+  sint64 delta = 4;
+}
+message Cutoff {
+  uint64 source = 1;
+  uint64 last_sequence = 2; // 空来源为零。
+}
+message Close {}
+message CreateMail {
+  string grant_id = 1; // 游戏在首次提交前固定的 32 位小写十六进制标识。
+  uint64 character = 2;
+  string body = 3;
+  string kind = 4;
+  uint64 asset = 5;
+  uint64 quantity = 6;
+  uint64 expires = 7;
+}
+message Revoke { string grant_id = 1; }
+
+message GameCommand {
+  uint64 period_id = 1;
+  oneof command {
+    Open open = 2;
+    Score score = 3;
+    Cutoff cutoff = 4;
+    Close close = 5;
+    CreateMail create_mail = 6;
+    Revoke revoke = 7;
+  }
+}
+message GameResult {
+  // ok 表示命令持久完成；CLOSING 或 SEALED 给出原封榜流程的进度。
+  // rejected 为确定拒绝，unknown 时沿用原参数和幂等身份重试。
+  string status = 1;
+}

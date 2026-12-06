@@ -1,0 +1,47 @@
+// 暴露排行榜读视图、个人邮件查询与附件领取。写入积分和发布奖励由可信业务调用。
+syntax = "proto3";
+package pop.season;
+
+// 角色只可查看自己的邮件，角色身份由网关从当前选角会话提供。
+message SeasonRequest {
+  enum Command {
+    UNSPECIFIED = 0;
+    QUERY_RANK = 1;
+    LIST_MAIL = 2;
+    QUERY_GRANT = 3;
+    CLAIM_MAIL = 4;
+    QUERY_SETTLEMENT = 5;
+  }
+  Command command = 1;
+  uint64 period_id = 2;   // 游戏定义的赛季。
+  string grant_id = 3;    // 邮件列表返回的稳定附件标识。
+  uint64 request_id = 4;  // 领取操作首次发送前保存，同角色内唯一。
+  uint64 offset = 5;      // 排行分页的已读行数；邮件列表使用下一页游标。
+}
+
+// 排名、奖励批次与邮件状态均来自已提交的权威事实。
+message SeasonReply {
+  string status = 1;  // ok、pending、claimed、revoked、expired、missing、conflict、stale 或 rejected。
+  repeated RankEntry ranks = 2;
+  repeated MailEntry mail = 3;
+  string period_state = 4;  // OPEN、CLOSING 或 SEALED。
+  string operation_id = 5;  // 已经成功领取的原资产操作标识。
+  uint64 balance_after = 6; // 本次领取后即时的该项余额，可用于核对幂等重试。
+  uint64 next_offset = 7;   // 非零表示可以继续翻页。
+  string reward_id = 8;    // 封榜时为该角色持久生成的奖励授权号。
+  string reward_state = 9; // 封榜前为 waiting，封榜后为 none、planned 或邮件状态。
+}
+message RankEntry {
+  uint64 rank = 1;
+  uint64 character_id = 2;
+  sint64 score = 3;
+}
+message MailEntry {
+  string grant_id = 1;
+  string body = 2;
+  string state = 3;       // pending、ready、claimed、revoked。
+  string asset_kind = 4;  // ITEM 或 CURRENCY。
+  uint64 asset_id = 5;
+  uint64 quantity = 6;
+  uint64 expires_at = 7;  // UTC Unix 秒。
+}

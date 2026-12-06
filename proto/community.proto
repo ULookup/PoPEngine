@@ -1,0 +1,70 @@
+// 公共业务连接在选角后提交社交、在线频道与首次匹配请求。身份由可信会话注入。
+syntax = "proto3";
+package pop.community;
+
+// 修改持久关系与匹配状态使用稳定请求号，队伍和公会复用同一成员权限模型。
+enum Kind {
+  INVALID = 0;
+  ADD_FRIEND = 1;
+  REMOVE_FRIEND = 2;
+  BLOCK = 3;
+  UNBLOCK = 4;
+  QUERY_RELATION = 5;
+  CREATE_GROUP = 6;
+  INVITE_MEMBER = 7;
+  JOIN_GROUP = 8;
+  LEAVE_GROUP = 9;
+  QUERY_GROUP = 10;
+  JOIN_CHANNEL = 11;
+  LEAVE_CHANNEL = 12;
+  SEND_MESSAGE = 13;
+  RECEIVE_MESSAGES = 14;
+  ENQUEUE = 15;
+  ACCEPT_MATCH = 16;
+  CANCEL_MATCH = 17;
+  QUERY_MATCH = 18;
+}
+
+// 任一角色可以分别加入一个队伍和一个公会。人数及匹配条件由游戏配置。
+enum GroupKind { GROUP_UNSPECIFIED = 0; PARTY = 1; GUILD = 2; }
+
+// request_id 在发起修改的角色范围内唯一。查询用 ticket_id 或稳定对象标识。
+message Command {
+  Kind kind = 1;
+  uint64 request_id = 2;
+  uint64 target_id = 3;       // 好友、黑名单或邀请的目标角色。
+  GroupKind group_kind = 4;   // 创建组时指定。
+  uint64 group_id = 5;        // 已创建的队伍或公会，同时标识其在线频道。
+  uint64 queue_id = 6;        // 游戏登记的匹配队列。
+  uint64 ticket_id = 7;       // QUERY_MATCH 填零读取本人最近一次申请。
+  string text = 8;            // 聊天内容，UTF-8 字节预算由服务检查。
+  uint64 ack_message = 9;     // 该连接已安装的本频道消息序号。
+}
+
+// 明确拒绝、可重试和提交结果未知具有不同含义。
+enum Status { UNKNOWN = 0; OK = 1; REJECTED = 2; BUSY = 3; CONFLICT = 4; }
+
+// 一个组内按持久生成的单调序号去重；仅向已加入的在线成员发送。
+message Message {
+  uint64 message_id = 1;
+  uint64 sender = 2;
+  string text = 3;
+}
+
+// state 给出关系或匹配状态，matched Space 只在全组已预留席位后可用于入场。
+message Result {
+  Status status = 1;
+  string reason = 2;
+  string state = 3;
+  uint64 group_id = 4;
+  uint64 leader = 5;
+  uint64 members = 6;
+  uint64 ticket_id = 7;
+  uint64 match_id = 8;
+  uint64 space_id = 9;
+  uint64 message_id = 10;
+  uint64 recipients = 11;     // 受理发送时具有权限的活跃订阅数。
+  repeated Message messages = 12;
+  uint64 request_id = 13;
+  repeated uint64 invited_groups = 14;  // QUERY_GROUP 以零组号查询本人待处理邀请。
+}

@@ -35,14 +35,33 @@ CREATE TABLE IF NOT EXISTS admission_seat (
   INDEX(space_id,state)
 ) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin;
 
+-- Match 在组员均接受时一次预留整组容量。Control 在普通准入事务中将预约转换为实际席位。
+-- 不同目标 Space 的普通入场和整队预约也须对同一角色串行，即使该角色尚无席位行。
+CREATE TABLE IF NOT EXISTS admission_character_guard (
+  character_id BIGINT UNSIGNED PRIMARY KEY
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS admission_match_seat (
+  match_id BIGINT UNSIGNED NOT NULL,
+  character_id BIGINT UNSIGNED NOT NULL,
+  space_id BIGINT UNSIGNED NOT NULL,
+  state ENUM('HELD','CLAIMED','ENTERED','RELEASED') NOT NULL,
+  held_character BIGINT UNSIGNED GENERATED ALWAYS AS
+    (IF(state='HELD',character_id,NULL)) STORED,
+  PRIMARY KEY(match_id,character_id),
+  UNIQUE(held_character),
+  INDEX(space_id,state),
+  INDEX(character_id,state)
+) ENGINE=InnoDB;
+
 DELIMITER //
-CREATE PROCEDURE IF NOT EXISTS pop_world_admission(
+CREATE PROCEDURE IF NOT EXISTS pop_world_admission_v2(
   IN op VARCHAR(12), IN caller VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin,
   IN acct BIGINT UNSIGNED, IN who BIGINT UNSIGNED, IN target BIGINT UNSIGNED,
   IN rid BIGINT UNSIGNED, IN conn CHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
   IN epoch_value BIGINT UNSIGNED, IN asked_instance VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin,
   IN asked_owner BIGINT UNSIGNED, IN ack_tick BIGINT UNSIGNED,
-  IN candidate BIGINT UNSIGNED, IN expected_term BIGINT UNSIGNED)
+  IN candidate BIGINT UNSIGNED, IN expected_term BIGINT UNSIGNED, IN asked_match BIGINT UNSIGNED)
 SQL SECURITY INVOKER
 proc: BEGIN
   DECLARE holder, current_worker, last_id, pending_id, saved_worker
@@ -54,6 +73,7 @@ proc: BEGIN
   DECLARE previous_state VARCHAR(12);
   DECLARE previous_reason VARCHAR(96);
   DECLARE occupied, needs_grant, route_ready BOOLEAN;
+  DECLARE held_space, held_match BIGINT UNSIGNED;
   DECLARE x,y,z FLOAT;
   DECLARE result_code VARCHAR(12) DEFAULT 'ready';
   DECLARE result_reason VARCHAR(96) DEFAULT '';
@@ -69,6 +89,8 @@ proc: BEGIN
       WHERE space_id=target FOR UPDATE;
     SELECT seat_limit,spawn_x,spawn_y,spawn_z,require_grant INTO capacity,x,y,z,needs_grant
       FROM admission_space WHERE space_id=target FOR SHARE;
+    INSERT INTO admission_character_guard VALUES(who)
+      ON DUPLICATE KEY UPDATE character_id=who;
     SELECT space_id,session_epoch,request_id,account_id,connection_id,state,has_avatar,
            worker_instance_id,owner_epoch,published_tick,reason INTO previous_space,previous_epoch,
            previous_id,previous_account,previous_conn,previous_state,occupied,
@@ -114,13 +136,21 @@ proc: BEGIN
             FROM admission_seat WHERE character_id=who;
         ELSEIF capacity IS NULL THEN
           SET result_code='rejected',result_reason='space_not_admitted';
-        ELSEIF needs_grant AND NOT EXISTS(SELECT 1 FROM admission_grant
-          WHERE space_id=target AND character_id=who FOR SHARE) THEN
-          SET result_code='rejected',result_reason='space_grant_required';
-        ELSEIF
-           (SELECT COUNT(*) FROM admission_seat WHERE space_id=target
-            AND (has_avatar OR state='RESERVED'))>=capacity THEN
-          SET result_code='rejected',result_reason='space_full';
+        ELSE
+          SELECT space_id,match_id INTO held_space,held_match FROM admission_match_seat
+            WHERE held_character=who FOR UPDATE;
+          IF IFNULL(held_match,0)<>asked_match THEN
+            SET result_code='rejected',result_reason='match_reservation_mismatch';
+          ELSEIF held_space IS NOT NULL AND held_space<>target THEN
+            SET result_code='rejected',result_reason='match_reserved_elsewhere';
+          ELSEIF needs_grant AND NOT EXISTS(
+              SELECT 1 FROM admission_grant WHERE space_id=target AND character_id=who FOR SHARE) THEN
+            SET result_code='rejected',result_reason='space_grant_required';
+          ELSEIF held_space IS NULL AND
+              (SELECT COUNT(*) FROM admission_seat WHERE space_id=target AND (has_avatar OR state='RESERVED'))
+              +(SELECT COUNT(*) FROM admission_match_seat WHERE space_id=target AND state='HELD')>=capacity THEN
+            SET result_code='rejected',result_reason='space_full';
+          END IF;
         END IF;
         IF result_code='ready' AND NOT route_ready THEN
           SET result_code='retry',result_reason='space_unavailable'; LEAVE work;
@@ -135,6 +165,9 @@ proc: BEGIN
             state=IF(result_code='ready','RESERVED','CANCELLED'),reason=result_reason,
             worker_instance_id=IFNULL(current_worker,''),owner_epoch=IFNULL(current_epoch,0),
             spawn_x=IFNULL(x,0),spawn_y=IFNULL(y,0),spawn_z=IFNULL(z,0),published_tick=0;
+        IF held_space=target AND result_code='ready' THEN
+          UPDATE admission_match_seat SET state='CLAIMED' WHERE held_character=who;
+        END IF;
       END IF;
     ELSE
       IF NOT route_ready THEN
@@ -154,6 +187,8 @@ proc: BEGIN
         END IF;
         -- 重连被拒绝时保留原 Avatar 的席位，首次入场拒绝后归还容量。
         UPDATE admission_seat SET state='CANCELLED',reason='reservation_cancelled' WHERE character_id=who;
+        UPDATE admission_match_seat SET state='RELEASED'
+          WHERE character_id=who AND space_id=target AND state='CLAIMED';
       ELSEIF op='finish' AND ack_tick>0 THEN
         IF previous_state='CANCELLED' THEN
           SET result_code='rejected',result_reason=previous_reason; LEAVE work;
@@ -161,6 +196,8 @@ proc: BEGIN
         IF confirmed_tick=0 THEN SET confirmed_tick=ack_tick; END IF;
         UPDATE admission_seat SET state='ACTIVE',has_avatar=TRUE,published_tick=confirmed_tick
           WHERE character_id=who;
+        UPDATE admission_match_seat SET state='ENTERED'
+          WHERE character_id=who AND space_id=target AND state='CLAIMED';
       ELSE
         SET result_code='rejected',result_reason='invalid_completion'; LEAVE work;
       END IF;

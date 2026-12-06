@@ -11,6 +11,7 @@ namespace pop {
 // 标识公网 QUIC 入站载荷的交付方式，便于 Gateway 检查消息类别。
 enum class QuicChannel {
   Datagram,  // 独立数据报，受路径载荷预算限制。
+  Chat,      // 客户端发起的双向可靠频道流，可承载主动消息。
   Stream     // 有序可靠流，按长度前缀划分消息。
 };
 

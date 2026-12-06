@@ -1,0 +1,43 @@
+// 定义游戏市场的挂单、购买、撤单与查询；角色身份由网关的已认证会话提供。
+syntax = "proto3";
+package pop.market;
+
+message Command {
+  enum Action {
+    UNSPECIFIED = 0;
+    CREATE = 1;  // 卖家按游戏允许的物品、币种和价格挂单。
+    BUY = 2;     // 买家接受指定挂单的完整报价。
+    CANCEL = 3;  // 参与方在提交决定前请求释放预留。
+    QUERY = 4;   // 凭订单号查询，或凭当前角色的原请求号找回订单。
+    LIST = 5;    // 以列表序号为游标分页浏览可购买订单。
+  }
+  Action action = 1;
+  uint64 request_id = 2;   // 角色范围内的稳定请求号。
+  string order_id = 3;     // 服务端生成的不可复用交易标识。
+  uint64 item_id = 4;      // 游戏定义的物品类型。
+  uint64 quantity = 5;     // 一次交割的总数量。
+  uint64 currency_id = 6;  // 游戏定义的币种。
+  uint64 price = 7;        // 整笔交易总价。
+  string instance_id = 8;  // 独立物品的稳定标识，可堆叠物品省略。
+  uint64 after = 9;        // 上页末项的列表序号。
+}
+
+message Order {
+  string order_id = 1;
+  string state = 2;        // PREPARING、LISTED、COMMIT_DECIDED、ABORT_DECIDED、COMPLETED、ABORTED。
+  uint64 seller = 3;
+  uint64 buyer = 4;
+  uint64 item_id = 5;
+  uint64 quantity = 6;
+  uint64 currency_id = 7;
+  uint64 price = 8;
+  string custody_id = 9;   // 本次批次标识或物品原实例标识。
+  bool individual = 10;
+  uint64 cursor = 11;
+}
+message Result {
+  // OK 表示已取得订单状态，以 COMPLETED 确认成交。UNKNOWN 须用原请求号查询。
+  // DISABLED、INVALID、NOT_ALLOWED、NOT_FOUND、NOT_LISTED、DENIED、CONFLICT 表示拒绝原因。
+  string code = 1;
+  repeated Order orders = 2;
+}

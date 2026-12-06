@@ -61,6 +61,8 @@ class Context {
     settings.IsSet.HandshakeIdleTimeoutMs = TRUE;
     settings.IdleTimeoutMs = timeout.count();
     settings.IsSet.IdleTimeoutMs = TRUE;
+    settings.PeerBidiStreamCount = 1;
+    settings.IsSet.PeerBidiStreamCount = TRUE;
     settings.PeerUnidiStreamCount = 1;
     settings.IsSet.PeerUnidiStreamCount = TRUE;
 

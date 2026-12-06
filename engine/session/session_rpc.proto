@@ -2,11 +2,19 @@
 syntax = "proto3";
 package pop.session;
 import "realtime.proto";
+import "business.proto";
 
+service Platform {
+  rpc DisconnectChannel(Entry) returns (Outcome);
+  rpc Public(PublicCall) returns (pop.business.Reply);
+}
 service Auth {
   rpc Consume(Ticket) returns (Identity);
 }
 service Player {
+  rpc Select(Entry) returns (Outcome);
+  rpc Authorize(PublicCall) returns (Outcome);
+  rpc Claim(PublicCall) returns (pop.business.Reply);
   rpc Enter(Entry) returns (Outcome);
   rpc Asset(PlayerAsset) returns (pop.wire.AssetReceipt);
 }
@@ -42,6 +50,7 @@ message Entry {
   uint64 request = 4;
   string connection = 5;
   bool reconnect = 6;
+  uint64 match_id = 7;  // 首次匹配预约的组局号，逐跳原样传到世界分片。
 }
 
 // 每个步骤仅填充自己已确认的字段。实时地址由 Worker 注册目录解析。
@@ -73,4 +82,11 @@ message Outcome {
   string reason = 3;
   string scene_host = 4;
   uint32 scene_port = 5;
+}
+
+// Gateway 提供已认证会话。Player 复核绑定后才允许投递至公共业务。
+message PublicCall {
+  Entry identity = 1;
+  uint64 session_epoch = 2;
+  pop.business.Request request = 3;
 }

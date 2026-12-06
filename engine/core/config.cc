@@ -81,6 +81,9 @@ SessionConfig ReadSessions(const YAML::Node& node, const std::string& role) {
     }
   } else {
     config.m_listen = ReadSessionEndpoint(node["listen"]);
+    if (role == "platform" && node["season_authority"]) {
+      config.m_seasonAuthority = ReadSessionEndpoint(node["season_authority"]);
+    }
     if (role == "game_worker") {
       config.m_attachListen = ReadSessionEndpoint(node["attach_listen"]);
       config.m_control = ReadSessionEndpoint(node["control"]);

@@ -31,6 +31,11 @@ enum MessageType {
   REPLICA_WARNING = 24;   // 仅向实际受威胁的观察者可靠发送来袭预警。
   ITEM_USE_QUERY = 25;    // 按角色和原请求号查询道具扣除。
   ITEM_USE_PROGRESS = 26; // 原道具扣除的查询应答，额外给出世界决定或补偿进度。
+  SELECT_CHARACTER = 27;  // 选定本连接的角色，成功后可首次入场前组队。
+  PUBLIC_COMMAND = 28;    // 可靠发送 pop.business.Request。
+  PUBLIC_RESULT = 29;     // 按调用号返回 pop.business.Reply。
+  CHAT_COMMAND = 30;      // 在线频道命令，QUIC 使用专属双向流。
+  CHAT_RESULT = 31;       // 频道回执与主动消息沿同一可靠聊天流分发。
 }
 
 // 传输层完成边界检查后，应用再验证类型与载荷声明的字节数。
@@ -225,6 +230,7 @@ message EnterWorld {
   uint64 request_id = 1;    // 首次提交前确定，重试沿用同一标识。
   uint64 character_id = 2;  // 申请控制的角色，由 Player 核对归属。
   uint64 space_id = 3;      // 希望接入的场景，由 Control 核对席位。
+  uint64 match_id = 4;      // 匹配首次入场使用原组局号，普通入场及重连填零。
 }
 
 // 会话命令的完成状态，区分已知拒绝、容量不足与结果待查。
@@ -342,4 +348,10 @@ message AssetReceipt {
   uint64 balance = 4;     // 该次事务完成后的货币余额。
   uint64 item_count = 5;  // 该次事务完成后的物品数量。
   ItemProgress progress = 6; // 仅查询消耗品时返回角色分片已确认的进度。
+}
+
+// 绑定选角身份并取得会话代次，成功回送 SESSION_RESULT。
+message SelectCharacter {
+  uint64 request_id = 1;
+  uint64 character_id = 2;
 }

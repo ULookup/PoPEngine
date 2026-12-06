@@ -69,7 +69,7 @@ Bytes ReadRequest() {
 
 // 验收驱动接收到的一帧及其实际通道。
 struct Received {
-  char m_channel;  // S 为可靠流，D 为数据报。
+  char m_channel;  // S 为主可靠流，C 为独立聊天双向流，D 为数据报。
   Bytes m_bytes;   // 完整信封。
 };
 
@@ -98,6 +98,7 @@ class Driver {
       std::unique_lock lock(m_mutex);
       m_changed.wait_for(lock, 1s, [this] { return m_stopped; });
     }
+    m_chat.reset();
     m_request.reset();
     m_connection.reset();
   }
@@ -139,17 +140,21 @@ class Driver {
                                          QUIC_SEND_FLAG_NONE, nullptr),
                        "DatagramSend");
     } else {
-      if (!m_request) {
+      auto& handle = channel == 'C' ? m_chat : m_request;
+      if (!handle) {
         HQUIC stream = nullptr;
-        pop::quic::Check(api->StreamOpen(m_connection.get(),
-                                         QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL,
-                                         OnRequest, this, &stream),
-                         "StreamOpen");
-        m_request = pop::quic::Handle(stream, api->StreamClose);
+        const auto flags = channel == 'C'
+                               ? QUIC_STREAM_OPEN_FLAG_NONE
+                               : QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL;
+        pop::quic::Check(
+            api->StreamOpen(m_connection.get(), flags,
+                            channel == 'C' ? OnChat : OnRequest, this, &stream),
+            "StreamOpen");
+        handle = pop::quic::Handle(stream, api->StreamClose);
         pop::quic::Check(api->StreamStart(stream, QUIC_STREAM_START_FLAG_NONE),
                          "StreamStart");
       }
-      pop::quic::Check(api->StreamSend(m_request.get(), &m_buffer, 1,
+      pop::quic::Check(api->StreamSend(handle.get(), &m_buffer, 1,
                                        QUIC_SEND_FLAG_NONE, nullptr),
                        "StreamSend");
     }
@@ -305,6 +310,28 @@ class Driver {
     return QUIC_STATUS_SUCCESS;
   }
 
+  // 客户端开启的聊天双向流独立组帧，服务端的在线推送与请求回执均标为 C。
+  static QUIC_STATUS QUIC_API OnChat(HQUIC stream, void* context,
+                                     QUIC_STREAM_EVENT* event) {
+    auto& driver = *static_cast<Driver*>(context);
+    try {
+      if (event->Type == QUIC_STREAM_EVENT_RECEIVE) {
+        for (unsigned i = 0; i < event->RECEIVE.BufferCount; ++i) {
+          const auto& data = event->RECEIVE.Buffers[i];
+          driver.m_chatReader.read(
+              {data.Buffer, data.Length},
+              [&driver](Bytes reply) { driver.record('C', std::move(reply)); });
+        }
+      } else if (event->Type == QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE &&
+                 driver.m_chatReader.incomplete()) {
+        throw std::runtime_error("truncated QUIC chat message");
+      }
+    } catch (...) {
+      driver.fail();
+    }
+    return OnRequest(stream, context, event);
+  }
+
   // 一条服务器流可以返回多个独立回执，也允许头或正文跨接收回调到达。
   static QUIC_STATUS QUIC_API OnReceipt(HQUIC stream, void* context,
                                         QUIC_STREAM_EVENT* event) {
@@ -341,16 +368,18 @@ class Driver {
   bool m_sent = false;                // 是否已经提交应用帧。
   bool m_sendComplete = false;        // 最近一次发送的缓冲可释放。
 
-  pop::StreamFrameReader m_reader;                // 流回调独占的回执收集器。
+  pop::StreamFrameReader m_reader;                // 主可靠流回执的收集器。
+  pop::StreamFrameReader m_chatReader;            // 独立双向流回执的收集器。
   Bytes m_output;                                 // 当前异步发送的正文。
   QUIC_BUFFER m_buffer{};                         // 库在发送完成前借用的视图。
   bool m_started = false;                         // 主线程已启动本次连接。
   std::unique_ptr<pop::quic::Context> m_context;  // 驱动的配置与注册。
   pop::quic::Handle m_connection{nullptr, nullptr};  // 已打开的客户端连接。
   pop::quic::Handle m_request{nullptr, nullptr};     // 可选的上行业务流。
+  pop::quic::Handle m_chat{nullptr, nullptr};        // 可选的双向聊天流。
 };
 
-// 同一连接的管道协议采用 S/D 加长度和正文发送；R 返回通道及完整帧。
+// 同一连接的管道协议采用 S、C 或 D 加长度和正文发送，R 返回通道及完整帧。
 void Exchange(Driver& driver) {
   for (char action; std::cin.get(action);) {
     if (action == 'R') {
@@ -362,7 +391,7 @@ void Exchange(Driver& driver) {
       std::cout.flush();
       continue;
     }
-    if (action != 'S' && action != 'D') {
+    if (action != 'S' && action != 'C' && action != 'D') {
       throw std::runtime_error("unknown QUIC session action");
     }
     std::array<unsigned char, 4> header{};

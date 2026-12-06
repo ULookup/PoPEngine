@@ -124,12 +124,19 @@ class Peer : public std::enable_shared_from_this<Peer> {
         const auto& incoming = event.PEER_STREAM_STARTED;
         m_api->SetCallbackHandler(incoming.Stream,
                                   reinterpret_cast<void*>(OnRequest), this);
-        if (!m_stream || m_requestStream ||
-            !(incoming.Flags & QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL) ||
+        std::lock_guard lock(m_mutex);
+        auto& slot = (incoming.Flags & QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL)
+                         ? m_requestStream
+                         : m_chatStream;
+        if (!m_stream || slot ||
             (incoming.Flags & QUIC_STREAM_OPEN_FLAG_0_RTT)) {
           abortConnection();
         } else {
-          m_requestStream = incoming.Stream;
+          slot = incoming.Stream;
+          if (slot == m_chatStream) {
+            ++m_chatGeneration;
+            m_chatClosing = false;
+          }
         }
         break;
       }
@@ -148,9 +155,12 @@ class Peer : public std::enable_shared_from_this<Peer> {
   void deliver(WireBytes bytes, QuicChannel channel) {
     m_receive(
         std::move(bytes),
-        [peer = weak_from_this()](WireBytes reply, std::optional<Id> key) {
+        [peer = weak_from_this(),
+         chat_generation = channel == QuicChannel::Chat ? m_chatGeneration : 0](
+            WireBytes reply, std::optional<Id> key) {
           auto self = peer.lock();
-          return self ? self->send(reply, key) : SendStatus::Closed;
+          return self ? self->send(reply, key, chat_generation)
+                      : SendStatus::Closed;
         },
         channel);
   }
@@ -160,37 +170,61 @@ class Peer : public std::enable_shared_from_this<Peer> {
                                         QUIC_STREAM_EVENT* event) {
     auto& peer = *static_cast<Peer*>(context);
     try {
+      const bool chat = peer.m_chatStream == stream;
+      auto& reader = chat ? peer.m_chatReader : peer.m_reader;
       switch (event->Type) {
+        case QUIC_STREAM_EVENT_SEND_COMPLETE:
+          if (chat)
+            peer.complete(peer.m_chatReplies,
+                          event->SEND_COMPLETE.ClientContext,
+                          event->SEND_COMPLETE.Canceled);
+          break;
         case QUIC_STREAM_EVENT_RECEIVE: {
           const auto& received = event->RECEIVE;
-          if (peer.m_requestStream != stream ||
+          if ((!chat && peer.m_requestStream != stream) ||
               (received.Flags & QUIC_RECEIVE_FLAG_0_RTT)) {
             peer.abortConnection();
             break;
           }
           for (unsigned i = 0; i < received.BufferCount; ++i) {
             const auto& buffer = received.Buffers[i];
-            peer.m_reader.read(
-                {buffer.Buffer, buffer.Length}, [&peer](WireBytes frame) {
-                  peer.deliver(std::move(frame), QuicChannel::Stream);
+            reader.read(
+                {buffer.Buffer, buffer.Length}, [&peer, chat](WireBytes frame) {
+                  peer.deliver(std::move(frame),
+                               chat ? QuicChannel::Chat : QuicChannel::Stream);
                 });
           }
           break;
         }
         case QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN:
-          if (peer.m_reader.incomplete()) {
+          if (reader.incomplete()) {
             peer.abortConnection();
           }
           break;
         case QUIC_STREAM_EVENT_PEER_SEND_ABORTED:
-          peer.abortConnection();
+        case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED: {
+          std::lock_guard lock(peer.m_mutex);
+          if (chat)
+            peer.closeChat();
+          else
+            peer.abortConnection();
           break;
-        case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE:
-          if (peer.m_requestStream == stream) {
-            peer.m_requestStream = nullptr;
+        }
+        case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE: {
+          {
+            std::lock_guard lock(peer.m_mutex);
+            if (chat) {
+              peer.m_chatStream = nullptr;
+              peer.m_chatClosing = true;
+              peer.m_chatReplies = {};
+              peer.m_chatReader = {};
+              peer.m_chatBytes = 0;
+            }
+            if (peer.m_requestStream == stream) peer.m_requestStream = nullptr;
           }
           peer.m_api->StreamClose(stream);
           break;
+        }
         default:
           break;
       }
@@ -227,15 +261,30 @@ class Peer : public std::enable_shared_from_this<Peer> {
                               1);
   }
 
+  // 持锁终止过载的聊天流，其余可靠回执和战斗数据报继续传输。
+  void closeChat() {
+    if (m_chatStream && !m_chatClosing) {
+      m_chatClosing = true;
+      m_api->StreamShutdown(m_chatStream, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 1);
+    }
+  }
+
   // 在预算内接收回执或可覆盖状态，只合并尚未交给 MsQuic 的同键包。
-  SendStatus send(const WireBytes& bytes, std::optional<Id> key) {
+  SendStatus send(const WireBytes& bytes, std::optional<Id> key,
+                  Id chat_generation) {
     std::lock_guard lock(m_mutex);
-    if (!m_connection || !m_stream || m_closed) {
+    const bool chat = chat_generation != 0;
+    if (!m_connection || !m_stream ||
+        (chat && (!m_chatStream || m_chatClosing ||
+                  chat_generation != m_chatGeneration)) ||
+        m_closed) {
       return SendStatus::Closed;
     }
     if (bytes.empty() ||
         bytes.size() > (key ? m_maxDatagram : MAX_REALTIME_FRAME_BYTES)) {
-      if (!key) {
+      if (chat) {
+        closeChat();
+      } else if (!key) {
         m_closed = true;
         abortConnection();
       }
@@ -243,7 +292,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
     }
 
     const auto size = bytes.size() + (key ? 0 : STREAM_PREFIX_BYTES);
-    auto& lane = key ? m_states : m_replies;
+    auto& lane = chat ? m_chatReplies : (key ? m_states : m_replies);
     auto& queue = lane.m_queue;
     auto pending = queue.end();
     if (key) {
@@ -255,10 +304,15 @@ class Peer : public std::enable_shared_from_this<Peer> {
     }
     const bool merge = pending != queue.end();
     const auto released = merge ? pending->m_bytes.size() : 0;
-    if ((!merge && m_states.m_queue.size() + m_replies.m_queue.size() >=
-                       m_limits.m_queueEntries) ||
-        size > m_limits.m_queueBytes - (m_bytes - released)) {
-      if (!key) {
+    const auto entries =
+        chat ? m_chatReplies.m_queue.size()
+             : m_states.m_queue.size() + m_replies.m_queue.size();
+    auto& charged = chat ? m_chatBytes : m_bytes;
+    if ((!merge && entries >= m_limits.m_queueEntries) ||
+        size > m_limits.m_queueBytes - (charged - released)) {
+      if (chat) {
+        closeChat();
+      } else if (!key) {
         m_closed = true;
         abortConnection();
       }
@@ -271,7 +325,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
     } else {
       queue.push_back({key, std::move(packet), {}});
     }
-    m_bytes = m_bytes - released + size;
+    charged = charged - released + size;
     const auto status = pump(lane);
     return status == SendStatus::Queued && merge ? SendStatus::Merged : status;
   }
@@ -292,8 +346,9 @@ class Peer : public std::enable_shared_from_this<Peer> {
                          packet.m_bytes.data()};
       QUIC_STATUS status = QUIC_STATUS_INVALID_PARAMETER;
       if (!packet.m_key) {
-        status = m_api->StreamSend(m_stream, &packet.m_buffer, 1,
-                                   QUIC_SEND_FLAG_NONE, &packet);
+        status = m_api->StreamSend(
+            &lane == &m_chatReplies ? m_chatStream : m_stream, &packet.m_buffer,
+            1, QUIC_SEND_FLAG_NONE, &packet);
       } else if (packet.m_bytes.size() <= m_maxDatagram) {
         status = m_api->DatagramSend(m_connection, &packet.m_buffer, 1,
                                      QUIC_SEND_FLAG_NONE, &packet);
@@ -301,6 +356,10 @@ class Peer : public std::enable_shared_from_this<Peer> {
       if (QUIC_SUCCEEDED(status)) {
         lane.m_sending = true;
         return SendStatus::Queued;
+      }
+      if (&lane == &m_chatReplies) {
+        closeChat();
+        return SendStatus::Closed;
       }
       if (!packet.m_key || status != QUIC_STATUS_INVALID_PARAMETER) {
         m_closed = true;
@@ -319,10 +378,13 @@ class Peer : public std::enable_shared_from_this<Peer> {
     if (!lane.m_sending || context != &lane.m_queue.front()) {
       return;
     }
-    m_bytes -= lane.m_queue.front().m_bytes.size();
+    auto& charged = &lane == &m_chatReplies ? m_chatBytes : m_bytes;
+    charged -= lane.m_queue.front().m_bytes.size();
     lane.m_queue.pop_front();
     lane.m_sending = false;
-    if (cancelled || !m_stream) {
+    if (&lane == &m_chatReplies && (cancelled || m_chatClosing)) {
+      closeChat();
+    } else if (cancelled || !m_stream) {
       m_closed = true;
       abortConnection();
     } else {
@@ -337,11 +399,17 @@ class Peer : public std::enable_shared_from_this<Peer> {
   std::atomic_size_t& m_active;  // 监听器握手与已接入的连接总数。
 
   HQUIC m_requestStream = nullptr;  // 当前已握手客户端的单向请求流。
+  HQUIC m_chatStream = nullptr;     // 客户端开启的独立双向聊天流。
+  Id m_chatGeneration = 0;          // 防止旧回调投递到重新打开的聊天流。
+  bool m_chatClosing = false;       // 正在等待本聊天流终止回调。
+  StreamFrameReader m_chatReader;   // 聊天上行分帧，与主流相互独立。
   StreamFrameReader m_reader;       // 连接线程独占的可靠上行帧接收器。
 
   std::mutex m_mutex;        // 串行化跨线程入队和传输回调。
   HQUIC m_stream = nullptr;  // 发送可靠回执的单向流。
   SendLane m_replies;        // 关键回执经有序可靠流发送。
+  SendLane m_chatReplies;    // 频道消息的独立在途与队列预算。
+  std::size_t m_chatBytes = 0;  // 聊天流已占用字节。
   SendLane m_states;         // 可替换状态经路径预算允许的数据报发送。
   std::size_t m_bytes = 0;   // 包含在途包的总字节数。
   // 服务器接管连接前可能已发生首次预算通知。此时由 DatagramSend 校验路径上限。
