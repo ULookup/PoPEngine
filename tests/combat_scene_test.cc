@@ -7,6 +7,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -30,7 +31,7 @@ void Check(bool ok, const std::string& reason) {
 
 // 仅替换本例的出生点和规则资源，地图通过正式加载入口装配。
 SpaceConfig Placement(const Config& config, Position a, Position b,
-                      bool reversed) {
+                      bool reversed, bool economy = false) {
   auto placement = config.m_spaces.front();
   auto scene = std::make_shared<MapConfig>(*placement.m_scene);
   const auto dir = fs::path(scene->m_rulesFile).parent_path();
@@ -39,6 +40,11 @@ SpaceConfig Placement(const Config& config, Position a, Position b,
       (dir / (reversed ? "combat_reversed.pb" : "combat.pb")).string();
   scene->m_viewRadius = 18;
   scene->m_spawns = {{FIRST, a}, {SECOND, b}};
+  if (economy) {
+    scene->m_economyEnabled = true;
+    scene->m_spawns = {{SECOND, b, {93, 2}}};
+    scene->m_itemHealth.emplace(71, 7);
+  }
   placement.m_scene = scene;
   return placement;
 }
@@ -48,18 +54,41 @@ class Arena {
  public:
   // 启动预热的 Space；需要恢复时由用例显式激活新代次。
   Arena(const Config& config, Position a, Position b, bool reversed = false,
-        bool standby = false, PhaseQueries* pool = nullptr)
-      : m_channel(Placement(config, a, b, reversed), config.m_budgets),
+        bool standby = false, std::shared_ptr<SceneEconomy> economy = {},
+        PhaseQueries* pool = nullptr)
+      : m_channel(Placement(config, a, b, reversed, bool(economy)),
+                  config.m_budgets),
         m_scene([](SpaceChannel& channel, Work work, TimePoint now) {
           return channel.m_mailbox.post(
               {work.m_key.m_entity, now, Compute(work), {}}, now);
         }) {
+    m_channel.m_economy = std::move(economy);
     const auto& placement = m_channel.m_config;
     m_scene.addSpace(m_channel, m_now,
                      CreateMapSimulation(m_vm.get(), placement.m_id,
                                          *placement.m_scene, pool),
                      true);
-    if (!standby) manage({SpaceAction::Activate, 1});
+    if (!standby) {
+      manage({SpaceAction::Activate, 1});
+      if (m_channel.m_economy) attach(FIRST, a);
+    }
+  }
+
+  // 经实际入场邮箱为玩家建立可信的角色身份，地图实体沿用静态出生路径。
+  void attach(EntityBinding binding, Position spawn) {
+    BindEntity request{.m_binding = binding,
+                       .m_reply = {},
+                       .m_ownerEpoch = m_channel.ownerEpoch(),
+                       .m_spawn = spawn};
+    auto result = request.m_reply.get_future();
+    const auto admission = m_channel.m_mailbox.post(
+        {binding.m_entity, m_now, std::move(request), {}}, m_now);
+    Check(admission == Admission::Accepted,
+          "player bind did not enter mailbox");
+    step();
+    Check(result.wait_for(Milliseconds{0}) == std::future_status::ready &&
+              result.get() == RequestStatus::Completed,
+          "player spawn did not bind character");
   }
 
   // 沿可靠输入通道提交离散动作，明示目标代次和有效期间。
@@ -411,7 +440,7 @@ void ParallelCandidates(const Config& config) {
   SplitQueries workers;
   for (auto* pool : {static_cast<PhaseQueries*>(nullptr),
                      static_cast<PhaseQueries*>(&workers)}) {
-    Arena arena(config, {1, 0, 2}, {14, 0, 2}, false, false, pool);
+    Arena arena(config, {1, 0, 2}, {14, 0, 2}, false, false, {}, pool);
     auto cast = arena.action(FIRST, 1, 10);
     arena.step();
     Result(cast, InputResult::Applied);
@@ -446,6 +475,148 @@ void ParallelCandidates(const Config& config) {
   }
 }
 
+// 可控世界主写端只在测试选择的 Tick 确认，覆盖被延迟的回包和恢复。
+class HeldEconomy final : public SceneEconomy {
+ public:
+  // 此替身只观察已经授权的 Scene 入口，每次操作都由调用方显式推进。
+  void activate(Id) override {}
+  // 验证首次致死的归属；世界提交前继续保留该出生实例。
+  LifeState life(Id entity, Id generation, Id killer,
+                 LifeReward reward) override {
+    Check(entity == SECOND.m_entity && generation == SECOND.m_generation &&
+              reward.m_item == 93 && reward.m_quantity == 2,
+          "wrong life or reward");
+    if (killer) {
+      Check(killer == FIRST.m_entity && reward.m_recipient == m_recipient,
+            "wrong source or rule-selected recipient on death");
+      m_deathStarted = true;
+    }
+    return killer && !m_deathCommitted ? LifeState::Pending
+           : m_deathCommitted          ? LifeState::Dead
+                                       : LifeState::Alive;
+  }
+  // 初始或恢复后由测试决定何时追平。
+  bool recovered(Id) const override { return m_loaded; }
+  // 在同一个已应用水位反复交付未决或已提交结果。
+  std::optional<SceneItemEffect> nextEffect(Id seq) override {
+    if (m_item && (!m_item->m_sequence || m_item->m_sequence > seq))
+      return m_item;
+    return {};
+  }
+  // 首次和重提都必须保留同一绝对值。
+  void decide(const SceneItemEffect& item, bool apply, int health) override {
+    Check(m_item && m_item->m_operation == item.m_operation && apply &&
+              health == 107,
+          "item retried with new health");
+  }
+
+  bool m_loaded = true;                   // 主写端是否已完成恢复读取。
+  Id m_recipient = FIRST.m_entity;        // 此例要求游戏规则选定的受益角色。
+  bool m_deathStarted = false;            // 世界端已收到原死亡的提交意图。
+  bool m_deathCommitted = false;          // 获得死亡终态的模拟时点。
+  std::optional<SceneItemEffect> m_item;  // 准备或已提交的道具决定。
+};
+
+// 经济死亡在世界提交前保持 pending，接管能继续同一死亡、道具和目标伤害。
+void DurableRecovery(const Config& config) {
+  auto store = std::make_shared<HeldEconomy>();
+  const Position a{2, 0, 2}, b{4, 0, 2};
+  Arena source(config, a, b, false, false, store);
+  store->m_item = SceneItemEffect{
+      std::string(32, 'a'), FIRST.m_entity, FIRST.m_generation, 71, 1, 0, 0};
+  auto aoe = source.action(SECOND, 1, 3);
+  source.step();
+  Result(aoe, InputResult::Applied);
+  Check(source.observe(FIRST, FIRST.m_entity).m_health == 100,
+        "uncommitted item or queued hit leaked");
+  auto image = source.manage({SpaceAction::Freeze, 1});
+  Check(image->schema() == 3 && image->has_item_barrier(),
+        "item barrier missing");
+  store->m_loaded = false;
+  Arena successor(config, a, b, false, true, store);
+  successor.manage({SpaceAction::Restore, 2}, image);
+  successor.manage({SpaceAction::Activate, 2});
+  auto waiting = successor.action(FIRST, 2, 1, SECOND);
+  successor.step();
+  Result(waiting, InputResult::Busy);
+  store->m_item->m_sequence = 12;
+  store->m_item->m_afterHealth = 107;
+  store->m_loaded = true;
+  successor.step();
+  Check(successor.observe(FIRST, FIRST.m_entity).m_health == 95,
+        "restored item lost queued damage or re-applied health delta");
+  for (Id i = 1; i <= 10; ++i) {
+    auto shot = successor.action(FIRST, i, 1, SECOND);
+    successor.step();
+    Result(shot, InputResult::Applied);
+  }
+  Check(successor.observe(FIRST, SECOND.m_entity).m_deathPending,
+        "final death published before world commit");
+  auto pending = successor.manage({SpaceAction::Freeze, 2});
+  Arena final(config, a, b, false, true, store);
+  final.manage({SpaceAction::Restore, 3}, pending);
+  final.manage({SpaceAction::Activate, 3});
+  auto blocked = final.action(SECOND, 2, 2);
+  final.step();
+  Result(blocked, InputResult::Busy);
+  store->m_deathCommitted = true;
+  final.step();
+  Check(!final.observe(FIRST, SECOND.m_entity).m_deathPending &&
+            final.observe(FIRST, SECOND.m_entity).m_health == 0 &&
+            final.observe(FIRST, FIRST.m_entity).m_health == 95,
+        "confirmed death or recovered effect changed at resume");
+}
+
+// 投射物恢复后仍为规则所选第三方发奖，NPC 或过期生命周期均不产生受益人。
+void ProjectileReward(const Config& config) {
+  constexpr EntityBinding third{85, 1, 1};
+  const Position a{2, 0, 2}, b{7, 0, 2};
+  for (const auto nominee : {third, SECOND, EntityBinding{85, 2, 1}}) {
+    auto store = std::make_shared<HeldEconomy>();
+    store->m_recipient = nominee == third ? third.m_entity : 0;
+    Arena source(config, a, b, false, false, store);
+    source.attach(third, {2, 0, 4});
+    for (Id i = 1; i <= 9; ++i) {
+      source.action(FIRST, i, 1, SECOND);
+      source.step();
+    }
+    auto cast = source.action(FIRST, 10, 4, nominee);
+    source.step();
+    Result(cast, InputResult::Applied);
+    const auto image = source.manage({SpaceAction::Freeze, 1});
+    Check(image->combat_effects_size() == 1 &&
+              image->combat_effects(0).reward_recipient() == store->m_recipient,
+          "in-flight reward lost the rule and trusted binding");
+    Arena next(config, a, b, false, true, store);
+    next.manage({SpaceAction::Restore, 2}, image);
+    next.manage({SpaceAction::Activate, 2});
+    next.step();
+    next.step();
+    Check(store->m_deathStarted, "unrewarded or third-party death was lost");
+  }
+}
+
+// 已保存检查点超过十秒时，禁止新的经济终态，恢复保存进度后释放原请求。
+void CheckpointProtectsNewDeath(const Config& config) {
+  auto store = std::make_shared<HeldEconomy>();
+  Arena arena(config, {2, 0, 2}, {4, 0, 2}, false, false, store);
+  for (int i = 0; i < 201; ++i) arena.step();
+  for (Id i = 1; i <= 10; ++i) {
+    arena.action(FIRST, i, 1, SECOND);
+    arena.step();
+  }
+  arena.step();
+  Check(arena.observe(FIRST, SECOND.m_entity).m_deathPending &&
+            !store->m_deathStarted,
+        "checkpoint lag allowed a new economic terminal");
+  const auto snapshot = arena.manage({SpaceAction::Checkpoint, 1});
+  arena.manage({.m_action = SpaceAction::ConfirmCheckpoint,
+                .m_epoch = 1,
+                .m_checkpointTick = snapshot->tick()});
+  Check(store->m_deathStarted,
+        "saved checkpoint did not resume the original death");
+}
+
 }  // namespace
 
 // 从显式部署的测试资源启动各场，失败时打印第一个可观察差异。
@@ -466,6 +637,9 @@ int main(int argc, char** argv) {
     NavigationRelease(config);
     Cooldown(config);
     ParallelCandidates(config);
+    DurableRecovery(config);
+    ProjectileReward(config);
+    CheckpointProtectsNewDeath(config);
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

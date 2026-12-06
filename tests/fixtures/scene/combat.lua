@@ -16,12 +16,14 @@ end
 if ctx.health <= 0 then ctx.abort() end
 ctx.set_state(ctx.state + 1)
 if ctx.action_id == "1" then
+  ctx.reward_to(ctx.entity_id, ctx.entity_generation)
   ctx.effect(4, -10, 0, 0)
 elseif ctx.action_id == "2" then
   ctx.effect(2, 0, 0, 1)
 elseif ctx.action_id == "3" or ctx.action_id == "7" or ctx.action_id == "8" then
   ctx.effect(3, -12, 0, 0)
 elseif ctx.action_id == "4" then
+  if ctx.target_id then ctx.reward_to(ctx.target_id, ctx.target_generation) end
   ctx.effect(5, -15, 0, 0)
 elseif ctx.action_id == "5" then
   ctx.effect(1, -1, 3, 0)

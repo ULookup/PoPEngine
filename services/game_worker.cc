@@ -225,11 +225,15 @@ class GameWorker::Runtime {
  public:
   // 先建立全部 Space 通道，再启动计算池、Player 分片和 Scene 分片。
   Runtime(const Config& config, const SimulationFactory& create_simulation,
-          bool standby) {
+          bool standby, const SceneEconomyFactory& economy) {
     // channels 只借用通道；每个新 channel 的所有权交给按标识索引的路由表。
     std::vector<SpaceChannel*> channels;
     for (const auto& space : config.m_spaces) {
       auto channel = std::make_unique<SpaceChannel>(space, config.m_budgets);
+      if (space.m_scene && space.m_scene->m_economyEnabled) {
+        if (!economy || !(channel->m_economy = economy(space.m_id)))
+          throw std::invalid_argument("economy-enabled map requires a world store");
+      }
       // it 定位实际存储的通道，inserted 表示该 Space 标识是否首次出现。
       auto [it, inserted] = m_channels.emplace(space.m_id, std::move(channel));
       if (!inserted) {
@@ -427,9 +431,11 @@ class GameWorker::Runtime {
 };
 
 GameWorker::GameWorker(const Config& config,
-                       SimulationFactory create_simulation, bool standby)
-    : m_runtime(std::make_unique<Runtime>(config, create_simulation, standby)) {
-}
+                       SimulationFactory create_simulation, bool standby,
+                       SceneEconomyFactory economy)
+    : m_economy(std::move(economy)),
+      m_runtime(std::make_unique<Runtime>(config, create_simulation, standby,
+                                         m_economy)) {}
 
 GameWorker::~GameWorker() = default;
 

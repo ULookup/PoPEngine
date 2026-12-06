@@ -1,4 +1,4 @@
-// 保存 Space 的完整已提交状态。战斗场使用 Schema 2 以保留在途效果和防重水位。
+// 保存 Space 的完整已提交状态。战斗场的 Schema 2 保存战斗状态，经济场的 Schema 3 另存待结算状态与恢复水位。
 syntax = "proto3";
 package pop.checkpoint;
 
@@ -37,7 +37,14 @@ message CombatActorImage {
   uint64 high_request = 4;
   repeated CombatRecordImage records = 5;
   uint64 last_action = 7;  // 最近成功动作，远景摘要在恢复后继续可见。
+  uint64 pending_killer = 8;  // 经济 NPC 待结算的致死者。
+  bool submitted_death = 10;   // 已获准重试的原死亡决定。
+  bool settled_death = 9;     // 已经由世界分片持久确认死亡。
   map<uint64, uint64> cooldowns = 6;  // 动作编号到再次可受理的 Tick。
+  uint64 character = 11;              // 已入场的持久角色，NPC 为零。
+  uint64 pending_recipient = 12;      // 致死时选定的持久角色，为零表示不发奖。
+  uint64 pending_reward_item = 13;    // 致死时的游戏道具规则。
+  uint64 pending_reward_quantity = 14;  // 致死时固定的奖励数量。
 }
 
 // 受理时固定的查询形状、效果与剩余弹道，热更或接管后继续原动作。
@@ -64,6 +71,17 @@ message CombatEffectImage {
   float aim_x = 20;
   float aim_z = 21;
   float remaining_meters = 22;
+  uint64 reward_recipient = 23;  // 原规则为此动作选定的持久受益角色。
+}
+
+// 世界决定回包未到时保存道具屏障以及期间已经判定的命中。
+message ItemBarrierImage {
+  string operation = 1;      // 稳定的扣除号。
+  uint64 character = 2;      // 目标角色。
+  uint64 generation = 3;     // 目标生命周期。
+  int32 decided_health = 4;  // 首次提议的绝对值。
+  int32 apply_health = 5;    // 提议成功后的排队结果。
+  int32 cancel_health = 6;   // 提议取消后的排队结果。
 }
 
 message SpaceImage {
@@ -81,4 +99,6 @@ message SpaceImage {
   uint64 result_commits = 12;
   uint64 decision_seq = 13;  // 已安装的持久规则发布水位，缺省表示初始规则。
   repeated CombatEffectImage combat_effects = 14;
+  uint64 applied_effect_seq = 15; // 已安装的持久效果记录序号。
+  ItemBarrierImage item_barrier = 16; // 目标生命屏障。
 }

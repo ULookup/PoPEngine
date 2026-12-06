@@ -90,6 +90,15 @@ class CombatSpace::View final : public RuleCombatView {
     }
   }
 
+  // 从分片自己的生命周期绑定取持久角色，地图出生实体没有受益身份。
+  Id character(Id entity, Id generation) const override {
+    const auto it = m_space.m_actors.find(entity);
+    if (it == m_space.m_actors.end() ||
+        it->second.m_binding.m_generation != generation)
+      return 0;
+    return it->second.m_character;
+  }
+
   // 读取地图静态遮挡，越界端点会令整次脚本调用失败。
   RuleSweep wall(Position from, Position to) const override {
     if (!m_space.m_map.contains(from) || !m_space.m_map.contains(to)) return {};
@@ -124,7 +133,7 @@ CombatSpace::CombatSpace(const SpatialMap& map, SpaceId space,
       m_grid(map.cellSize()) {}
 
 bool CombatSpace::bind(EntityBinding binding, Position position,
-                       const CombatDefaults& defaults) {
+                       const CombatDefaults& defaults, Id character) {
   if (!binding.valid() || !m_map.contains(position) || defaults.m_health <= 0) {
     return false;
   }
@@ -135,6 +144,7 @@ bool CombatSpace::bind(EntityBinding binding, Position position,
     return true;
   }
   if (existing != m_actors.end()) {
+    if (existing->second.m_killer || itemLocked(existing->second)) return false;
     std::erase_if(m_pending, [&](const auto& effect) {
       return effect.m_source.m_entity == binding.m_entity;
     });
@@ -146,13 +156,18 @@ bool CombatSpace::bind(EntityBinding binding, Position position,
       });
     }
   }
-  m_actors.insert_or_assign(binding.m_entity,
-                            CombatActor{.m_binding = binding,
-                                        .m_position = position,
-                                        .m_health = defaults.m_health,
-                                        .m_resource = defaults.m_resource,
-                                        .m_history = {},
-                                        .m_cooldowns = {}});
+  m_actors.insert_or_assign(
+      binding.m_entity,
+      CombatActor{.m_binding = binding,
+                  .m_position = position,
+                  .m_health = defaults.m_health,
+                  .m_resource = defaults.m_resource,
+                  .m_history = {},
+                  .m_cooldowns = {},
+                  .m_life = m_rewards.contains(binding.m_entity)
+                                ? LifeState::Pending
+                                : LifeState::Alive,
+                  .m_character = character});
   m_grid.upsert(binding.m_entity, position);
   return true;
 }
@@ -184,8 +199,8 @@ void CombatSpace::moveActors(const std::map<Id, Position>& destinations,
   std::map<Id, Position> speeds;
   for (const auto& [id, to] : destinations) {
     auto it = m_actors.find(id);
-    if (it == m_actors.end() || !std::isfinite(to.m_x) ||
-        !std::isfinite(to.m_z))
+    if (it == m_actors.end() || it->second.m_life != LifeState::Alive ||
+        !std::isfinite(to.m_x) || !std::isfinite(to.m_z))
       continue;
     const auto from = it->second.m_position;
     const auto delta = Difference(to, from);
@@ -307,10 +322,16 @@ void CombatSpace::moveActors(const std::map<Id, Position>& destinations,
 
 std::vector<CombatReceipt> CombatSpace::step(
     Tick tick, TimePoint now, const std::map<Id, Position>& destinations,
-    std::span<const CombatAction> actions, SpaceRules& rules) {
+    std::span<const CombatAction> actions, SpaceRules& rules,
+    bool allow_decisions) {
   m_metrics = {};
   m_phase.m_tick = tick;
   m_displaced.clear();
+  if (!advanceEconomy(allow_decisions)) {
+    for (auto& effect : m_pending)
+      effect.m_due = std::max(effect.m_due, AddTicks(tick, 1));
+    return {actions.size(), CombatReceipt{InputResult::Busy, tick}};
+  }
   const auto movement = Clock::now();
   moveActors(destinations, rules.combatDefaults());
   m_metrics.m_collisionMicros =
@@ -396,6 +417,9 @@ CombatReceipt CombatSpace::accept(const CombatAction& action, Tick tick,
 
 InputResult CombatSpace::cast(const CombatAction& action, Tick tick,
                               SpaceRules& rules, CombatActor& actor) {
+  if (actor.m_life == LifeState::Dead) return InputResult::Invalid;
+  if (actor.m_life != LifeState::Alive || itemLocked(actor))
+    return InputResult::Busy;
   const auto* rule = rules.action(action.m_actionId);
   if (!rule) return InputResult::Invalid;
   std::erase_if(actor.m_cooldowns,
@@ -408,6 +432,9 @@ InputResult CombatSpace::cast(const CombatAction& action, Tick tick,
         target->second.m_binding.m_generation != action.m_targetGeneration) {
       return InputResult::Invalid;
     }
+    if (target->second.m_life == LifeState::Dead) return InputResult::Invalid;
+    if (target->second.m_life != LifeState::Alive || itemLocked(target->second))
+      return InputResult::Busy;
   }
   const double length =
       std::hypot(double(action.m_aimX), double(action.m_aimZ));
@@ -459,6 +486,7 @@ void CombatSpace::resolve(Effect effect, Tick tick,
       caster->second.m_binding.m_generation != effect.m_source.m_generation)
     return;
   auto& source = caster->second;
+  if (!effect.m_flying && source.m_life != LifeState::Alive) return;
   const auto origin = phasePosition(effect.m_source.m_entity);
   switch (effect.m_rule.m_query) {
     case RuleQuery::Self:
@@ -625,13 +653,28 @@ void CombatSpace::fly(Effect effect, Tick tick,
 
 void CombatSpace::apply(const Effect& effect, CombatActor& target, Tick tick,
                         Position origin, const CombatDefaults& defaults) {
+  if (target.m_life != LifeState::Alive) return;
   const auto& cast = effect.m_cast;
   if (target.m_dodgeUntil > tick &&
       (cast.m_healthDelta < 0 || cast.m_knockbackMeters > 0))
     return;
-  const auto health = int64_t(target.m_health) + cast.m_healthDelta;
-  target.m_health =
-      int(std::clamp<int64_t>(health, 0, std::numeric_limits<int>::max()));
+  auto change = [&cast](int current) {
+    return int(std::clamp<int64_t>(int64_t(current) + cast.m_healthDelta, 0,
+                                   std::numeric_limits<int>::max()));
+  };
+  if (itemLocked(target)) {
+    m_itemBarrier->m_applyHealth = change(m_itemBarrier->m_applyHealth);
+    m_itemBarrier->m_cancelHealth = change(m_itemBarrier->m_cancelHealth);
+  } else {
+    target.m_health = change(target.m_health);
+    if (!target.m_health && m_rewards.contains(target.m_binding.m_entity)) {
+      target.m_killer = effect.m_source.m_entity;
+      target.m_pendingReward = m_rewards.at(target.m_binding.m_entity);
+      target.m_pendingReward.m_recipient = cast.m_recipient;
+      target.m_life = LifeState::Pending;
+      return;
+    }
+  }
   if (cast.m_dodgeTicks) {
     target.m_dodgeUntil =
         std::max(target.m_dodgeUntil, AddTicks(tick, cast.m_dodgeTicks));

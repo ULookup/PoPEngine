@@ -83,6 +83,7 @@ struct RuleCast {
   float m_knockbackMeters = 0;   // 沿施法者到目标方向击退的距离，单位米。
   Tick m_dodgeTicks = 0;         // 给目标授予闪避状态的持续步数。
   std::int64_t m_nextState = 0;  // 整个动作受理后才能提交的脚本状态。
+  Id m_recipient = 0;            // 游戏为动作选定的持久角色，零表示不发奖励。
 };
 
 // 当前阶段内沿轨迹取得的首次接触；地图遮挡用零实体标识表示。
@@ -109,6 +110,8 @@ struct RuleCombatView {
 
   // 分片持有视图，规则调用结束即释放。
   virtual ~RuleCombatView() = default;
+  // 仅返回可信入场的当前生命周期所绑定的持久角色。其他实体返回零。
+  virtual Id character(Id /*entity*/, Id /*generation*/) const { return 0; }
   // 查询两个地图点之间的首次静态遮挡。
   virtual RuleSweep wall(Position from, Position to) const = 0;
   // 沿线段扫掠指定半径（米），对地图和本步运动实体取最早接触。

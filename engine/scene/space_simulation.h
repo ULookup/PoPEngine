@@ -14,6 +14,7 @@
 
 #include "engine/runtime/mailbox.h"
 #include "engine/scene/combat_action.h"
+#include "engine/scene/economy.h"
 #include "engine/scene/observer_view.h"
 #include "engine/script/space_rules.h"
 #include "engine/spatial/spatial_map.h"
@@ -43,6 +44,14 @@ class SpaceSimulation {
  public:
   // 随所属 Space 释放模块状态。
   virtual ~SpaceSimulation() = default;
+
+  // 启用持久战斗的模拟持有本场专用邮箱，未实现该能力时拒绝装配。
+  virtual void setEconomy(std::shared_ptr<SceneEconomy>) {
+    throw std::invalid_argument("scene does not support durable effects");
+  }
+
+  // 分片依据最近已保存的检查点决定此步是否能发起新的经济终态。
+  void allowEconomicDecisions(bool allow) { m_allowEconomicDecisions = allow; }
 
   // 在所属分片安装已校验代次的绑定；有出生点约束的模块可拒绝未知实体。
   virtual bool bind(EntityBinding) { return true; }
@@ -99,6 +108,9 @@ class SpaceSimulation {
   // 在原任务的下一提交窗口接收已校验结果，output 仅在本次调用期间有效。
   virtual void commit(EntityBinding binding, Id stage,
                       std::span<const std::byte> output) = 0;
+
+ protected:
+  bool m_allowEconomicDecisions = true;  // 仅阻止新决定，已提交的结果继续恢复。
 };
 
 // 在所属分片上为指定 Space 构造独立模块，可返回空指针以空载运行。

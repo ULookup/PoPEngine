@@ -129,6 +129,21 @@ std::shared_ptr<const MapConfig> ReadMap(const YAML::Node& node,
       throw std::invalid_argument("near_radius_meters outside view radius");
     }
   }
+  if (const auto economy = node["economy"]) {
+    if (!economy.IsMap())
+      throw std::invalid_argument("scene.economy must be a mapping");
+    map->m_economyEnabled = true;
+    if (const auto effects = economy["item_health"]) {
+      if (!effects.IsMap())
+        throw std::invalid_argument("item_health must be a mapping");
+      for (const auto& entry : effects) {
+        const auto item = entry.first.as<Id>();
+        const auto delta = entry.second.as<int>();
+        if (!item || !delta || !map->m_itemHealth.emplace(item, delta).second)
+          throw std::invalid_argument("invalid item_health entry");
+      }
+    }
+  }
   const auto entities = node["entities"];
   if (!entities.IsSequence()) {
     throw std::runtime_error("scene.entities must be a sequence");
@@ -143,9 +158,16 @@ std::shared_ptr<const MapConfig> ReadMap(const YAML::Node& node,
     if (!ids.insert(binding.m_entity).second) {
       throw std::runtime_error("duplicate scene entity_id");
     }
+    LifeReward reward{};
+    if (const auto value = spawn["reward"]) {
+      if (!map->m_economyEnabled || !value.IsMap())
+        throw std::invalid_argument("spawn reward requires scene.economy");
+      reward = {Identifier(value, "item"), Identifier(value, "quantity")};
+    }
     map->m_spawns.push_back({binding,
                              {spawn["x"].as<float>(), spawn["y"].as<float>(),
-                              spawn["z"].as<float>()}});
+                              spawn["z"].as<float>()},
+                             reward});
   }
   return map;
 }

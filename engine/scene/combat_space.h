@@ -11,6 +11,7 @@
 
 #include "engine/runtime/mailbox.h"
 #include "engine/scene/combat_action.h"
+#include "engine/scene/economy.h"
 #include "engine/scene/observer_view.h"
 #include "engine/scene/phase_queries.h"
 #include "engine/script/space_rules.h"
@@ -42,6 +43,11 @@ struct CombatActor {
   Id m_highRequest = 0;                  // 本生命周期已处理的最大请求号。
   std::map<Id, CombatRecord> m_history;  // 可返回原终态的请求窗口。
   std::map<Id, Tick> m_cooldowns;        // 动作再次可受理的最早服务器步。
+  LifeState m_life = LifeState::Alive;   // 经济 NPC 的出生或死亡持久进度。
+  Id m_character = 0;                    // 可信入场绑定的持久角色，NPC 为零。
+  Id m_killer = 0;                       // 待结算死亡的致死源实体标识。
+  LifeReward m_pendingReward{};          // 首次致死时固定的奖励与受益角色。
+  bool m_deathSubmitted = false;         // 该死亡已获准由世界分片提交或重试。
   Id m_lastAction = 0;                   // 最近一次成功受理的游戏动作标识。
 };
 
@@ -52,12 +58,22 @@ class CombatSpace {
   explicit CombatSpace(const SpatialMap& map, SpaceId space = 0,
                        PhaseQueries* pool = nullptr);
 
+  // 装配本场游戏声明的奖励、道具生命规则以及世界主写适配器。
+  void setEconomy(std::shared_ptr<SceneEconomy> economy,
+                  std::map<Id, LifeReward> rewards,
+                  std::map<Id, int> item_health);
+
   // 同代重绑保留当前位姿和请求身份，新代使用规则给定的初始状态。
   bool bind(EntityBinding binding, Position position,
-            const CombatDefaults& defaults);
+            const CombatDefaults& defaults, Id character = 0);
 
   // 读取刚刚提交的各实体状态以更新本步发布帧。
   const std::map<Id, CombatActor>& actors() const { return m_actors; }
+
+  // 生命周期登记、死亡终态和初次恢复期间不运行该角色的移动脚本。
+  bool canMove(Id entity) const {
+    return !m_recovering && m_actors.at(entity).m_life == LifeState::Alive;
+  }
 
   // 刚提交步的真实工作量和单调时钟耗时。
   const PhaseMetrics& metrics() const { return m_metrics; }
@@ -73,14 +89,15 @@ class CombatSpace {
   std::vector<CombatReceipt> step(Tick tick, TimePoint now,
                                   const std::map<Id, Position>& destinations,
                                   std::span<const CombatAction> actions,
-                                  SpaceRules& rules);
+                                  SpaceRules& rules, bool allow_decisions);
 
   // 将在途效果、实体状态与防重窗口一并写入该步的恢复包。
   void save(checkpoint::SpaceImage& image) const;
 
   // 校验整个恢复包后安装本场状态及索引，失败时抛出异常。
   void restore(const checkpoint::SpaceImage& image,
-               const CombatDefaults& defaults);
+               const CombatDefaults& defaults,
+               const std::map<Id, Position>& configured_spawns);
 
  private:
   // 每个生命周期保留的请求号跨度。
@@ -161,6 +178,12 @@ class CombatSpace {
   void apply(const Effect& effect, CombatActor& target, Tick tick,
              Position origin, const CombatDefaults& defaults);
 
+  std::shared_ptr<SceneEconomy> m_economy;   // 仅收发值副本，不进行同步 I/O。
+  std::map<Id, LifeReward> m_rewards;        // 游戏地图的经济 NPC 和奖励规则。
+  std::map<Id, int> m_itemHealth;            // 每份道具的生命变化量。
+  std::optional<ItemBarrier> m_itemBarrier;  // 本场顺序处理的一份待决道具。
+  Id m_effectSeq = 0;                        // 已安装的世界分片决定序号。
+  bool m_recovering = false;                 // 初次追平持久决定后开放战斗。
   const SpatialMap& m_map;             // 借用已预热的不可变几何资源。
   PhaseQueries* m_pool;                // Worker 的本地 CPU 计算池，允许单线程。
   QueryPhase m_phase;                  // 本步只读任务的 Space、Tick 和资源。

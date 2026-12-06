@@ -6,11 +6,13 @@
 #include <pthread.h>
 #include <signal.h>
 
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -18,7 +20,9 @@
 #include "engine/cluster/worker_admin.h"
 #endif
 #ifdef POP_BUILD_SESSIONS
+#include "engine/session/economy.h"
 #include "engine/session/endpoints.h"
+#include "services/assets/delivery.h"
 #include "services/auth/auth_backend.h"
 #include "services/auth/auth_http.h"
 #endif
@@ -26,6 +30,7 @@
 #include "engine/core/log.h"
 #include "engine/net/control_endpoints.h"
 #include "engine/net/realtime.h"
+#include "engine/scene/map_config.h"
 #include "services/game_worker.h"
 
 namespace pop {
@@ -82,6 +87,21 @@ int RunProcess(Role role, int argc, char** argv) {
     const auto instance = StartLogging(assembly.m_role, config.m_logEntries);
     logging_ready = true;
 
+    SceneEconomyFactory economy;
+#ifdef POP_BUILD_SESSIONS
+    std::unique_ptr<AssetDelivery> asset_delivery;
+    if (role == Role::GameWorker && config.m_sessions)
+      asset_delivery = StartAssetDelivery(instance);
+    if (role == Role::GameWorker &&
+        std::ranges::any_of(config.m_spaces, [](const SpaceConfig& space) {
+          return space.m_scene && space.m_scene->m_economyEnabled;
+        })) {
+      if (!config.m_cluster || !asset_delivery)
+        throw std::invalid_argument(
+            "durable effects require world ownership and asset delivery");
+      economy = CreateSceneEconomyFactory(instance);
+    }
+#endif
     std::unique_ptr<GameWorker> worker;
     std::unique_ptr<NetworkListener> admin;
     if (role == Role::GameWorker) {
@@ -89,8 +109,8 @@ int RunProcess(Role role, int argc, char** argv) {
 #ifdef POP_BUILD_CLUSTER
         LOG_INFO("event=worker_warming artifact={}",
                  config.m_cluster->m_artifact);
-        worker =
-            std::make_unique<GameWorker>(config, SimulationFactory{}, true);
+        worker = std::make_unique<GameWorker>(config, SimulationFactory{}, true,
+                                              std::move(economy));
         admin = StartWorkerAdmin(config, instance, *worker);
 #else
         throw std::runtime_error("cluster config requires POP_BUILD_CLUSTER");
@@ -167,7 +187,11 @@ int RunProcess(Role role, int argc, char** argv) {
     admin.reset();
     if (worker) {
       worker->stop();
+      worker.reset();
     }
+#ifdef POP_BUILD_SESSIONS
+    asset_delivery.reset();
+#endif
     for (auto it = assembly.m_services.rbegin();
          it != assembly.m_services.rend(); ++it) {
       LOG_INFO("event=service_stop service={}", *it);

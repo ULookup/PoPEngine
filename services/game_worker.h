@@ -22,7 +22,7 @@ class GameWorker {
   // 按 config 创建通道、计算池和分片，在各分片上装配可选的模拟模块。
   explicit GameWorker(const Config& config,
                       SimulationFactory create_simulation = {},
-                      bool standby = false);
+                      bool standby = false, SceneEconomyFactory economy = {});
 
   // 释放 Worker 的运行资源，回收尚在运行的线程。
   ~GameWorker();
@@ -62,6 +62,7 @@ class GameWorker {
  private:
   // 进程内的分片、任务和停机状态的私有实现。
   class Runtime;
+  SceneEconomyFactory m_economy;       // 后台事务执行器须存活到所有分片回收。
   std::unique_ptr<Runtime> m_runtime;  // 由此 Worker 独占的运行实例。
 };
 

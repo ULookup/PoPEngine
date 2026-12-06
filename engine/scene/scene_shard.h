@@ -37,6 +37,8 @@ class SpaceChannel {
   // 返回可接收游戏消息的承载代次，只读或冻结时为零。
   Id ownerEpoch() const;
 
+  std::shared_ptr<SceneEconomy> m_economy;  // 显式配置的非阻塞持久事务邮箱。
+
   // 从同一发布点读取观察者可见实体，读者在快照锁外计算可见集合。
   std::optional<ObserverView> observe(
       EntityBinding binding, Id epoch = 0,

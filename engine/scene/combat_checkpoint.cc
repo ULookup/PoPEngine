@@ -80,7 +80,17 @@ bool Nonnegative(float value) { return std::isfinite(value) && value >= 0; }
 }  // namespace
 
 void CombatSpace::save(checkpoint::SpaceImage& image) const {
-  image.set_schema(2);
+  image.set_schema(m_economy ? 3 : 2);
+  image.set_applied_effect_seq(m_effectSeq);
+  if (m_itemBarrier) {
+    auto* barrier = image.mutable_item_barrier();
+    barrier->set_operation(m_itemBarrier->m_operation);
+    barrier->set_character(m_itemBarrier->m_character);
+    barrier->set_generation(m_itemBarrier->m_generation);
+    barrier->set_decided_health(m_itemBarrier->m_decidedHealth);
+    barrier->set_apply_health(m_itemBarrier->m_applyHealth);
+    barrier->set_cancel_health(m_itemBarrier->m_cancelHealth);
+  }
   for (auto& entity : *image.mutable_entities()) {
     const auto& actor = m_actors.at(entity.entity_id());
     auto* out = entity.mutable_combat();
@@ -89,6 +99,13 @@ void CombatSpace::save(checkpoint::SpaceImage& image) const {
     out->set_dodge_until(actor.m_dodgeUntil);
     out->set_high_request(actor.m_highRequest);
     out->set_last_action(actor.m_lastAction);
+    out->set_pending_killer(actor.m_killer);
+    out->set_character(actor.m_character);
+    out->set_pending_recipient(actor.m_pendingReward.m_recipient);
+    out->set_pending_reward_item(actor.m_pendingReward.m_item);
+    out->set_pending_reward_quantity(actor.m_pendingReward.m_quantity);
+    out->set_submitted_death(actor.m_deathSubmitted);
+    out->set_settled_death(actor.m_life == LifeState::Dead);
     for (const auto& [action, until] : actor.m_cooldowns) {
       if (until > image.tick()) (*out->mutable_cooldowns())[action] = until;
     }
@@ -118,6 +135,7 @@ void CombatSpace::save(checkpoint::SpaceImage& image) const {
     out->set_radius_meters(effect.m_rule.m_radiusMeters);
     out->set_step_meters(effect.m_rule.m_projectileStepMeters);
     out->set_health_delta(effect.m_cast.m_healthDelta);
+    out->set_reward_recipient(effect.m_cast.m_recipient);
     out->set_knockback_meters(effect.m_cast.m_knockbackMeters);
     out->set_dodge_ticks(effect.m_cast.m_dodgeTicks);
     out->set_due(effect.m_due);
@@ -132,20 +150,28 @@ void CombatSpace::save(checkpoint::SpaceImage& image) const {
 }
 
 void CombatSpace::restore(const checkpoint::SpaceImage& image,
-                          const CombatDefaults& defaults) {
-  Require(image.schema() == 2 && defaults.m_health > 0 &&
+                          const CombatDefaults& defaults,
+                          const std::map<Id, Position>& configured_spawns) {
+  Require(image.schema() == (m_economy ? 3u : 2u) && defaults.m_health > 0 &&
+              (m_economy ||
+               (!image.applied_effect_seq() && !image.has_item_barrier())) &&
               static_cast<size_t>(image.combat_effects_size()) <= MAX_PENDING,
           "invalid combat checkpoint schema or capacity");
   CombatSpace next(m_map, m_phase.m_space, m_pool);
+  if (m_economy) next.setEconomy(m_economy, m_rewards, m_itemHealth);
   for (const auto& entity : image.entities()) {
     const auto& saved = entity.combat();
     EntityBinding binding{entity.entity_id(), entity.generation(),
                           entity.session_epoch()};
     Position pos{entity.x(), entity.y(), entity.z()};
+    // Schema 2 的旧快照没有角色字段；动态入场与预置实体始终互斥。
+    const Id character =
+        configured_spawns.contains(binding.m_entity) ? 0 : binding.m_entity;
     Require(entity.has_combat() && entity.has_x() && entity.has_y() &&
                 entity.has_z() && !next.m_actors.contains(binding.m_entity) &&
-                next.bind(binding, pos, defaults) && saved.health() >= 0 &&
-                saved.resource() >= 0 &&
+                (image.schema() == 2 || saved.character() == character) &&
+                next.bind(binding, pos, defaults, character) &&
+                saved.health() >= 0 && saved.resource() >= 0 &&
                 static_cast<Id>(saved.records_size()) <= REQUEST_WINDOW,
             "invalid combat actor image");
     auto& actor = next.m_actors.at(binding.m_entity);
@@ -154,6 +180,23 @@ void CombatSpace::restore(const checkpoint::SpaceImage& image,
     actor.m_dodgeUntil = saved.dodge_until();
     actor.m_highRequest = saved.high_request();
     actor.m_lastAction = saved.last_action();
+    Require(!(saved.pending_killer() && saved.settled_death()) &&
+                (!(saved.pending_killer() || saved.settled_death()) ||
+                 (m_rewards.contains(binding.m_entity) && !saved.health())),
+            "invalid economic life image");
+    Require(!saved.submitted_death() || saved.pending_killer(),
+            "death ticket without source");
+    Require(saved.pending_killer()
+                ? saved.pending_reward_item() && saved.pending_reward_quantity()
+                : !(saved.pending_recipient() || saved.pending_reward_item() ||
+                    saved.pending_reward_quantity()),
+            "invalid pending life reward");
+    actor.m_killer = saved.pending_killer();
+    actor.m_pendingReward = {.m_item = saved.pending_reward_item(),
+                             .m_quantity = saved.pending_reward_quantity(),
+                             .m_recipient = saved.pending_recipient()};
+    actor.m_deathSubmitted = saved.submitted_death();
+    if (saved.settled_death()) actor.m_life = LifeState::Dead;
     for (const auto& [action, until] : saved.cooldowns()) {
       Require(action && until > image.tick(), "invalid cooldown image");
       actor.m_cooldowns.emplace(action, until);
@@ -233,7 +276,8 @@ void CombatSpace::restore(const checkpoint::SpaceImage& image,
                           .m_projectileStepMeters = saved.step_meters()},
                .m_cast = {.m_healthDelta = saved.health_delta(),
                           .m_knockbackMeters = saved.knockback_meters(),
-                          .m_dodgeTicks = saved.dodge_ticks()},
+                          .m_dodgeTicks = saved.dodge_ticks(),
+                          .m_recipient = saved.reward_recipient()},
                .m_due = saved.due(),
                .m_position = pos,
                .m_aimX = saved.aim_x(),
@@ -241,6 +285,25 @@ void CombatSpace::restore(const checkpoint::SpaceImage& image,
                .m_remaining = saved.remaining_meters(),
                .m_flying = saved.flying()});
   }
+  if (image.has_item_barrier()) {
+    const auto& b = image.item_barrier();
+    auto it = next.m_actors.find(b.character());
+    Require(b.operation().size() == 32 &&
+                b.operation().find_first_not_of("0123456789abcdef") ==
+                    std::string::npos &&
+                it != next.m_actors.end() &&
+                it->second.m_binding.m_generation == b.generation() &&
+                it->second.m_character == b.character() &&
+                b.decided_health() >= 0 && b.apply_health() >= 0 &&
+                b.cancel_health() >= 0,
+            "invalid durable item barrier");
+    next.m_itemBarrier =
+        ItemBarrier{b.operation(),      b.character(),    b.generation(),
+                    b.decided_health(), b.apply_health(), b.cancel_health()};
+  }
+  m_itemBarrier = std::move(next.m_itemBarrier);
+  m_effectSeq = image.applied_effect_seq();
+  m_recovering = bool(m_economy);
   m_actors = std::move(next.m_actors);
   m_grid = std::move(next.m_grid);
   m_pending = std::move(next.m_pending);

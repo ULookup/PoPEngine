@@ -66,7 +66,7 @@ std::shared_ptr<const checkpoint::SpaceImage> SceneShard::capture(
 void SceneShard::restore(Space& space, const checkpoint::SpaceImage& image,
                          const RulePackage* rules, Id new_epoch,
                          TimePoint now) {
-  Require((image.schema() == 1 || image.schema() == 2) &&
+  Require((image.schema() >= 1 && image.schema() <= 3) &&
               image.space_id() == space.m_channel.m_config.m_id &&
               image.owner_epoch() && image.owner_epoch() < new_epoch &&
               image.tick() < std::numeric_limits<std::int64_t>::max() &&
@@ -237,6 +237,8 @@ void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now) {
     reply.m_configId = command.m_rules->m_configId;
   }
   const bool active = space.m_placement == Placement::Active;
+  if (space.m_channel.m_economy)
+    space.m_channel.m_economy->activate(active ? space.m_epoch : 0);
   space.m_channel.publish(space.m_state, active ? space.m_epoch : 0,
                           active && space.m_simulation
                               ? space.m_simulation->observationFrame()

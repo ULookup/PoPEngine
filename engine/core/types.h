@@ -85,6 +85,7 @@ struct Snapshot {
   Id m_dispatched = 0;         // 已成功投递到后台队列的任务总数。
   Id m_resultCommits = 0;      // 已通过校验且在分片提交的结果总数。
   PhaseMetrics m_phases{};     // 当前发布步完整的并行查询与战斗统计。
+  bool m_durableEffects = false;  // 本地图可受理持久道具效果。
 };
 
 }  // namespace pop

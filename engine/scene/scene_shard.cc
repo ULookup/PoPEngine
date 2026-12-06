@@ -61,6 +61,7 @@ void SpaceChannel::publish(const Snapshot& snapshot, Id active_epoch,
   std::lock_guard lock(m_mutex);
   m_ownerEpoch = active_epoch;
   m_snapshot = snapshot;
+  m_snapshot.m_durableEffects = bool(m_economy);
   m_frame = std::move(frame);
 }
 
@@ -80,6 +81,10 @@ void SceneShard::addSpace(SpaceChannel& channel, TimePoint now,
     space.m_placement = Placement::Standby;
     space.m_epoch = 0;
     space.m_managed = true;
+  }
+  if (channel.m_economy) {
+    space.m_simulation->setEconomy(channel.m_economy);
+    channel.m_economy->activate(space.m_epoch);
   }
   if (channel.m_config.m_scene) {
     for (const auto& spawn : channel.m_config.m_scene->m_spawns) {
@@ -311,6 +316,7 @@ void SceneShard::step(Space& space, TimePoint now) {
   const auto& config = channel.m_config;
   auto& state = space.m_state;
 
+  constexpr Tick MAX_CHECKPOINT_LAG = std::chrono::seconds(10) / TICK_STEP;
   auto controls = channel.m_mailbox.take(Lane::Control, now, space.m_nextTick);
   std::vector<std::pair<BindEntity*, RequestStatus>> bind_replies;
   for (auto& item : controls) {
@@ -319,7 +325,6 @@ void SceneShard::step(Space& space, TimePoint now) {
       if (!item.m_expired) {
         const bool new_admission =
             !space.m_entities.contains(bind->m_binding.m_entity);
-        constexpr Tick MAX_CHECKPOINT_LAG = std::chrono::seconds(10) / TICK_STEP;
         const bool lagged = state.m_tick - space.m_savedTick > MAX_CHECKPOINT_LAG;
         const Id epoch = bind->m_ownerEpoch.value_or(INITIAL_SPACE_OWNER_EPOCH);
         status = space.m_placement == Placement::Active &&
@@ -351,6 +356,9 @@ void SceneShard::step(Space& space, TimePoint now) {
   if (active) {
     advanceEntities(space, now);
     if (space.m_simulation) {
+      space.m_simulation->allowEconomicDecisions(
+          !space.m_managed ||
+          state.m_tick - space.m_savedTick <= MAX_CHECKPOINT_LAG);
       auto receipts =
           space.m_simulation->finishStep(state.m_tick, now, inputs.m_actions);
       if (receipts.size() != inputs.m_actions.size()) {

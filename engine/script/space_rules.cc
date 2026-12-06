@@ -294,6 +294,33 @@ int StageEffect(lua_State* vm) {
   return 0;
 }
 
+// 读取规则上下文传出的无损十进制身份，拒绝浮点近似值。
+Id ReadIdentity(lua_State* vm, int index) {
+  if (lua_type(vm, index) != LUA_TSTRING)
+    luaL_argerror(vm, index, "expected decimal identity string");
+  size_t length = 0;
+  const char* value = lua_tolstring(vm, index, &length);
+  Id id = 0;
+  const auto parsed = std::from_chars(value, value + length, id);
+  if (parsed.ec != std::errc{} || parsed.ptr != value + length)
+    luaL_argerror(vm, index, "invalid decimal identity");
+  return id;
+}
+
+// 为本次动作选一个已入场角色。实体失效或为 NPC 时返回 false，规则可另选。
+int StageRecipient(lua_State* vm) {
+  auto& call =
+      *static_cast<Invocation*>(lua_touserdata(vm, lua_upvalueindex(1)));
+  if (lua_gettop(vm) != 2 || call.m_cast.m_recipient)
+    return luaL_error(vm, "invalid reward recipient selection");
+  const auto entity = ReadIdentity(vm, 1);
+  const auto generation = ReadIdentity(vm, 2);
+  if (call.m_view)
+    call.m_cast.m_recipient = call.m_view->character(entity, generation);
+  lua_pushboolean(vm, call.m_cast.m_recipient != 0);
+  return 1;
+}
+
 // 替换当前事务内的整型脚本状态。
 int StageState(lua_State* vm) {
   auto& call =
@@ -426,6 +453,7 @@ int Invoke(lua_State* vm) {
       SetCommand(vm, "sweep", QuerySweep);
     }
     SetCommand(vm, "effect", StageEffect);
+    SetCommand(vm, "reward_to", StageRecipient);
   } else {
     lua_pushliteral(vm, "move");
     lua_setfield(vm, -2, "mode");

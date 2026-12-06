@@ -247,7 +247,10 @@ class MapSimulation final : public SpaceSimulation {
     if (m_rules->combatDefaults().m_health > 0) {
       m_combat = std::make_unique<CombatSpace>(*m_map, m_spaceId, m_pool);
     }
+    m_itemHealth = config.m_itemHealth;
     for (const auto& spawn : config.m_spawns) {
+      if (spawn.m_reward.m_item)
+        m_rewards.emplace(spawn.m_binding.m_entity, spawn.m_reward);
       if (!spawn.m_binding.valid() ||
           m_map->findPath(spawn.m_position, spawn.m_position).empty() ||
           !m_spawns.emplace(spawn.m_binding.m_entity, spawn.m_position)
@@ -255,6 +258,14 @@ class MapSimulation final : public SpaceSimulation {
         throw std::invalid_argument("invalid map spawn");
       }
     }
+  }
+
+  // 经济场必须装配战斗规则。适配器在首次绑定前接入本场。
+  void setEconomy(std::shared_ptr<SceneEconomy> economy) override {
+    if (!m_combat || !economy)
+      throw std::invalid_argument("durable effects require combat rules");
+    m_economy = std::move(economy);
+    m_combat->setEconomy(m_economy, m_rewards, m_itemHealth);
   }
 
   // 同代换会话保留位置；标识进入新代时从配置的出生点重新开始。
@@ -277,7 +288,7 @@ class MapSimulation final : public SpaceSimulation {
     if (m_map->findPath(position, position).empty()) {
       return false;
     }
-    return bindActor(binding, position);
+    return bindActor(binding, position, binding.m_entity);
   }
 
   // 读取当前分片上一发布间隔内的实际阶段耗时与候选数。
@@ -320,13 +331,15 @@ class MapSimulation final : public SpaceSimulation {
       throw std::invalid_argument("checkpoint map or rules mismatch");
     }
     const bool combat = selected->combatDefaults().m_health > 0;
-    if ((image.schema() == 2) != combat) {
+    if (image.schema() != (combat ? (m_economy ? 3u : 2u) : 1u)) {
       throw std::invalid_argument("checkpoint combat schema mismatch");
     }
     std::unique_ptr<CombatSpace> next_combat;
     if (combat) {
       next_combat = std::make_unique<CombatSpace>(*m_map, m_spaceId, m_pool);
-      next_combat->restore(image, selected->combatDefaults());
+      if (m_economy)
+        next_combat->setEconomy(m_economy, m_rewards, m_itemHealth);
+      next_combat->restore(image, selected->combatDefaults(), m_spawns);
     }
     auto next = makeFrame();
     for (const auto& entity : image.entities()) {
@@ -347,6 +360,7 @@ class MapSimulation final : public SpaceSimulation {
         actor.m_health = state.m_health;
         actor.m_resource = state.m_resource;
         actor.m_actionId = state.m_lastAction;
+        actor.m_deathPending = state.m_killer != 0;
       }
       next->place(actor);
     }
@@ -404,7 +418,8 @@ class MapSimulation final : public SpaceSimulation {
     if (!input) {
       return {};
     }
-    if (input->m_state.front() == std::byte{'0'}) {
+    if ((m_combat && !m_combat->canMove(binding.m_entity)) ||
+        input->m_state.front() == std::byte{'0'}) {
       publishInput(binding.m_entity, input->m_seq);
       return {};
     }
@@ -467,7 +482,8 @@ class MapSimulation final : public SpaceSimulation {
     if (!m_combat) {
       return SpaceSimulation::finishStep(tick, now, actions);
     }
-    auto results = m_combat->step(tick, now, m_destinations, actions, *m_rules);
+    auto results = m_combat->step(tick, now, m_destinations, actions, *m_rules,
+                                  m_allowEconomicDecisions);
     for (const auto& [id, actor] : m_combat->actors()) {
       const auto& prior = m_frame->m_actors.at(id);
       auto seq = m_inputSeqs.find(id);
@@ -477,7 +493,8 @@ class MapSimulation final : public SpaceSimulation {
           actor.m_health,
           actor.m_resource,
           seq == m_inputSeqs.end() ? prior.m_inputSeq : seq->second,
-          actor.m_lastAction};
+          actor.m_lastAction,
+          actor.m_killer != 0};
       if (prior != state) {
         writableFrame().place(state);
       }
@@ -521,10 +538,11 @@ class MapSimulation final : public SpaceSimulation {
 
  private:
   // 一起安装可控身份、临时战斗状态和观察帧，同代重连从原位姿继续。
-  bool bindActor(EntityBinding binding, Position position) {
+  bool bindActor(EntityBinding binding, Position position, Id character = 0) {
     PublishedActor actor{binding, position};
     if (m_combat) {
-      if (!m_combat->bind(binding, position, m_rules->combatDefaults())) {
+      if (!m_combat->bind(binding, position, m_rules->combatDefaults(),
+                          character)) {
         return false;
       }
       const auto& state = m_combat->actors().at(binding.m_entity);
@@ -532,6 +550,7 @@ class MapSimulation final : public SpaceSimulation {
       actor.m_health = state.m_health;
       actor.m_resource = state.m_resource;
       actor.m_actionId = state.m_lastAction;
+      actor.m_deathPending = state.m_killer != 0;
     }
     writableFrame().place(actor);
     return true;
@@ -589,6 +608,9 @@ class MapSimulation final : public SpaceSimulation {
   std::unique_ptr<SpaceRules> m_rules;  // 分片 VM 内独立的本场规则。
   std::shared_ptr<MapFrame> m_frame;             // 当前整步的实体与空间索引。
   std::map<Id, Position> m_spawns;               // 已配置实体的出生位置。
+  std::shared_ptr<SceneEconomy> m_economy;       // 本场非阻塞的经济接口。
+  std::map<Id, LifeReward> m_rewards;     // 恢复战斗模型时重新安装的游戏奖励。
+  std::map<Id, int> m_itemHealth;         // 此地图认可的消耗品效果。
   std::unique_ptr<CombatSpace> m_combat;  // 配有战斗规则时持有整场权威状态。
   std::map<Id, Position> m_destinations;  // 同一 Tick 待联合裁定的移动意图。
   std::map<Id, Id> m_inputSeqs;           // 对应本步连续输入的处理水位。
