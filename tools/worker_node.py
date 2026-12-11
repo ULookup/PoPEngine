@@ -57,6 +57,7 @@ def main():
         parser.add_argument("--" + arg, required=True)
     parser.add_argument("--scene-endpoint", help="供网关投递输入和复制查询的实时地址")
     parser.add_argument("--attach-endpoint", help="供 Player 安装绑定的 Scene RPC 地址")
+    parser.add_argument("--player-endpoint", help="承载此角色分片的 Player RPC 地址")
     args = parser.parse_args()
     stopping = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -70,6 +71,9 @@ def main():
     with supervised(args.worker, args.config, "game_worker") as (child, instance):
         descriptor = dict(instance=instance, endpoint=args.endpoint,
                           artifact=args.artifact)
+        if args.player_endpoint:
+            descriptor.update(player=args.player_endpoint,
+                              player_shard=int(os.environ.get("POP_ASSET_PLAYER_SHARD", "0")))
         if args.attach_endpoint:
             descriptor["attach"] = args.attach_endpoint
         if args.scene_endpoint:

@@ -98,6 +98,7 @@ void CombatSpace::save(checkpoint::SpaceImage& image) const {
     out->set_resource(actor.m_resource);
     out->set_dodge_until(actor.m_dodgeUntil);
     out->set_high_request(actor.m_highRequest);
+    out->set_departed_request(actor.m_departedRequest);
     out->set_last_action(actor.m_lastAction);
     out->set_pending_killer(actor.m_killer);
     out->set_character(actor.m_character);
@@ -149,6 +150,66 @@ void CombatSpace::save(checkpoint::SpaceImage& image) const {
   }
 }
 
+std::string CombatSpace::depart(EntityBinding binding, Tick tick,
+                                const CombatDefaults& rules) {
+  const auto& actor = m_actors.at(binding.m_entity);
+  Require(actor.m_binding == binding && actor.m_character &&
+              !itemLocked(actor) && !m_recovering,
+          "avatar awaits settlement");
+  checkpoint::AvatarCarry image;
+  image.set_character(actor.m_character);
+  image.set_generation(binding.m_generation);
+  image.set_high_request(actor.m_highRequest);
+  if (rules.m_transferHealth) image.set_health(actor.m_health);
+  if (rules.m_transferResource) image.set_resource(actor.m_resource);
+  if (rules.m_transferDodge && actor.m_dodgeUntil > tick)
+    image.set_dodge_ticks(actor.m_dodgeUntil - tick);
+  if (rules.m_transferCooldowns) {
+    for (const auto& [action, until] : actor.m_cooldowns)
+      if (until > tick)
+        (*image.mutable_cooldown_ticks())[action] = until - tick;
+  }
+  Require(image.ByteSizeLong() <= 4096, "avatar transfer exceeds budget");
+  auto bytes = image.SerializeAsString();
+  removeAvatar(binding.m_entity);
+  return bytes;
+}
+
+void CombatSpace::removeAvatar(Id entity) {
+  std::erase_if(m_pending, [&](const auto& effect) {
+    return effect.m_source.m_entity == entity || effect.m_target == entity;
+  });
+  m_outstanding = m_pending.size();
+  if (m_itemBarrier && m_itemBarrier->m_character == entity)
+    m_itemBarrier.reset();
+  m_actors.erase(entity);
+  m_grid.erase(entity);
+  m_threats.erase(entity);
+  m_overflow.erase(entity);
+  for (auto& [target, notices] : m_threats) {
+    std::erase_if(
+        notices, [&](const auto& notice) { return notice.m_source == entity; });
+  }
+}
+
+void CombatSpace::importAvatar(EntityBinding binding, Tick tick,
+                               const std::string& carry) {
+  checkpoint::AvatarCarry image;
+  Require(image.ParseFromString(carry) &&
+              binding.m_entity == image.character() &&
+              binding.m_generation == image.generation() &&
+              image.health() >= 0 && image.resource() >= 0,
+          "invalid avatar transfer image");
+  auto& actor = m_actors.at(binding.m_entity);
+  if (image.has_health()) actor.m_health = image.health();
+  if (image.has_resource()) actor.m_resource = image.resource();
+  actor.m_departedRequest = image.high_request();
+  actor.m_highRequest = image.high_request();
+  actor.m_dodgeUntil = tick + image.dodge_ticks();
+  for (const auto& [action, remaining] : image.cooldown_ticks())
+    actor.m_cooldowns[action] = tick + remaining;
+}
+
 void CombatSpace::restore(const checkpoint::SpaceImage& image,
                           const CombatDefaults& defaults,
                           const std::map<Id, Position>& configured_spawns) {
@@ -179,6 +240,7 @@ void CombatSpace::restore(const checkpoint::SpaceImage& image,
     actor.m_resource = saved.resource();
     actor.m_dodgeUntil = saved.dodge_until();
     actor.m_highRequest = saved.high_request();
+    actor.m_departedRequest = saved.departed_request();
     actor.m_lastAction = saved.last_action();
     Require(!(saved.pending_killer() && saved.settled_death()) &&
                 (!(saved.pending_killer() || saved.settled_death()) ||
@@ -213,9 +275,9 @@ void CombatSpace::restore(const checkpoint::SpaceImage& image,
       Require(actor.m_history.emplace(r.request(), record).second,
               "duplicate combat request image");
     }
-    Require(
-        !actor.m_highRequest || actor.m_history.contains(actor.m_highRequest),
-        "combat retry window missing high watermark");
+    Require(actor.m_highRequest == actor.m_departedRequest ||
+                actor.m_history.contains(actor.m_highRequest),
+            "combat retry window missing high watermark");
   }
 
   std::set<std::pair<Id, Id>> pending;

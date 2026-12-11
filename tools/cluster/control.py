@@ -67,12 +67,33 @@ class Cluster:
         return self._db(action, holder=holder, term=term, candidate=revision,
                         **params)
 
+    def player_transfer(self, character, transfer_id):
+        """从角色分片读取原持有者、目标实例和已提交代次。"""
+        return self._db("player_query", character=character, transfer_id=_identifier(transfer_id))
+
+    def draining_players(self, holder, term, source, target, shard, shards):
+        """封闭首次迁入，并返回本分片仍需逐一交接的一页已有角色。"""
+        return self._control("player_drain", holder, term, character=shard or shards,
+                             source=_identifier(source), target=_identifier(target))
+
+    def move_player(self, holder, term, character, source, epoch, target, transfer_id):
+        """用同一候选身份申请角色分片租约，再沿角色守卫行交接所有写入。"""
+        return self._control("player_move", holder, term, character=character,
+                             source=_identifier(source), target=_identifier(target),
+                             epoch=epoch, transfer_id=_identifier(transfer_id))
+
     def register(self, instance, descriptor):
         """节点代理每次根据实际子进程状态续注册，停止后键自动过期。"""
         key = "workers/" + _identifier(instance)
         _, version, _ = self._entry(key)
         if not self._cas(key, version, descriptor, ttl=15):
             raise RuntimeError("worker registration raced")
+        if descriptor.get("player"):
+            # 分片入口退役时，Gateway 可借同库的其他实例解析当前角色持有者。
+            key = f"player-shards/{descriptor['player_shard']}/{instance}"
+            _, version, _ = self._entry(key)
+            if not self._cas(key, version, descriptor["player"], ttl=15):
+                raise RuntimeError("player shard registration raced")
 
     def worker(self, instance):
         """返回仍有租约的 Worker 端点、预热状态和制品。"""
@@ -159,13 +180,27 @@ class Cluster:
     @trace_store
     def save(self, space, instance, epoch, tick, payload):
         """后台上传并回读核对恢复包，主库事务内校验写权与单调 Tick 后登记。"""
+        digest = self.save_package(payload)
+        return self._db("save", space=space, instance=_identifier(instance),
+                        epoch=epoch, tick=tick, digest=digest)
+
+    def save_package(self, payload):
+        """将最终交接包保存且回读，先于世界分片登记持久引用。"""
         if not payload or len(payload) > 8 * 1024 * 1024:
             raise ValueError("invalid checkpoint size")
         digest = hashlib.sha256(payload).hexdigest()
         self._run("s3", "put", digest, data=payload)
         self.load(digest)
-        return self._db("save", space=space, instance=_identifier(instance),
-                        epoch=epoch, tick=tick, digest=digest)
+        return digest
+
+    def avatar_step(self, action, holder, term, transfer_id, **params):
+        """世界分片复核控制租约并串行提交单角色的阶段转换。"""
+        return self._control("avatar_" + action, holder, term,
+                             transfer_id=_identifier(transfer_id), **params)
+
+    def pending_avatar(self, space):
+        """仅部署启用游戏换图端点时装配；每一轮推进一个稳定业务号。"""
+        return self._db("avatar_next", space=space)
 
     def load(self, digest):
         """恢复前核对持久引用的内容摘要，拒绝缺失及损坏的对象。"""
@@ -204,6 +239,18 @@ class Cluster:
     def activate(self, holder, term, transfer_id):
         """目标实例确认激活后持久登记；代次变化使旧激活结果失效。"""
         return self._control("activate", holder, term, transfer_id=_identifier(transfer_id))
+
+    def clean(self, holder, term, transfer_id):
+        """源进程已回收且后继检查点已持久化时结束交接，原号继续可查。"""
+        tx = self.transfer(transfer_id)
+        if not tx or tx["state"] not in ("ACTIVATED", "CLEANED"):
+            raise RuntimeError("transfer is not activated")
+        if tx["state"] == "CLEANED":
+            return tx
+        proof = self.exit_proof(tx["source"])
+        if not proof or proof.get("instance") != tx["source"] or not isinstance(proof.get("returncode"), int):
+            raise RuntimeError("source exit is unconfirmed")
+        return self._control("clean", holder, term, transfer_id=_identifier(transfer_id), evidence=proof)
 
     def cancel(self, holder, term, transfer_id):
         """提交前持久取消交接，源经查询守卫后才可恢复运行。"""

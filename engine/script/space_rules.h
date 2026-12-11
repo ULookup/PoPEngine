@@ -41,6 +41,10 @@ struct CombatDefaults {
   int m_resource = 0;            // 新生命周期可用的临时动作资源。
   float m_bodyRadiusMeters = 0;  // 实体水平碰撞半径，单位米。
   bool m_blocking = false;       // 是否启用角色间的移动阻挡。
+  bool m_transferHealth = false;     // 游戏是否携带生命值换图。
+  bool m_transferResource = false;   // 游戏是否携带临时资源换图。
+  bool m_transferCooldowns = false;  // 游戏是否携带本角色的剩余冷却。
+  bool m_transferDodge = false;      // 游戏是否携带剩余闪避时间。
 };
 
 // 启动时加载的不可变资源，版本与地图和当前 Space 绑定。

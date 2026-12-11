@@ -79,9 +79,9 @@ class Client:
                   f"request_id: 1 ticket: {quoted(bytes.fromhex(ticket))}")
         return self.result(1).get("status")
 
-    def enter(self, character, rid, reconnect=False):
+    def enter(self, character, rid, reconnect=False, space=SPACE):
         self.send("EnterWorld", "RECONNECT" if reconnect else "ENTER_WORLD",
-                  f"request_id: {rid} character_id: {character} space_id: {SPACE}")
+                  f"request_id: {rid} character_id: {character} space_id: {space}")
         return self.result(rid)
 
     def sample(self, query):
@@ -114,6 +114,8 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
     identities = ["worker", "gateway", "localhost", "coordinator", "platform"]
     if domain == "Season":
         identities.append("season-game")
+    if domain == "Recovery":
+        identities.append("map-game")
     issue_certificates(root, identities)
     os.environ.update(POP_CLUSTER_STORE=str(build / "cluster_store"),
                       POP_CLUSTER_WORKER=str(build / "cluster_worker"),
@@ -188,19 +190,36 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
         if broker_outage:
             map_config["economy"] = {"item_health": {51: 7}}
             map_config["entities"][0].update(x=4, z=8, reward={"item": 53, "quantity": 3})
-        world = worker_config([dict(space_id=SPACE, scene_shard=0, scene=map_config)])
-        world.update(network=dict(scene=scene, tls=tls_files(root, "worker", "gateway")),
-                     cluster=dict(rpc=admin, tls=tls_files(root, "worker", "coordinator"), artifact="phase6"),
-                     sessions=worker_sessions(scene_player, attach))
-        worker = Service(stack, sys.executable, "-B", ROOT/"tools/worker_node.py",
-                         "--worker", build/"game_worker", "--config", config("scene", world),
-                         "--artifact", "phase6", "--endpoint", f"127.0.0.1:{admin['port']}",
-                         "--scene-endpoint", f"127.0.0.1:{scene['port']}",
-                         "--attach-endpoint", f"127.0.0.1:{attach['port']}")
-        instance = worker.line("event=worker_registered").split("instance=")[1]
+        def scene_node(name, scene, attach, admin, scene_player):
+            """启动一台独立的、具有节点退出证明和动态入场能力的 Worker。"""
+            spaces = [dict(space_id=SPACE, scene_shard=0, scene=map_config)]
+            if domain == "Recovery":
+                spaces.append(dict(space_id=SPACE + 1, scene_shard=0, scene=map_config))
+            world = worker_config(spaces)
+            world.update(network=dict(scene=scene, tls=tls_files(root, "worker", "gateway")),
+                         cluster=dict(rpc=admin, tls=tls_files(root, "worker", "coordinator"), artifact="phase6"),
+                         sessions=worker_sessions(scene_player, attach))
+            if domain == "Recovery":
+                world["cluster"]["releases"] = {"combat-next": {
+                    "rule_config_file": str(fixtures/"combat_reversed.pb"),
+                    "rules_file": str(fixtures/"combat.lua")}}
+            process = Service(stack, sys.executable, "-B", ROOT/"tools/worker_node.py",
+                              "--worker", build/"game_worker", "--config", config(name, world),
+                              "--artifact", "phase6", "--endpoint", f"127.0.0.1:{admin['port']}",
+                              "--scene-endpoint", f"127.0.0.1:{scene['port']}",
+                              "--attach-endpoint", f"127.0.0.1:{attach['port']}",
+                              "--player-endpoint", f"127.0.0.1:{scene_player['port']}")
+            return process, process.line("event=worker_registered").split("instance=")[1]
+
+        worker, instance = scene_node("scene", scene, attach, admin, scene_player)
+        if domain == "Recovery":
+            successor, next_instance = scene_node("successor", *(endpoint() for _ in range(4)))
         shard = worker_config([])
         shard.update(network=dict(scene=endpoint(), tls=tls_files(root, "worker", "gateway")),
                      sessions=worker_sessions(player, endpoint()))
+        if domain == "Recovery":
+            home_admin = endpoint()
+            shard["cluster"] = dict(rpc=home_admin, tls=tls_files(root, "worker", "coordinator"), artifact="phase6")
         player_config = config("player", shard)
         if domain == "Market":
             # 首个 GameWorker 同时承载场景和偶数角色，另一个实际 Player 独占奇数角色库。
@@ -209,11 +228,22 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
                 stack.enter_context(running_role(build / "game_worker", player_config))
         else:
             players = [player]
-            stack.enter_context(running_role(build / "game_worker", player_config))
+            home = stack.enter_context(ExitStack())
+            if domain == "Recovery":
+                node = Service(home, sys.executable, "-B", ROOT/"tools/worker_node.py",
+                               "--worker", build/"game_worker", "--config", player_config, "--artifact", "phase6",
+                               "--endpoint", f"127.0.0.1:{home_admin['port']}", "--player-endpoint", f"127.0.0.1:{player['port']}")
+                node.line("event=worker_registered")
+            else:
+                home.enter_context(running_role(build / "game_worker", player_config))
         ctl = [sys.executable, "-B", ROOT/"tools/space_manager.py", "--socket", root/"control.sock"]
+        control_sessions = dict(listen=rpc(control, "coordinator", "worker"))
+        if domain == "Recovery":
+            authority = endpoint()
+            control_sessions["map_authority"] = rpc(authority, "coordinator", "map-game")
         ctl_config = config("control", dict(role="control", log_entries=128,
             network=dict(rpc=endpoint(), tls=tls_files(root, "coordinator", "worker")),
-            sessions=dict(listen=rpc(control, "coordinator", "worker"))))
+            sessions=control_sessions))
         manager = Service(stack, *ctl, "serve", "--control", build/"control", "--config", ctl_config)
         manager.line("coordinator_ready")
         subprocess.run([*ctl, "place", str(SPACE), instance], check=True, timeout=15, capture_output=True)
@@ -243,6 +273,14 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
                 require(status in ("SESSION_READY", "SESSION_REJECTED"), f"uncertain bind {status}")
                 return status == "SESSION_READY"
 
+        if domain == "Recovery":
+            from session_recovery import check_recovery
+            subprocess.run([*ctl, "place", str(SPACE + 1), next_instance], check=True,
+                           timeout=15, capture_output=True)
+            sql(f"INSERT INTO admission_space VALUES({SPACE + 1},2,2,0,6,TRUE)")
+            check_recovery(tcp_client, ports, issue, sql, ctl, worker, next_instance,
+                           root, build, authority["port"], manager, home.close)
+            return
         if domain == "Community":
             from community_client import check_community
             from public_client import check_selection
@@ -368,8 +406,8 @@ if __name__ == "__main__":
                     sql(f"SOURCE storage/{schema}.sql\nUSE phase6_player;\n"
                         f"SOURCE storage/{schema}_player.sql\n")
                     exercise(root, build, compiler, nginx, sql, redis, domain=domain)
-            elif domain == "--assets":
+            elif domain in ("--assets", "Recovery"):
                 with asset_dependencies(sql) as outage:
-                    exercise(root, build, compiler, nginx, sql, redis, outage)
+                    exercise(root, build, compiler, nginx, sql, redis, outage, domain)
             else:
                 exercise(root, build, compiler, nginx, sql, redis)

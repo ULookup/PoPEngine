@@ -40,7 +40,7 @@ def main():
                     if tx["new_epoch"] == owner["epoch"]:
                         if tx["state"] == "COMMITTED":
                             owner = None
-                        elif tx["state"] == "ACTIVATED":
+                        elif tx["state"] in ("ACTIVATED", "CLEANED"):
                             transfer_id = tx["transfer_id"]
                             route_trace = (f" transfer_id={transfer_id}"
                                            f" trace_id={transfer_trace_id(transfer_id)}")

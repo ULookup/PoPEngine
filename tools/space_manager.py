@@ -215,11 +215,61 @@ class Manager:
               epoch=tx["new_epoch"], target=target, recovery_tick=tx["tick"])
         return tx
 
+    def advance_avatar(self, tx):
+        """按世界分片的原交接号继续，提交后只可完成目标激活。"""
+        xid, src, dst = tx["transfer_id"], tx["source"], tx["target"]
+
+        def step(action, **args):
+            return self.store.avatar_step(action, self.holder, self.term(), xid, **args)
+
+        if tx["state"] == "REQUESTED":
+            tx = step("prepare")
+        if tx["state"] not in ("PREPARING", "COPYING", "COMMITTED"):
+            return tx
+        source, target = self.store.owner(src), self.store.owner(dst)
+        def rpc(owner, action):
+            return self.rpc(owner["instance"], action, owner["space"], owner["epoch"], operation=xid)
+        if tx["state"] == "PREPARING":
+            if self.store.exit_proof(source["instance"]) or self.store.exit_proof(target["instance"]):
+                return step("cancel")
+            try:
+                rpc(target, "INSPECT_ARRIVAL")
+            except RuntimeError as error:
+                if str(error) in ("target refuses avatar spawn", "target draining"):
+                    return step("cancel")
+                raise
+            tx = step("ready")
+        if tx["state"] == "COPYING":
+            if self.store.exit_proof(source["instance"]):
+                return step("cancel")
+            final = rpc(source, "DEPART_AVATAR")
+            image = base64.b64decode(final["checkpoint"], validate=True)
+            digest = self.store.save_package(image)
+            tx = step("commit", source_instance=source["instance"], target_instance=target["instance"],
+                      digest=digest, carry={"image": image.hex()})
+        if tx["state"] == "COMMITTED":
+            if self.store.load(tx["digest"]).hex() != tx["carry"]["image"]:
+                raise RuntimeError("map transfer package mismatch")
+            if not self.store.exit_proof(source["instance"]):
+                rpc(source, "FINISH_DEPARTURE")
+            rpc(target, "ARRIVE_AVATAR")
+            tx = step("activate")
+            event("avatar_transfer_activated", transfer_id=xid, character=tx["character"],
+                  source=src, target=dst, avatar_epoch=tx["old_epoch"]+1)
+        return tx
+
     def maintain(self, space):
         """按原交接或发布决定续做，并持久保存该 Space 本轮完整边界。"""
         with self.space_lock(space):
             try:
                 owner = self.store.owner(space)
+                if owner["avatar_pending"]:
+                    tx = self.store.pending_avatar(space)
+                    if tx:
+                        try:
+                            self.advance_avatar(tx)
+                        except Exception as error:
+                            event("avatar_transfer_wait", transfer_id=tx["transfer_id"], space=space, reason=str(error))
                 if owner["transfer_id"]:
                     tx = self.store.transfer(owner["transfer_id"])
                     if tx["state"] == "CANCELLED":
@@ -252,10 +302,46 @@ class Manager:
             return self.release(space, request["package"], request["release_id"])
         if action == "checkpoint":
             return self.checkpoint(space)
+        if action == "evacuate-players":
+            source, target = request["source"], request["instance"]
+            old = self.store.worker(source)
+            if not old:
+                raise RuntimeError("source registration unavailable")
+            if not old.get("player"):
+                return {"moved": 0}
+            new = self.store.worker(target)
+            shard = old["player_shard"]
+            shards = int(os.environ.get("POP_ASSET_PLAYER_SHARDS", "1"))
+            if not new or not new.get("player") or new["player_shard"] != shard or not 0 <= shard < shards:
+                raise RuntimeError("target Player unavailable for this shard")
+            batch = self.store.draining_players(self.holder, self.term(), source, target, shard, shards)
+            for character, epoch in batch:
+                self.execute(dict(command="move-player", character=character, source=source, epoch=epoch,
+                                  instance=target, transfer_id=f"roll-player-{character}-{epoch}"))
+            return {"moved": len(batch)}
+        if action in ("move-player", "player-transfer"):
+            character = int(request["character"])
+            xid = request["transfer_id"]
+            if action == "player-transfer":
+                return self.store.player_transfer(character, xid)
+            prior = self.store.player_transfer(character, xid)
+            if not prior:
+                target = self.store.worker(request["instance"])
+                shards = int(os.environ.get("POP_ASSET_PLAYER_SHARDS", "1"))
+                if not target or not target.get("player") or target.get("player_shard") != character % shards:
+                    raise RuntimeError("target Player unavailable for this shard")
+            result = self.store.move_player(self.holder, self.term(), character,
+                                            request["source"], int(request["epoch"]),
+                                            request["instance"], xid)
+            event("player_transfer_committed", transfer_id=xid, character=character,
+                  target=result["target"], player_epoch=result["new_epoch"])
+            return result
         if action == "owners":
             return self.store.owners()
         if action == "owner":
             return self.store.owner(space)
+        if action == "clean":
+            return self.store.clean(self.holder, self.term(), request["transfer_id"])
         if action == "cancel":
             return self.cancel(request["transfer_id"])
         if action == "transfer":
@@ -374,8 +460,11 @@ def main():
     for name, fields in {"owners": (), "place": ("space", "instance"),
                          "move": ("space", "instance", "transfer_id"),
                          "release": ("space", "package", "release_id"),
+                         "move-player": ("character", "source", "epoch", "instance", "transfer_id"),
+                         "player-transfer": ("character", "transfer_id"),
+                         "evacuate-players": ("source", "instance"),
                          "drain": ("instance",), "transfer": ("transfer_id",),
-                         "cancel": ("transfer_id",),
+                         "cancel": ("transfer_id",), "clean": ("transfer_id",),
                          "checkpoint": ("space",), "owner": ("space",)}.items():
         sub = actions.add_parser(name)
         for field in fields:

@@ -29,7 +29,7 @@ proc: BEGIN
         AND ((s.owner_epoch=1 AND s.last_transfer IS NULL) OR EXISTS (
           SELECT 1 FROM space_transfer t WHERE t.transfer_id=s.last_transfer
             AND t.space_id=space_key AND t.target_instance=src
-            AND t.new_epoch=old_epoch AND t.state IN ('COMMITTED','ACTIVATED'))));
+            AND t.new_epoch=old_epoch AND t.state IN ('COMMITTED','ACTIVATED','CLEANED'))));
   ELSEIF op IN ('check_freeze','check_resume') THEN
     -- 对照原操作、Space 与源代次。迟到的冻结和较老的取消均不可改变执行状态。
     SET result = (SELECT CAST(COUNT(*) AS JSON) FROM space_guard s
@@ -77,7 +77,7 @@ proc: BEGIN
         INSERT INTO space_guard(space_id,worker_instance_id,owner_epoch,
           desired_instance) VALUES(space_key,src,1,src)
           ON DUPLICATE KEY UPDATE space_id=space_guard.space_id;
-      ELSEIF op IN ('copying','frozen','commit','activate','cancel') THEN
+      ELSEIF op IN ('copying','frozen','commit','activate','cancel','clean') THEN
         SET space_key=(SELECT space_id FROM space_transfer WHERE transfer_id=xid);
       END IF;
       SELECT worker_instance_id,owner_epoch,pending_transfer,
@@ -125,13 +125,16 @@ proc: BEGIN
             (result->>'$.package' <=> req->>'$.package')) THEN
           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='release ID parameter conflict';
         END IF;
-      ELSEIF op IN ('begin','copying','frozen','commit','activate','cancel') THEN
+      ELSEIF op IN ('begin','copying','frozen','commit','activate','cancel','clean') THEN
         SELECT state INTO phase FROM space_transfer WHERE transfer_id=xid FOR UPDATE;
         SET transfer_row=(SELECT t.result FROM cluster_transfer t WHERE transfer_id=xid);
         IF op='begin' THEN
           IF phase IS NULL THEN
             IF NOT ((src <=> current_owner) AND (old_epoch <=> db_epoch)) OR
-                pending IS NOT NULL OR dst=src THEN
+                pending IS NOT NULL OR dst=src OR EXISTS(SELECT 1 FROM space_transfer
+                  WHERE space_id=space_key AND state='COMMITTED') OR EXISTS(SELECT 1 FROM avatar_transfer
+                  WHERE (source_space=space_key OR target_space=space_key) AND
+                    state IN ('PREPARING','COPYING')) THEN
               SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='transfer writer fenced';
             END IF;
             INSERT INTO space_transfer(transfer_id,space_id,source_instance,
@@ -192,8 +195,17 @@ proc: BEGIN
               db_epoch=CAST(transfer_row->>'$.new_epoch' AS UNSIGNED) AND
               current_owner=transfer_row->>'$.target' THEN
             UPDATE space_transfer SET state='ACTIVATED' WHERE transfer_id=xid;
-          ELSEIF phase<>'ACTIVATED' THEN
+          ELSEIF phase NOT IN ('ACTIVATED','CLEANED') THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='activation fenced';
+          END IF;
+        ELSEIF op='clean' THEN
+          IF phase='ACTIVATED' AND saved_epoch>=CAST(transfer_row->>'$.new_epoch' AS UNSIGNED)
+             AND db_tick>CAST(transfer_row->>'$.tick' AS UNSIGNED)
+             AND evidence->>'$.instance'=transfer_row->>'$.source'
+             AND JSON_TYPE(evidence->'$.returncode')='INTEGER' THEN
+            UPDATE space_transfer SET state='CLEANED' WHERE transfer_id=xid;
+          ELSEIF phase<>'CLEANED' THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='source exit or successor checkpoint missing';
           END IF;
         ELSEIF op='cancel' THEN
           IF phase IN ('PREPARING','COPYING','FROZEN') AND pending=xid

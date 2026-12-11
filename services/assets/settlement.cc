@@ -46,7 +46,8 @@ SettlementResult Read(const YAML::Node& value) {
           value["item"].as<Id>(0),
           value["quantity"].as<Id>(0),
           value["sequence"].as<Id>(0),
-          value["health"].as<int>(0)};
+          value["health"].as<int>(0),
+          value["prior_visit"].as<bool>(false)};
 }
 
 // 写事务或查询失去结果时调用方以同一稳定身份继续查询。

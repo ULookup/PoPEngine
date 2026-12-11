@@ -507,7 +507,11 @@ RulePackage LoadRulePackage(const std::filesystem::path& config_path,
     package.m_combat = {.m_health = combat.health(),
                         .m_resource = combat.resource(),
                         .m_bodyRadiusMeters = combat.body_radius_meters(),
-                        .m_blocking = combat.blocking()};
+                        .m_blocking = combat.blocking(),
+                        .m_transferHealth = combat.transfer_health(),
+                        .m_transferResource = combat.transfer_resource(),
+                        .m_transferCooldowns = combat.transfer_cooldowns(),
+                        .m_transferDodge = combat.transfer_dodge()};
     package.m_actions.reserve(combat.actions_size());
     for (const auto& action : combat.actions()) {
       package.m_actions.push_back(

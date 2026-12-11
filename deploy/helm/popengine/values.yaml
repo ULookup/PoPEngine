@@ -16,6 +16,9 @@ tlsSecrets:
 config: {}
 # 已有的只读资源 PVC。自定义 Worker 配置可引用 /opt/pop/resources 下的文件。
 workerResourcesClaim: ""
+# 启用会话时填写与自定义 GameWorker sessions 配置相同的两个监听端口。
+workerPlayerPort: 0
+workerAttachPort: 0
 otlpEndpoint: ""
 resources:
   requests: {cpu: 100m, memory: 96Mi}

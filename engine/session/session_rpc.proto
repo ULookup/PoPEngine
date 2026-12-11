@@ -11,7 +11,13 @@ service Platform {
 service Auth {
   rpc Consume(Ticket) returns (Identity);
 }
+// 分片稳定入口读取角色主写库的实际承载，Gateway 使用同一认证配置访问目标。
+message PlayerLocation {
+  string host = 1;  // 空地址表示继续使用已连接的分片入口。
+  uint32 port = 2;  // 目标 Worker 登记的 Player RPC 端口。
+}
 service Player {
+  rpc Locate(Entry) returns (PlayerLocation);
   rpc Select(Entry) returns (Outcome);
   rpc Authorize(PublicCall) returns (Outcome);
   rpc Claim(PublicCall) returns (pop.business.Reply);
@@ -89,4 +95,28 @@ message PublicCall {
   Entry identity = 1;
   uint64 session_epoch = 2;
   pop.business.Request request = 3;
+}
+
+// 授权游戏服务登记或查询同一 World 的显式换图。
+service MapAuthority {
+  rpc RequestMove(MapMove) returns (MapProgress);
+  rpc QueryMove(MapOperation) returns (MapProgress);
+}
+message MapOperation { string transfer_id = 1; }
+message MapMove {
+  string transfer_id = 1;     // 游戏首次调用前保存的稳定操作号。
+  uint64 character = 2;
+  uint64 source_space = 3;
+  uint64 target_space = 4;
+  uint64 avatar_owner_epoch = 5;  // 初次入场为 1，用于隔离旧授权。
+  string operator_id = 6;       // 游戏服务核实的 GM 标识，自动换图留空。
+  string audit_reason = 7;      // GM 操作与操作者一起登记的原因。
+}
+message MapProgress {
+  string transfer_id = 1;
+  string state = 2;   // REQUESTED、PREPARING、COPYING、COMMITTED、ACTIVATED 或 CANCELLED。
+  uint64 character = 3;
+  uint64 target_space = 4;
+  uint64 avatar_owner_epoch = 5;  // ACTIVATED 后供下次换图申请。
+  string reason = 6;
 }

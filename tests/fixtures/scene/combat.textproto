@@ -7,6 +7,7 @@ combat {
   health: 100
   resource: 100
   body_radius_meters: 0.35
+  transfer_health: true
   blocking: true
   actions { action_id: 1 priority: 1 query: INSTANT range_meters: 18 }
   actions { action_id: 2 priority: 0 query: SELF }

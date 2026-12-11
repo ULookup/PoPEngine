@@ -20,6 +20,7 @@ struct AdmissionRequest {
   std::string m_connection;  // Gateway 生成的 32 位小写十六进制连接身份。
   bool m_reconnect;          // 新连接是否申请接替此角色的现有会话。
   Id m_match = 0;            // 首次匹配入场对应组局号，普通入场与重连为零。
+  std::string m_playerInstance{};  // 本次调用实际执行的角色 Worker。
 };
 
 // 世界协调器在事务中读取的实际归属和为该角色预留的位姿。

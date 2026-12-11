@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS admission_seat (
   session_epoch BIGINT UNSIGNED NOT NULL,
   connection_id CHAR(32) NOT NULL,
   has_avatar BOOLEAN NOT NULL DEFAULT FALSE,
+  avatar_owner_epoch BIGINT UNSIGNED NOT NULL DEFAULT 1,
+  last_avatar_transfer VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin,
   state ENUM('RESERVED','ACTIVE','CANCELLED') NOT NULL,
   reason VARCHAR(96) NOT NULL DEFAULT '',
   worker_instance_id VARCHAR(96) NOT NULL,
@@ -104,8 +106,11 @@ proc: BEGIN
     SET route_ready=NOT(current_worker IS NULL OR pending_id IS NOT NULL OR
        (current_epoch<>1 AND last_id IS NULL) OR
        (last_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM space_transfer
-         WHERE transfer_id=last_id AND state='ACTIVATED' AND space_id=target
+         WHERE transfer_id=last_id AND state IN ('ACTIVATED','CLEANED') AND space_id=target
            AND new_epoch=current_epoch AND target_instance=current_worker)));
+    IF EXISTS(SELECT 1 FROM avatar_transfer WHERE active_character=who) THEN
+      SET result_code='retry',result_reason='map_transfer_in_progress'; LEAVE work;
+    END IF;
     IF previous_epoch>epoch_value OR
        (epoch_value=previous_epoch AND (previous_id<>rid OR previous_conn<>conn
           OR previous_space<>target OR previous_account<>acct)) THEN
@@ -148,7 +153,8 @@ proc: BEGIN
             SET result_code='rejected',result_reason='space_grant_required';
           ELSEIF held_space IS NULL AND
               (SELECT COUNT(*) FROM admission_seat WHERE space_id=target AND (has_avatar OR state='RESERVED'))
-              +(SELECT COUNT(*) FROM admission_match_seat WHERE space_id=target AND state='HELD')>=capacity THEN
+              +(SELECT COUNT(*) FROM admission_match_seat WHERE space_id=target AND state='HELD')
+              +(SELECT COUNT(*) FROM avatar_transfer WHERE target_space=target AND state IN ('PREPARING','COPYING'))>=capacity THEN
             SET result_code='rejected',result_reason='space_full';
           END IF;
         END IF;
@@ -208,3 +214,5 @@ proc: BEGIN
     'owner',current_epoch,'x',x,'y',y,'z',z,'tick',IFNULL(confirmed_tick,0));
 END//
 DELIMITER ;
+
+SOURCE storage/procedures/avatar_transfer.sql

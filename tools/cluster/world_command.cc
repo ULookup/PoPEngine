@@ -5,6 +5,7 @@
 #include <charconv>
 #include <stdexcept>
 
+#include "storage/session_mysql.h"
 #include "storage/tables/control_guard.h"
 #include "storage/tables/space_guard.h"
 #include "storage/tables/space_release.h"
@@ -35,7 +36,24 @@ Id UnsignedField(const web::json::value& message, const std::string& key) {
 }  // namespace
 
 std::string WorldCommand(std::string_view command, const std::string& request) {
+  if (command == "player_move" || command == "player_query" ||
+      command == "player_drain") {
+    const auto key =
+        UnsignedField(web::json::value::parse(request), "character");
+    const auto shards = std::stoull(ClusterEnv("POP_ASSET_PLAYER_SHARDS", "1"));
+    if (!key || !shards) throw std::invalid_argument("invalid player shard");
+    const auto prefix =
+        shards == 1 ? std::string("POP_PLAYER_MYSQL_")
+                    : "POP_PLAYER_" + std::to_string(key % shards) + "_MYSQL_";
+    auto db = OpenSessionMysql(prefix);
+    return ExecuteWorldScalar(*db, "CALL pop_move_player(?,?)",
+                              {command.substr(7), request});
+  }
   auto db = OpenWorldConnection();
+  if (command.starts_with("avatar_")) {
+    return ExecuteWorldScalar(*db, "CALL pop_avatar_transfer(?,?)",
+                              {command.substr(7), request});
+  }
   if (command == "acquire") {
     const auto body = web::json::value::parse(request);
     return std::to_string(AcquireControlTerm(*db, body.at("holder").as_string(),

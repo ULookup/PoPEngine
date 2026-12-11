@@ -6,6 +6,18 @@ CREATE TABLE IF NOT EXISTS player_character (
   has_session BOOLEAN NOT NULL DEFAULT FALSE
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS player_owner_guard (
+  character_id BIGINT UNSIGNED PRIMARY KEY,
+  owner_instance_id VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  player_owner_epoch BIGINT UNSIGNED NOT NULL,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  asset_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  INDEX(owner_instance_id,active,character_id),
+  FOREIGN KEY(character_id) REFERENCES player_character(character_id)
+) ENGINE=InnoDB;
+
+SOURCE storage/procedures/player_transfer.sql
+
 CREATE TABLE IF NOT EXISTS player_entry_request (
   character_id BIGINT UNSIGNED NOT NULL,
   request_id BIGINT UNSIGNED NOT NULL,
@@ -52,17 +64,21 @@ WHERE s.session_epoch=(SELECT MAX(latest.session_epoch) FROM player_public_selec
 DELIMITER //
 CREATE PROCEDURE IF NOT EXISTS pop_select_character(
   IN acct BIGINT UNSIGNED, IN who BIGINT UNSIGNED, IN rid BIGINT UNSIGNED,
-  IN conn CHAR(32) CHARACTER SET ascii COLLATE ascii_bin)
+  IN conn CHAR(32) CHARACTER SET ascii COLLATE ascii_bin, IN worker_id VARCHAR(96))
 SQL SECURITY INVOKER
 BEGIN
   DECLARE owner_id, latest, prior_epoch, prior_request BIGINT UNSIGNED;
   DECLARE active_avatar BOOLEAN;
-  DECLARE result_epoch BIGINT UNSIGNED DEFAULT 0;
+  DECLARE owner_worker VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin;
+  DECLARE result_epoch,lease_row BIGINT UNSIGNED DEFAULT 0;
   DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
   START TRANSACTION;
+  SELECT shard_id INTO lease_row FROM control_guard WHERE shard_id=1 FOR SHARE;
+  SELECT owner_instance_id INTO owner_worker FROM player_owner_guard WHERE character_id=who FOR SHARE;
   SELECT account_id,session_epoch,has_session INTO owner_id,latest,active_avatar
     FROM player_character WHERE character_id=who FOR UPDATE;
-  IF owner_id=acct AND rid>0 AND conn REGEXP '^[a-f0-9]{32}$' THEN
+  IF ((owner_worker IS NULL AND NOT EXISTS(SELECT 1 FROM player_worker_drain WHERE instance_id=worker_id))
+      OR owner_worker=worker_id) AND owner_id=acct AND rid>0 AND conn REGEXP '^[a-f0-9]{32}$' THEN
     SELECT session_epoch,request_id INTO prior_epoch,prior_request
       FROM player_public_selection WHERE character_id=who AND connection_id=conn;
     IF prior_epoch=latest AND prior_request=rid THEN
@@ -75,6 +91,9 @@ BEGIN
       UPDATE player_character SET session_epoch=result_epoch WHERE character_id=who;
     END IF;
   END IF;
+  IF result_epoch>0 AND owner_worker IS NULL THEN
+    INSERT INTO player_owner_guard(character_id,owner_instance_id,player_owner_epoch) VALUES(who,worker_id,1);
+  END IF;
   COMMIT;
   SELECT result_epoch;
 END//
@@ -83,11 +102,12 @@ CREATE PROCEDURE IF NOT EXISTS pop_player_entry_v3(
   IN op VARCHAR(12), IN account_key BIGINT UNSIGNED,
   IN who BIGINT UNSIGNED, IN target BIGINT UNSIGNED,
   IN rid BIGINT UNSIGNED, IN conn CHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
-  IN reconnecting BOOLEAN, IN failure VARCHAR(96), IN match_key BIGINT UNSIGNED)
+  IN reconnecting BOOLEAN, IN failure VARCHAR(96), IN match_key BIGINT UNSIGNED, IN worker_id VARCHAR(96))
 SQL SECURITY INVOKER
 proc: BEGIN
-  DECLARE owner_id, latest, epoch_value BIGINT UNSIGNED;
+  DECLARE owner_id, latest, epoch_value,lease_row BIGINT UNSIGNED;
   DECLARE has_active BOOLEAN;
+  DECLARE owner_worker VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin;
   DECLARE previous_state VARCHAR(12);
   DECLARE previous_conn CHAR(32) CHARACTER SET ascii COLLATE ascii_bin;
   DECLARE previous_id, previous_space, previous_match BIGINT UNSIGNED;
@@ -97,6 +117,12 @@ proc: BEGIN
   DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
   START TRANSACTION;
   work: BEGIN
+    SELECT shard_id INTO lease_row FROM control_guard WHERE shard_id=1 FOR SHARE;
+    SELECT owner_instance_id INTO owner_worker FROM player_owner_guard WHERE character_id=who FOR SHARE;
+    IF (owner_worker IS NOT NULL AND owner_worker<>worker_id) OR
+       (owner_worker IS NULL AND EXISTS(SELECT 1 FROM player_worker_drain WHERE instance_id=worker_id)) THEN
+      SET result_code='retry',result_reason='player_owner_changed'; LEAVE work;
+    END IF;
     SELECT account_id, session_epoch, has_session INTO owner_id, latest, has_active
       FROM player_character WHERE character_id=who FOR UPDATE;
     IF owner_id IS NULL OR owner_id<>account_key THEN
@@ -164,6 +190,9 @@ proc: BEGIN
         WHERE character_id=who AND request_id=previous_id;
       SET result_code='resume',epoch_value=latest;
       LEAVE work;
+    END IF;
+    IF owner_worker IS NULL THEN
+      INSERT INTO player_owner_guard(character_id,owner_instance_id,player_owner_epoch) VALUES(who,worker_id,1);
     END IF;
     SET epoch_value=latest+1;
     INSERT INTO player_entry_request(character_id,request_id,space_id,connection_id,

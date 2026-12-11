@@ -48,6 +48,8 @@ def main():
 
     def evacuate(source, target):
         manage("drain", source)
+        while manage("evacuate-players", source, target)["moved"]:
+            pass
         for owner in manage("owners"):
             if owner["instance"] != source:
                 continue

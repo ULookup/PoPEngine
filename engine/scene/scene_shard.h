@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -76,12 +77,17 @@ class SceneShard {
   TimePoint advance(TimePoint now);
 
  private:
+  // 超过十秒未保存检查点时，暂停新准入和发起新的经济决定。
+  static constexpr Tick MAX_CHECKPOINT_LAG =
+      std::chrono::seconds(10) / TICK_STEP;
+
   // 一个实体的权威控制绑定、输入水位及当前结果提交窗口。
   struct Entity {
     EntityBinding m_binding;                // 已在 Scene 上安装的控制绑定。
     Id m_version = 1;                       // 输入或模拟状态改变时递增。
     Id m_inputSeq = 0;                      // 本次绑定最后处理的输入序号。
     std::optional<ControlInput> m_input{};  // 当前持续生效的完整控制状态。
+    Id m_avatarEpoch = 1;                   // Avatar 当前所属地图代次。
     std::optional<WorkKey> m_pending{};     // 本实体上一 Tick 成功派发的任务。
   };
 
@@ -99,6 +105,8 @@ class SceneShard {
     TimePoint m_nextTick;                           // 下一步的单调时钟截止点。
     std::unique_ptr<SpaceSimulation> m_simulation;  // 可选的场景模块。
 
+    // 已冻结角色的交接号、会话和快照，直至世界确认归属。
+    std::map<Id, std::pair<std::string, AvatarMember>> m_departures{};
     std::map<Id, Entity> m_entities{};  // 按实体标识排序的权威状态。
     Snapshot m_state{};                 // 本场已提交的运行统计。
     Placement m_placement = Placement::Active;  // 当前运行资格。
@@ -117,6 +125,9 @@ class SceneShard {
 
   // 在前一步结果提交窗口关闭后处理本地控制动作，异常只拒绝该请求。
   void manage(Space& space, SpaceManagement& request, TimePoint now);
+
+  // 依据地图归属代次安装成员。已安装该交接时保留后续战斗状态。
+  void installMember(Space& space, const AvatarMember& member);
 
   // 收集当前完整状态与有效输入；不在 Tick 内执行序列化或 I/O。
   std::shared_ptr<const checkpoint::SpaceImage> capture(const Space& space,

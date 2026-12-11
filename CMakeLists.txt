@@ -161,7 +161,7 @@ if(BUILD_TESTING)
   if(POP_BUILD_SESSIONS)
     add_executable(business_codec tests/business_codec.cc)
     target_link_libraries(business_codec PRIVATE pop_business_proto)
-    foreach(domain IN ITEMS Community Season Market)
+    foreach(domain IN ITEMS Community Season Market Recovery)
       add_test(NAME Session${domain} COMMAND Python3::Interpreter -B
         "${PROJECT_SOURCE_DIR}/tests/session_admission.py"
         $<TARGET_FILE_DIR:game_worker> $<TARGET_FILE:pop_protoc> "${POP_NGINX_EXECUTABLE}" ${domain})

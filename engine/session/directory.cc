@@ -34,7 +34,7 @@ Endpoint ParseEndpoint(const std::string& address) {
   return {std::move(host), static_cast<std::uint16_t>(port)};
 }
 // 对当前 World 做线性化读取，目录不可达时由调用方保留原流程状态。
-etcd::Response ReadRegistration(const std::string& key) {
+etcd::Response ReadRegistration(const std::string& key, bool list = false) {
   const auto endpoint = ClusterEnv("POP_ETCD_ENDPOINT", "http://etcd:2379");
   const auto ca = ClusterEnv("POP_ETCD_CA", "");
   auto client = ca.empty() ? std::make_unique<etcd::SyncClient>(endpoint)
@@ -42,8 +42,9 @@ etcd::Response ReadRegistration(const std::string& key) {
                                  endpoint, ca, ClusterEnv("POP_ETCD_CERT"),
                                  ClusterEnv("POP_ETCD_KEY"), "");
   client->set_grpc_timeout(std::chrono::seconds(2));
-  auto result = client->get("/popengine/" + ClusterEnv("POP_WORLD", "sample") +
-                            "/" + key);
+  const auto path =
+      "/popengine/" + ClusterEnv("POP_WORLD", "sample") + "/" + key;
+  auto result = list ? client->ls(path, 8) : client->get(path);
   if (!result.is_ok())
     throw std::runtime_error("session registration unavailable");
   return result;
@@ -59,7 +60,9 @@ Id ReadControlCandidate(const std::string& holder) {
   return static_cast<Id>(result.value().created_index());
 }
 
-WorkerEndpoints ResolveWorkerEndpoints(const std::string& instance) {
+namespace {
+// 校验实际租约内的实例身份，再读取调用方向对应的端点。
+web::json::value WorkerRegistration(const std::string& instance) {
   if (instance.empty() || instance.size() > 96 ||
       instance.find_first_not_of("abcdefghijklmnopqrstuvwxyz"
                                  "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") !=
@@ -71,6 +74,27 @@ WorkerEndpoints ResolveWorkerEndpoints(const std::string& instance) {
   if (registration.at("instance").as_string() != instance) {
     throw std::runtime_error("worker registration changed");
   }
+  return registration;
+}
+}  // namespace
+
+std::vector<Endpoint> PlayerShardEndpoints(std::size_t shard) {
+  const auto result =
+      ReadRegistration("player-shards/" + std::to_string(shard) + "/", true);
+  std::vector<Endpoint> endpoints;
+  for (const auto& value : result.values()) {
+    endpoints.push_back(
+        ParseEndpoint(web::json::value::parse(value.as_string()).as_string()));
+  }
+  return endpoints;
+}
+
+Endpoint ResolvePlayerEndpoint(const std::string& instance) {
+  return ParseEndpoint(WorkerRegistration(instance).at("player").as_string());
+}
+
+WorkerEndpoints ResolveWorkerEndpoints(const std::string& instance) {
+  const auto registration = WorkerRegistration(instance);
   return {.m_scene = ParseEndpoint(registration.at("scene").as_string()),
           .m_attach = ParseEndpoint(registration.at("attach").as_string())};
 }

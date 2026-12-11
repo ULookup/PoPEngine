@@ -184,10 +184,14 @@ class WorldSlot final : public SceneEconomy {
   };
   // 世界死亡和取消记录也带序号，只推进接收水位。
   static SceneItemEffect Effect(const SettlementResult& row) {
-    return {row.m_operation,  row.m_character,
-            row.m_generation, row.m_item,
-            row.m_quantity,   row.m_sequence,
-            row.m_health,     row.m_state == "APPLY_COMMITTED"};
+    return {row.m_operation,
+            row.m_character,
+            row.m_generation,
+            row.m_item,
+            row.m_quantity,
+            row.m_sequence,
+            row.m_health,
+            row.m_state == "APPLY_COMMITTED" && !row.m_priorVisit};
   }
 
   mutable std::mutex m_mutex;                // 仅在交换内存状态时持有。

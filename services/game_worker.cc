@@ -489,6 +489,10 @@ SpaceCommandResult GameWorker::manageSpace(SpaceId space_id,
     return {.m_error = "unexpected checkpoint"};
   }
   request->m_bytes += sizeof(SpaceManagement);
+  request->m_bytes += command.m_members.capacity() * sizeof(AvatarMember);
+  request->m_bytes += command.m_operation.capacity();
+  for (const auto& member : command.m_members)
+    request->m_bytes += member.m_carry.capacity();
   if (command.m_rules) {
     request->m_bytes += command.m_rules->dynamicBytes();
   }

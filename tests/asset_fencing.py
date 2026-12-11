@@ -47,7 +47,10 @@ def exercise(sql):
     sql("USE actors; UPDATE asset_product SET unit_price=999 WHERE product_id=7;")
     require(operation("BUY", 90, 7, 2, "b" * 32) == first, "重试采用了变更后的商品价格")
     require(operation("BUY", 90, 7, 1, "b" * 32)["code"] == "conflict", "同号异参未拒绝")
-    sql("USE actors; UPDATE player_owner_guard SET owner_instance_id='owner-b',player_owner_epoch=2;")
+    move = json.dumps(dict(transfer_id="actor-501", character=501, source="owner-a", target="owner-b",
+                           epoch=1, holder="coordinator", candidate=1))
+    require(json.loads(sql(f"USE actors; CALL pop_move_player('move','{move}');"))["new_epoch"] == 2,
+            "正式 Player 交接没有推进代次")
     require(operation("BUY", 91, 7, 1, "b" * 32)["code"] == "stale", "旧 owner 完成新资产操作")
     require(operation("QUERY_BUY", 90, 0, 0, "", "owner-b", 2) == first,
             "接管后原交易不可查询")
@@ -74,7 +77,10 @@ def exercise(sql):
     activation, _ = claim("actors")
     for _ in range(2):
         sql(f"USE world; CALL pop_asset_activate_event('{activation}');")
-    cancel = world("CANCEL", spent["op"], 0, 0, 0, 0, 0, 0, "")
+    sql("USE world; INSERT INTO avatar_transfer(transfer_id,character_id,source_space,target_space,"
+        "old_epoch,state,session_epoch) VALUES('left',501,101,102,1,'ACTIVATED',1),"
+        "('returned',501,102,101,2,'ACTIVATED',2);")
+    cancel = world("APPLY", spent["op"], 0, 0, 0, 0, 0, 99, "")
     require(cancel["state"] == "CANCEL_COMMITTED", f"取消未持久 {cancel}")
     require(world("APPLY", spent["op"], 0, 0, 0, 0, 0, 99, "") == cancel,
             "已提交取消被改成生效")

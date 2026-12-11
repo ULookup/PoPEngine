@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -48,6 +49,7 @@ std::shared_ptr<const checkpoint::SpaceImage> SceneShard::capture(
     saved->set_generation(entity.m_binding.m_generation);
     saved->set_session_epoch(entity.m_binding.m_sessionEpoch);
     saved->set_version(entity.m_version);
+    saved->set_avatar_epoch(entity.m_avatarEpoch);
     saved->set_input_seq(entity.m_inputSeq);
     if (entity.m_input && entity.m_input->m_validUntil > now) {
       const auto& input = *entity.m_input;
@@ -83,6 +85,7 @@ void SceneShard::restore(Space& space, const checkpoint::SpaceImage& image,
                                 .m_sessionEpoch = saved.session_epoch()},
                   .m_version = saved.version(),
                   .m_inputSeq = saved.input_seq()};
+    entity.m_avatarEpoch = std::max<Id>(1, saved.avatar_epoch());
     Require(entity.m_binding.valid() && entity.m_version &&
                 entity.m_version < std::numeric_limits<Id>::max(),
             "invalid checkpoint binding");
@@ -127,7 +130,36 @@ void SceneShard::restore(Space& space, const checkpoint::SpaceImage& image,
   space.m_savedTick = image.tick();
   space.m_capturedTick = image.tick();
   space.m_placement = Placement::Prepared;
+  space.m_departures.clear();
   space.m_frozenImage.reset();
+}
+
+void SceneShard::installMember(Space& space, const AvatarMember& member) {
+  const auto id = member.m_binding.m_entity;
+  auto it = space.m_entities.find(id);
+  bool install = it == space.m_entities.end();
+  if (!install && it->second.m_avatarEpoch < member.m_avatarEpoch) {
+    space.m_simulation->removeAvatar(id);
+    space.m_entities.erase(it);
+    install = true;
+  } else if (!install) {
+    Require(it->second.m_avatarEpoch == member.m_avatarEpoch,
+            "stale avatar arrival");
+  }
+  Require(bindEntity(space, member.m_binding, member.m_position) ==
+              RequestStatus::Completed,
+          "durable member cannot be restored");
+  if (install && !member.m_carry.empty()) {
+    try {
+      space.m_simulation->importAvatar(member.m_binding, space.m_state.m_tick,
+                                       member.m_carry);
+    } catch (...) {
+      space.m_simulation->removeAvatar(id);
+      space.m_entities.erase(id);
+      throw;
+    }
+  }
+  space.m_entities.at(id).m_avatarEpoch = member.m_avatarEpoch;
 }
 
 void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now) {
@@ -144,6 +176,7 @@ void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now) {
         Require(matches &&
                     (phase == Placement::Active || phase == Placement::Frozen),
                 "space is not the expected owner");
+        Require(space.m_departures.empty(), "avatar cutover in progress");
         request.m_image =
             space.m_frozenImage ? space.m_frozenImage : capture(space, now);
         space.m_capturedTick = space.m_state.m_tick;
@@ -181,9 +214,74 @@ void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now) {
                     (matches && (phase == Placement::Prepared ||
                                  phase == Placement::Active)),
                 "activation requires initial placement or prepared successor");
+        if (phase == Placement::Prepared && command.m_reconcileMembers) {
+          std::set<Id> keep;
+          if (const auto& map = space.m_channel.m_config.m_scene) {
+            for (const auto& seed : map->m_spawns)
+              keep.insert(seed.m_binding.m_entity);
+          }
+          for (const auto& member : command.m_members)
+            keep.insert(member.m_binding.m_entity);
+          std::erase_if(space.m_entities, [&](const auto& entry) {
+            if (keep.contains(entry.first)) return false;
+            if (space.m_simulation)
+              space.m_simulation->removeAvatar(entry.first);
+            return true;
+          });
+          for (const auto& member : command.m_members)
+            installMember(space, member);
+          space.m_state.m_entities = space.m_entities.size();
+        }
         space.m_epoch = command.m_epoch;
         space.m_placement = Placement::Active;
         break;
+      case SpaceAction::InspectArrival:
+      case SpaceAction::DepartAvatar:
+      case SpaceAction::ArriveAvatar:
+      case SpaceAction::FinishDeparture: {
+        Require(matches && phase == Placement::Active && space.m_simulation &&
+                    command.m_members.size() == 1 &&
+                    !command.m_operation.empty(),
+                "avatar transfer requires active space");
+        const auto& member = command.m_members.front();
+        const Id id = member.m_binding.m_entity;
+        if (command.m_action == SpaceAction::InspectArrival) {
+          Require(
+              space.m_state.m_tick - space.m_savedTick <= MAX_CHECKPOINT_LAG,
+              "target checkpoint behind");
+          Require(space.m_simulation->acceptsArrival(id, member.m_position),
+                  "target refuses avatar spawn");
+        } else if (command.m_action == SpaceAction::DepartAvatar) {
+          auto prior = space.m_departures.find(id);
+          if (prior == space.m_departures.end()) {
+            const auto it = space.m_entities.find(id);
+            Require(it != space.m_entities.end() &&
+                        it->second.m_binding == member.m_binding &&
+                        it->second.m_avatarEpoch == member.m_avatarEpoch,
+                    "stale departing avatar");
+            auto frozen = member;
+            frozen.m_carry = space.m_simulation->depart(member.m_binding,
+                                                        space.m_state.m_tick);
+            space.m_entities.erase(it);
+            prior = space.m_departures
+                        .emplace(id, std::make_pair(command.m_operation,
+                                                    std::move(frozen)))
+                        .first;
+          }
+          Require(prior->second.first == command.m_operation,
+                  "different avatar transfer");
+          reply.m_checkpoint = prior->second.second.m_carry;
+        } else if (command.m_action == SpaceAction::ArriveAvatar) {
+          installMember(space, member);
+        } else {
+          auto prior = space.m_departures.find(id);
+          if (prior != space.m_departures.end() &&
+              prior->second.first == command.m_operation)
+            space.m_departures.erase(prior);
+        }
+        space.m_state.m_entities = space.m_entities.size();
+        break;
+      }
       case SpaceAction::Resume:
         Require(matches &&
                     (phase == Placement::Frozen || phase == Placement::Active),

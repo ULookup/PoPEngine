@@ -1,5 +1,6 @@
 -- 在已有集群守卫的世界分片安装出生身份、最终死亡、道具决定和向角色分片的持久事件。
 SOURCE storage/asset_events.sql
+SOURCE storage/tables/avatar_transfer.sql
 
 CREATE TABLE IF NOT EXISTS entity_life (
   space_id BIGINT UNSIGNED NOT NULL, entity_id BIGINT UNSIGNED NOT NULL,
@@ -12,7 +13,7 @@ CREATE TABLE IF NOT EXISTS effect_activation (
   operation_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
   character_id BIGINT UNSIGNED NOT NULL, space_id BIGINT UNSIGNED NOT NULL,
   generation BIGINT UNSIGNED NOT NULL, item_id BIGINT UNSIGNED NOT NULL,
-  quantity BIGINT UNSIGNED NOT NULL, KEY pending_space(space_id,operation_id)
+  quantity BIGINT UNSIGNED NOT NULL, session_epoch BIGINT UNSIGNED NOT NULL, KEY pending_space(space_id,operation_id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS world_asset_decision (
@@ -47,7 +48,7 @@ CREATE PROCEDURE IF NOT EXISTS pop_asset_world(IN command_kind VARCHAR(16), IN s
 SQL SECURITY INVOKER
 BEGIN
   DECLARE holder VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin;
-  DECLARE epoch_now,cid,real_gen,real_item,real_qty BIGINT UNSIGNED;
+  DECLARE epoch_now,cid,real_gen,real_item,real_qty,origin_session BIGINT UNSIGNED;
   DECLARE vlife,old_id CHAR(32);
   DECLARE result_value JSON;
   DECLARE outcome VARCHAR(32);
@@ -63,8 +64,12 @@ BEGIN
     END IF;
     IF command_kind='REPLAY' THEN
       SELECT COALESCE(JSON_ARRAYAGG(reply),JSON_ARRAY()) INTO result_value
-        FROM (SELECT reply FROM asset_decision_result WHERE space_id=sid AND decision_seq>after_seq
-              ORDER BY decision_seq LIMIT 32) AS batch;
+        FROM (SELECT JSON_SET(d.reply,'$.prior_visit',CAST(IF(EXISTS(
+              SELECT 1 FROM effect_activation a JOIN avatar_transfer t ON t.character_id=a.character_id
+              WHERE a.operation_id=d.operation_id AND t.source_space=sid AND t.session_epoch>=a.session_epoch
+                AND t.state IN ('COMMITTED','ACTIVATED')),'true','false') AS JSON)) AS reply
+              FROM asset_decision_result d WHERE d.space_id=sid AND d.decision_seq>after_seq
+              ORDER BY d.decision_seq LIMIT 32) AS batch;
       LEAVE work;
     ELSEIF command_kind='PENDING' THEN
       SELECT COALESCE(JSON_ARRAYAGG(reply),JSON_ARRAY()) INTO result_value
@@ -100,7 +105,7 @@ BEGIN
     ELSE
       SELECT reply INTO result_value FROM asset_decision_result WHERE operation_id=stable_id AND space_id=sid;
       IF result_value IS NOT NULL THEN LEAVE work; END IF;
-      SELECT character_id,generation,item_id,quantity INTO cid,real_gen,real_item,real_qty
+      SELECT character_id,generation,item_id,quantity,session_epoch INTO cid,real_gen,real_item,real_qty,origin_session
         FROM effect_activation WHERE operation_id=stable_id AND space_id=sid;
       IF cid IS NULL THEN SET result_value=JSON_OBJECT('code','not_found'); LEAVE work; END IF;
       IF command_kind='QUERY' THEN
@@ -109,6 +114,12 @@ BEGIN
       END IF;
       IF command_kind NOT IN ('APPLY','CANCEL') OR result_hp<0 THEN
         SET result_value=JSON_OBJECT('code','rejected'); LEAVE work;
+      END IF;
+      -- 同一角色回到原图时仍是同一实体。扣除时的会话若已迁出，旧效果只能补偿。
+      IF command_kind='APPLY' AND EXISTS (SELECT 1 FROM avatar_transfer
+          WHERE character_id=cid AND source_space=sid AND session_epoch>=origin_session
+          AND state IN ('COMMITTED','ACTIVATED')) THEN
+        SET command_kind='CANCEL',result_hp=0;
       END IF;
       SET old_id=stable_id,entity_key=cid,
           outcome=IF(command_kind='APPLY','APPLY_COMMITTED','CANCEL_COMMITTED'),
@@ -136,18 +147,19 @@ CREATE PROCEDURE IF NOT EXISTS pop_asset_activate_event(IN evt JSON)
 SQL SECURITY INVOKER
 BEGIN
   DECLARE eid VARCHAR(80); DECLARE stable_id CHAR(32);
-  DECLARE who,sid,gen,ikey,amount BIGINT UNSIGNED;
+  DECLARE who,sid,gen,ikey,amount,origin_session BIGINT UNSIGNED;
   DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
   SET eid=evt->>'$.id',stable_id=evt->>'$.op',who=evt->>'$.who',sid=evt->>'$.payload.space',
-      gen=evt->>'$.payload.generation',ikey=evt->>'$.payload.item',amount=evt->>'$.payload.quantity';
-  IF evt->>'$.type'<>'use_deducted' OR NOT who OR NOT sid OR NOT gen OR NOT ikey OR NOT amount THEN
+      gen=evt->>'$.payload.generation',ikey=evt->>'$.payload.item',amount=evt->>'$.payload.quantity',
+      origin_session=evt->>'$.payload.session';
+  IF evt->>'$.type'<>'use_deducted' OR NOT who OR NOT sid OR NOT gen OR NOT ikey OR NOT amount OR IFNULL(origin_session,0)=0 THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='invalid activation';
   END IF;
   START TRANSACTION;
-  INSERT INTO effect_activation VALUES(stable_id,who,sid,gen,ikey,amount)
+  INSERT INTO effect_activation VALUES(stable_id,who,sid,gen,ikey,amount,origin_session)
     ON DUPLICATE KEY UPDATE operation_id=stable_id;
   IF NOT EXISTS(SELECT 1 FROM effect_activation WHERE operation_id=stable_id
-        AND character_id=who AND space_id=sid AND generation=gen AND item_id=ikey AND quantity=amount) THEN
+        AND character_id=who AND space_id=sid AND generation=gen AND item_id=ikey AND quantity=amount AND session_epoch=origin_session) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='activation identity conflict';
   END IF;
   INSERT INTO asset_inbox(event_id,operation_id) VALUES(eid,stable_id)

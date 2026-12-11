@@ -99,6 +99,8 @@ void SceneShard::addSpace(SpaceChannel& channel, TimePoint now,
 
 RequestStatus SceneShard::bindEntity(Space& space, EntityBinding binding,
                                      std::optional<Position> spawn) {
+  if (space.m_departures.contains(binding.m_entity))
+    return RequestStatus::StaleBinding;
   const auto& map = space.m_channel.m_config.m_scene;
   if (spawn && map && std::ranges::any_of(map->m_spawns, [&](const auto& seed) {
         return seed.m_binding.m_entity == binding.m_entity;
@@ -134,7 +136,12 @@ RequestStatus SceneShard::bindEntity(Space& space, EntityBinding binding,
   }
 
   // 只有模拟模块采纳绑定后才清除旧会话的序号、控制和待提交任务。
-  space.m_entities.insert_or_assign(binding.m_entity, Entity{binding, version});
+  const Id avatar_epoch =
+      it == space.m_entities.end() ? 1 : it->second.m_avatarEpoch;
+  space.m_entities.insert_or_assign(binding.m_entity,
+                                    Entity{.m_binding = binding,
+                                           .m_version = version,
+                                           .m_avatarEpoch = avatar_epoch});
   return RequestStatus::Completed;
 }
 
@@ -316,7 +323,6 @@ void SceneShard::step(Space& space, TimePoint now) {
   const auto& config = channel.m_config;
   auto& state = space.m_state;
 
-  constexpr Tick MAX_CHECKPOINT_LAG = std::chrono::seconds(10) / TICK_STEP;
   auto controls = channel.m_mailbox.take(Lane::Control, now, space.m_nextTick);
   std::vector<std::pair<BindEntity*, RequestStatus>> bind_replies;
   for (auto& item : controls) {

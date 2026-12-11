@@ -1,11 +1,15 @@
 // 声明 Worker 应用激活、冻结和恢复命令前在世界分片主库执行的只读授权检查。
 #pragma once
 
+#include <mutex>
 #include <string>
 
 #include "engine/core/types.h"
 
 namespace pop {
+
+// 同一角色的席位核验与本机 Scene 控制投递串行，避免延迟的原场绑定越过迁出。
+std::unique_lock<std::mutex> LockAvatarBinding(Id character);
 
 // 仅当数据库确认本实例及代次的分配或交接时返回，读取失败或失配则抛异常。
 void CheckActivation(SpaceId space, const std::string& instance, Id epoch);

@@ -3,8 +3,10 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "engine/core/types.h"
+#include "engine/scene/map_config.h"
 #include "engine/script/space_rules.h"
 
 namespace pop {
@@ -18,7 +20,19 @@ enum class SpaceAction {
   Activate,           // 开放已提交的新代次。
   ValidateRules,      // 在本场 VM 中验证候选规则及资源兼容性。
   SwitchRules,        // 在安全点安装已决定的兼容规则，延续脚本状态。
+  InspectArrival,     // 校验目标出生位置与实体标识。
+  DepartAvatar,       // 冻结并移出一个 Avatar，返回按游戏规则导出的快照。
+  ArriveAvatar,       // 安装已持久提交的目标成员。
+  FinishDeparture,    // 释放已提交交接的源快照。
   Resume              // 交接持久取消后重新开放仍属本实例的原代次。
+};
+
+// 世界分片持久确认的地图成员，携带已提交的归属代次和可选换图状态。
+struct AvatarMember {
+  EntityBinding m_binding{};  // 角色实体及已登记的会话。
+  Position m_position{};      // 进入该场时已获准的坐标，单位米。
+  Id m_avatarEpoch = 1;       // 当前地图归属代次。
+  std::string m_carry{};      // 源规则选定的 AvatarCarry 序列化值。
 };
 
 // 一个受信管理命令。检查点是私有 SpaceImage 的 Protobuf 二进制。
@@ -28,7 +42,10 @@ struct SpaceCommand {
   std::string m_checkpoint{};            // Restore 的来源恢复包。
   std::optional<RulePackage> m_rules{};  // 分片外读取的规则与配置。
   Id m_decisionSeq = 0;                  // SwitchRules 的持久发布序号。
+  std::string m_operation{};             // 单角色交接号。
   Tick m_checkpointTick = 0;             // 持久保存成功的检查点 Tick。
+  bool m_reconcileMembers = false;  // 接管时以完整持久席位集排除已转出成员。
+  std::vector<AvatarMember> m_members{};  // 接管前从世界库读取的已入场角色。
 };
 
 // 这次本机动作的完成结果，持久提交状态需要沿控制存储独立查询。

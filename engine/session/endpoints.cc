@@ -2,13 +2,16 @@
 #include "engine/session/endpoints.h"
 
 #include <grpcpp/grpcpp.h>
+#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include "engine/net/business_queue.h"
 #include "engine/net/grpc_tls.h"
 #include "engine/net/wire_frame.h"
 #include "engine/session/directory.h"
@@ -18,6 +21,9 @@
 #include "services/community/control.h"
 #include "services/game_worker.h"
 #include "session_rpc.grpc.pb.h"
+#include "storage/session_mysql.h"
+#include "storage/world_query.h"
+#include "tools/cluster/world_store.h"
 
 namespace pop {
 namespace {
@@ -177,6 +183,111 @@ class Listener final : public NetworkListener {
   std::unique_ptr<grpc::Server> m_server;  // 监听器及有界业务线程。
 };
 
+// 游戏登记稳定意图并读回进度，控制持有者在独立的事务中提交归属。
+class MapAuthority final : public session::MapAuthority::Service {
+ public:
+  // 可信游戏服务的管理请求单独计入条数、字节和队列等待预算。
+  explicit MapAuthority(NetLimits limits) : m_queue(limits) {}
+
+  // 登记目标和期望旧代次，同号异参拒绝。
+  grpc::Status RequestMove(grpc::ServerContext* context,
+                           const session::MapMove* in,
+                           session::MapProgress* out) override {
+    if (!in->character() || !in->source_space() || !in->target_space() ||
+        in->source_space() == in->target_space() || !in->avatar_owner_epoch())
+      return {grpc::StatusCode::INVALID_ARGUMENT, "invalid map move"};
+    const auto& actor = in->operator_id();
+    const auto& reason = in->audit_reason();
+    if (actor.empty() != reason.empty() || actor.size() > 96 ||
+        reason.size() > 256 ||
+        actor.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst"
+                                "uvwxyz0123456789_.@-") != actor.npos)
+      return {grpc::StatusCode::INVALID_ARGUMENT, "invalid operator audit"};
+    return submit(*context, *in, out);
+  }
+  // 只返回已持久的归属进度。
+  grpc::Status QueryMove(grpc::ServerContext* context,
+                         const session::MapOperation* in,
+                         session::MapProgress* out) override {
+    session::MapMove query;
+    query.set_transfer_id(in->transfer_id());
+    return submit(*context, std::move(query), out);
+  }
+
+ private:
+  // 请求与查询共享主写入口，基础设施异常返回结果未知。
+  grpc::Status submit(grpc::ServerContext& context, session::MapMove input,
+                      session::MapProgress* out) {
+    const auto& id = input.transfer_id();
+    if (id.empty() || id.size() > 96 ||
+        id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw"
+                             "xyz0123456789_.-") != id.npos)
+      return {grpc::StatusCode::INVALID_ARGUMENT, "invalid transfer id"};
+    using Result = std::pair<grpc::Status, session::MapProgress>;
+    auto done = std::make_shared<std::promise<Result>>();
+    auto future = done->get_future();
+    const auto deadline = std::min(
+        context.deadline(), std::chrono::system_clock::now() + RPC_TIMEOUT);
+    const auto bytes = input.ByteSizeLong() + 256;
+    if (!m_queue.submit(
+            bytes, [input = std::move(input), done, deadline](bool start) {
+              Result result;
+              if (start && std::chrono::system_clock::now() < deadline) {
+                result.first = Execute(input.transfer_id(),
+                                       input.character() ? &input : nullptr,
+                                       &result.second);
+              } else {
+                result.first = {grpc::StatusCode::RESOURCE_EXHAUSTED,
+                                "map authority busy"};
+              }
+              done->set_value(std::move(result));
+            }))
+      return {grpc::StatusCode::RESOURCE_EXHAUSTED, "map authority busy"};
+    if (future.wait_until(deadline) != std::future_status::ready)
+      return {grpc::StatusCode::DEADLINE_EXCEEDED,
+              "query original map transfer"};
+    auto [status, progress] = future.get();
+    *out = std::move(progress);
+    return status;
+  }
+
+  // 在持久执行线程读取或登记原业务号，超时回调不会持有调用者的 RPC 内存。
+  static grpc::Status Execute(const std::string& id,
+                              const session::MapMove* move,
+                              session::MapProgress* out) {
+    try {
+      auto db = OpenWorldConnection();
+      auto row = YAML::Load(ExecuteWorldScalar(
+          *db,
+          "CALL "
+          "pop_avatar_transfer(?,JSON_OBJECT('transfer_id',?,'character',?,"
+          "'source',?,'target',?,'epoch',?,'operator_id',?,'audit_reason',?))",
+          {move ? "request" : "query", id,
+           std::to_string(move ? move->character() : 0),
+           std::to_string(move ? move->source_space() : 0),
+           std::to_string(move ? move->target_space() : 0),
+           std::to_string(move ? move->avatar_owner_epoch() : 0),
+           move ? move->operator_id() : "", move ? move->audit_reason() : ""}));
+      if (row.IsNull())
+        return {grpc::StatusCode::NOT_FOUND, "unknown map transfer"};
+      out->set_transfer_id(id);
+      out->set_state(row["state"].as<std::string>());
+      out->set_target_space(row["target"].as<Id>());
+      out->set_character(row["character"].as<Id>());
+      const bool committed =
+          out->state() == "COMMITTED" || out->state() == "ACTIVATED";
+      out->set_avatar_owner_epoch(row["old_epoch"].as<Id>() + committed);
+      out->set_reason(row["reason"].as<std::string>());
+      return grpc::Status::OK;
+    } catch (const std::exception& error) {
+      if (std::string_view(error.what()) == "map transfer parameter conflict")
+        return {grpc::StatusCode::ALREADY_EXISTS, "transfer id conflict"};
+      return {grpc::StatusCode::UNAVAILABLE, "query original map transfer"};
+    }
+  }
+  BusinessQueue m_queue;  // 受信换图命令的有界工作队列。
+};
+
 // Auth 使用持久消费结果建立账号身份。票据原文只在本次 RPC 存活。
 class AuthService final : public session::Auth::Service {
  public:
@@ -314,7 +425,9 @@ std::shared_ptr<const PlayerOperation> PlayerEntryOperation(
        cancel = control(&session::Control::Stub::Cancel),
        attach = std::move(attach), instance = std::move(instance),
        assets_enabled](const AdmissionRequest& request) {
-        auto result = EnterPlayer(request, reserve, attach, finish, cancel);
+        auto local = request;
+        local.m_playerInstance = instance;
+        auto result = EnterPlayer(local, reserve, attach, finish, cancel);
         if (assets_enabled && result.m_code == AdmissionCode::Ready &&
             !ActivateAssetOwner(request.m_account, request.m_character,
                                 result.m_route.m_binding.m_sessionEpoch,
@@ -336,6 +449,35 @@ class PlayerService final : public session::Player::Service {
         m_public(worker, instance, assets_enabled),
         m_instance(std::move(instance)),
         m_assetsEnabled(assets_enabled) {}
+
+  // 角色状态保存在固定分片，持有者进程变化后重新解析该实例的租约。
+  grpc::Status Locate(grpc::ServerContext* context, const session::Entry* in,
+                      session::PlayerLocation* out) override {
+    auto location = std::make_shared<session::PlayerLocation>();
+    auto lookup = [who = in->character(), local = m_instance, location] {
+      auto db = OpenSessionMysql("POP_PLAYER_MYSQL_");
+      const auto instance = ExecuteWorldScalar(
+          *db,
+          "SELECT COALESCE((SELECT owner_instance_id FROM player_owner_guard "
+          "WHERE character_id=? AND active),IF(EXISTS(SELECT 1 FROM "
+          "player_worker_drain WHERE instance_id=?),'#',''))",
+          {std::to_string(who), local});
+      if (instance == "#") throw std::runtime_error("player draining");
+      if (!instance.empty() && instance != local) {
+        const auto endpoint = ResolvePlayerEndpoint(instance);
+        location->set_host(endpoint.m_host);
+        location->set_port(endpoint.m_port);
+      }
+    };
+    const auto now = std::chrono::system_clock::now();
+    const auto deadline =
+        Clock::now() + (std::min(context->deadline(), now + RPC_TIMEOUT) - now);
+    if (m_worker.runPlayerJob(in->character(), std::move(lookup), 512,
+                              deadline) != AdmissionCode::Ready)
+      return {grpc::StatusCode::UNAVAILABLE, "player location unavailable"};
+    *out = *location;
+    return grpc::Status::OK;
+  }
 
   // 选角成功后只有角色会话，席位由后续首次入场建立。
   grpc::Status Select(grpc::ServerContext* ctx, const session::Entry* in,
@@ -459,6 +601,7 @@ class GatewayClient final : public GatewaySessionService {
         m_platform(session::Platform::NewStub(Channel(*config.m_auth))) {
     for (const auto& remote : config.m_players) {
       m_players.push_back(session::Player::NewStub(Channel(remote)));
+      m_playerTls.push_back(remote.m_tls);
     }
   }
   // Auth 明确拒绝与提交结果未知分别向上返回。
@@ -487,9 +630,7 @@ class GatewayClient final : public GatewaySessionService {
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
     session::Outcome out;
-    if (!m_players[character % m_players.size()]
-             ->Select(&ctx, entry, &out)
-             .ok())
+    if (!playerFor(character)->Select(&ctx, entry, &out).ok())
       return {SessionStatus::Unknown, 0};
     if (out.code() == session::Outcome::REJECTED)
       return {SessionStatus::Rejected, 0};
@@ -513,7 +654,7 @@ class GatewayClient final : public GatewaySessionService {
     grpc::ClientContext ctx;
     const auto deadline = std::chrono::system_clock::now() + RPC_TIMEOUT;
     ctx.set_deadline(deadline);
-    auto& player = m_players[character % m_players.size()];
+    auto player = playerFor(character);
     business::Reply reply;
     reply.set_request_id(request.request_id());
     if (request.has_season() &&
@@ -569,7 +710,7 @@ class GatewayClient final : public GatewaySessionService {
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
     session::Outcome out;
-    auto& stub = m_players[character % m_players.size()];
+    auto stub = playerFor(character);
     if (!stub->Enter(&context, entry, &out).ok()) return {};
     if (out.code() == session::Outcome::RETRY) return {SessionStatus::Retry};
     if (out.code() == session::Outcome::REJECTED)
@@ -608,7 +749,7 @@ class GatewayClient final : public GatewaySessionService {
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + RPC_TIMEOUT);
     wire::AssetReceipt out;
-    auto& stub = m_players[request.m_character % m_players.size()];
+    auto stub = playerFor(request.m_character);
     if (!stub->Asset(&context, command, &out).ok() ||
         out.request_id() != request.m_request)
       return {};
@@ -654,10 +795,46 @@ class GatewayClient final : public GatewaySessionService {
   }
 
  private:
+  // 在业务队列中查询分片入口；实际写事务再次检查持有者，关闭查写竞态。
+  std::shared_ptr<session::Player::Stub> playerFor(Id character) {
+    const auto index = character % m_players.size();
+    session::Entry key;
+    key.set_character(character);
+    session::PlayerLocation location;
+    const auto deadline = std::chrono::system_clock::now() + RPC_TIMEOUT;
+    auto locate = [&](const std::shared_ptr<session::Player::Stub>& stub) {
+      grpc::ClientContext ctx;
+      ctx.set_deadline(std::min(deadline, std::chrono::system_clock::now() +
+                                              std::chrono::milliseconds(900)));
+      return stub->Locate(&ctx, key, &location).ok();
+    };
+    auto reader = m_players[index];
+    if (!locate(reader)) {
+      reader.reset();
+      for (const auto& endpoint : PlayerShardEndpoints(index)) {
+        if (std::chrono::system_clock::now() >= deadline) break;
+        std::shared_ptr<session::Player::Stub> peer =
+            session::Player::NewStub(Channel({endpoint, m_playerTls[index]}));
+        if (locate(peer)) {
+          reader = std::move(peer);
+          break;
+        }
+      }
+      if (!reader) throw std::runtime_error("player shard unavailable");
+    }
+    if (location.host().empty()) return reader;
+    if (!location.port() || location.port() > 65535)
+      throw std::runtime_error("invalid player route");
+    return session::Player::NewStub(
+        Channel({{location.host(), static_cast<std::uint16_t>(location.port())},
+                 m_playerTls[index]}));
+  }
+
   std::unique_ptr<session::Auth::Stub> m_auth;  // 登录票据消费。
   std::unique_ptr<session::Platform::Stub>
       m_platform;  // 认证网关专用的公共服务端口。
-  std::vector<std::unique_ptr<session::Player::Stub>>
+  std::vector<TlsFiles> m_playerTls;  // 各数据分片允许的 Player 服务身份。
+  std::vector<std::shared_ptr<session::Player::Stub>>
       m_players;  // 按角色分片。
 };
 }  // namespace
@@ -672,6 +849,11 @@ std::unique_ptr<NetworkListener> ListenAuth(const SessionConfig& config,
   return std::make_unique<Listener<AuthService>>(*config.m_listen, limits,
                                                  std::move(auth), limits);
 }
+std::unique_ptr<NetworkListener> ListenMapAuthority(
+    const SessionEndpoint& endpoint, NetLimits limits) {
+  return std::make_unique<Listener<MapAuthority>>(endpoint, limits, limits);
+}
+
 std::unique_ptr<NetworkListener> ListenAdmissionControl(
     const SessionConfig& config, NetLimits limits, std::string holder) {
   return std::make_unique<Listener<ControlService>>(*config.m_listen, limits,

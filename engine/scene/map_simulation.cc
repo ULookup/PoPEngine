@@ -108,6 +108,7 @@ struct PublishedActor {
   Id m_actionId = 0;        // 最近成功的动作，远景使用其稳定摘要。
 
   bool m_deathPending = false;  // NPC 的死亡仍在等待世界提交。
+  Id m_actionFloor = 0;         // 纯移动场转发上次战斗场已关闭的动作水位。
 
   // 相同的发布内容可沿用上一步的只读帧。
   bool operator==(const PublishedActor&) const = default;
@@ -209,6 +210,14 @@ class MapFrame final : public ObservationFrame {
     m_actors.insert_or_assign(actor.m_binding.m_entity, actor);
   }
 
+  // 同时移除位姿和 Grid 成员，已发布的旧帧由原观察者独立持有。
+  void erase(Id entity) {
+    m_grid.erase(entity);
+    m_actors.erase(entity);
+    m_threats.erase(entity);
+    m_overflow.erase(entity);
+  }
+
   std::map<Id, std::vector<ThreatNotice>>
       m_threats;                          // 与本步位置同发布的预警。
   std::set<Id> m_overflow;                // 本步预警超过单观察者预算的实体。
@@ -291,6 +300,57 @@ class MapSimulation final : public SpaceSimulation {
     return bindActor(binding, position, binding.m_entity);
   }
 
+  // 目标先校验资源、预置实体占用和游戏授权的入场位置。
+  bool acceptsArrival(Id entity, Position position) const override {
+    return !m_spawns.contains(entity) && !m_frame->m_actors.contains(entity) &&
+           !m_map->findPath(position, position).empty();
+  }
+
+  // 只移除迁出者的状态，其他角色与其计算任务继续推进。
+  std::string depart(EntityBinding binding, Tick tick) override {
+    if (m_spawns.contains(binding.m_entity) ||
+        m_frame->m_actors.at(binding.m_entity).m_binding != binding)
+      throw std::invalid_argument("invalid departing member");
+    checkpoint::AvatarCarry identity;
+    identity.set_character(binding.m_entity);
+    identity.set_generation(binding.m_generation);
+    identity.set_high_request(
+        m_frame->m_actors.at(binding.m_entity).m_actionFloor);
+    auto image =
+        m_combat ? m_combat->depart(binding, tick, m_rules->combatDefaults())
+                 : identity.SerializeAsString();
+    clearAvatar(binding.m_entity);
+    return image;
+  }
+
+  // 世界成员已迁走，恢复旧检查点时清理其在该场的全部临时索引。
+  void removeAvatar(Id entity) override {
+    if (m_combat) m_combat->removeAvatar(entity);
+    clearAvatar(entity);
+  }
+
+  // 在目标绑定就绪后安装游戏携带的状态并刷新首次可见帧。
+  void importAvatar(EntityBinding binding, Tick tick,
+                    const std::string& image) override {
+    if (m_combat) {
+      m_combat->importAvatar(binding, tick, image);
+      auto actor = m_frame->m_actors.at(binding.m_entity);
+      const auto& state = m_combat->actors().at(binding.m_entity);
+      actor.m_health = state.m_health;
+      actor.m_resource = state.m_resource;
+      writableFrame().place(actor);
+    } else {
+      checkpoint::AvatarCarry carried;
+      if (!carried.ParseFromString(image) ||
+          carried.character() != binding.m_entity ||
+          carried.generation() != binding.m_generation)
+        throw std::invalid_argument("invalid movement map arrival");
+      auto actor = m_frame->m_actors.at(binding.m_entity);
+      actor.m_actionFloor = carried.high_request();
+      writableFrame().place(actor);
+    }
+  }
+
   // 读取当前分片上一发布间隔内的实际阶段耗时与候选数。
   PhaseMetrics phaseMetrics() const override { return m_metrics; }
 
@@ -314,6 +374,7 @@ class MapSimulation final : public SpaceSimulation {
       entity.set_y(actor.m_position.m_y);
       entity.set_z(actor.m_position.m_z);
       entity.set_applied_input_seq(actor.m_inputSeq);
+      if (!m_combat) entity.set_movement_action_floor(actor.m_actionFloor);
     }
     if (m_combat) {
       m_combat->save(image);
@@ -352,6 +413,7 @@ class MapSimulation final : public SpaceSimulation {
       PublishedActor actor{
           {entity.entity_id(), entity.generation(), entity.session_epoch()},
           position};
+      actor.m_actionFloor = entity.movement_action_floor();
       actor.m_inputSeq = entity.has_applied_input_seq()
                              ? entity.applied_input_seq()
                              : entity.input_seq();
@@ -537,9 +599,21 @@ class MapSimulation final : public SpaceSimulation {
   }
 
  private:
+  // 移除运动任务和地图可见性；已发布的旧帧继续只读。
+  void clearAvatar(Id entity) {
+    writableFrame().erase(entity);
+    m_paths.erase(entity);
+    m_destinations.erase(entity);
+    m_inputSeqs.erase(entity);
+  }
+
   // 一起安装可控身份、临时战斗状态和观察帧，同代重连从原位姿继续。
   bool bindActor(EntityBinding binding, Position position, Id character = 0) {
     PublishedActor actor{binding, position};
+    if (const auto previous = m_frame->m_actors.find(binding.m_entity);
+        previous != m_frame->m_actors.end() &&
+        previous->second.m_binding.m_generation == binding.m_generation)
+      actor.m_actionFloor = previous->second.m_actionFloor;
     if (m_combat) {
       if (!m_combat->bind(binding, position, m_rules->combatDefaults(),
                           character)) {

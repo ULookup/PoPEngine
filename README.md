@@ -20,6 +20,8 @@
 
 阶段 10 提供首次匹配入场、在线频道、社交关系、赛季排行、邮件附件与跨分片市场。无界面协议驱动可经正式 Gateway 选角并执行公共业务。[部署、调用与验收入口](docs/Phase10.md)
 
+阶段 11 提供游戏服务授权换图、Player 写权交接和带已入场成员的整场恢复。客户端接入文档汇总公网消息、调用顺序、重连和幂等查询。[客户端接口文档](docs/ClientAPI.md) · [阶段十一开发计划与服务端验收](docs/Phase11.md)
+
 ## 数据表
 
 世界分片的集群控制使用四张守卫、交接和发布表。[control_guard](storage/tables/control_guard.sql) · [space_guard](storage/tables/space_guard.sql) · [space_transfer](storage/tables/space_transfer.sql) · [space_release](storage/tables/space_release.sql)

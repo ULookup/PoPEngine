@@ -20,6 +20,10 @@ std::unique_ptr<NetworkListener> ListenAuth(const SessionConfig& config,
                                             NetLimits limits,
                                             std::shared_ptr<AuthBackend> auth);
 
+// Control 独立的游戏证书端点，持久登记和查询换图申请。
+std::unique_ptr<NetworkListener> ListenMapAuthority(
+    const SessionEndpoint& endpoint, NetLimits limits);
+
 // 在 Control 的进程任期内分配并完成席位。
 std::unique_ptr<NetworkListener> ListenAdmissionControl(
     const SessionConfig& config, NetLimits limits, std::string holder);

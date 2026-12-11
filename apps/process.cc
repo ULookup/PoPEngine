@@ -153,6 +153,9 @@ int RunProcess(Role role, int argc, char** argv) {
           sessions = CreateGatewaySessions(settings);
           break;
         case Role::Control:
+          if (settings.m_mapAuthority)
+            session_listeners.push_back(
+                ListenMapAuthority(*settings.m_mapAuthority, network.m_limits));
           session_listeners.push_back(
               ListenAdmissionControl(settings, network.m_limits, instance));
           break;

@@ -18,3 +18,10 @@ target_include_directories(pop_sessions PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "$
 target_link_libraries(pop_sessions PRIVATE pop_admission pop_auth_backend pop_assets pop_net pop_community pop_market pop_season pop_business_proto
   pop_cluster_guard pop_control_endpoints etcd-cpp-api cpprestsdk::cpprest ${control_grpc} pop_protobuf)
 target_compile_options(pop_sessions PRIVATE -Wall -Wextra -Wpedantic)
+
+if(BUILD_TESTING)
+  add_executable(map_authority_driver "${PROJECT_SOURCE_DIR}/tests/map_authority_driver.cc")
+  target_include_directories(map_authority_driver PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_BINARY_DIR}")
+  target_link_libraries(map_authority_driver PRIVATE pop_sessions pop_control_endpoints pop_business_proto)
+  set_target_properties(map_authority_driver PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+endif()

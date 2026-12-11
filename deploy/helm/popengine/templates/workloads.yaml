@@ -44,7 +44,7 @@ spec:
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           {{- if $worker }}
           command: ["/usr/bin/python3", "/opt/pop/tools/worker_node.py"]
-          args: ["--worker", "/opt/pop/bin/game_worker", "--config", "/etc/pop/game_worker.yaml", "--endpoint", "$(POD_IP):7400", "--scene-endpoint", "$(POD_IP):7401", "--artifact", {{ $.Values.artifact | quote }}]
+          args: ["--worker", "/opt/pop/bin/game_worker", "--config", "/etc/pop/game_worker.yaml", "--endpoint", "$(POD_IP):7400", "--scene-endpoint", "$(POD_IP):7401", {{ if $.Values.workerPlayerPort }}"--player-endpoint", "$(POD_IP):{{ $.Values.workerPlayerPort }}", "--attach-endpoint", "$(POD_IP):{{ required "workerAttachPort is required for Player" $.Values.workerAttachPort }}", {{ end }}"--artifact", {{ $.Values.artifact | quote }}]
           readinessProbe:
             exec: {command: ["/usr/bin/python3", "-c", "from pathlib import Path; import sys; sys.exit(not Path('/tmp/worker.ready').is_file())"]}
             periodSeconds: 3

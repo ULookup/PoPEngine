@@ -35,11 +35,12 @@ YAML::Node PlayerStep(std::string_view op, const AdmissionRequest& request,
                       std::string_view reason = {}) {
   auto db = OpenSessionMysql("POP_PLAYER_MYSQL_");
   return YAML::Load(ExecuteWorldScalar(
-      *db, "CALL pop_player_entry_v3(?,?,?,?,?,?,?,?,?)",
+      *db, "CALL pop_player_entry_v3(?,?,?,?,?,?,?,?,?,?)",
       {op, std::to_string(request.m_account),
        std::to_string(request.m_character), std::to_string(request.m_space),
        std::to_string(request.m_request), request.m_connection,
-       request.m_reconnect ? "1" : "0", reason, std::to_string(request.m_match)}));
+       request.m_reconnect ? "1" : "0", reason, std::to_string(request.m_match),
+       request.m_playerInstance}));
 }
 
 // 对角色分片已受理的单个原请求运行到终态或可重试边界。各子步骤均幂等。
@@ -96,25 +97,29 @@ Id SelectPlayer(const AdmissionRequest& request) {
   }
   auto db = OpenSessionMysql("POP_PLAYER_MYSQL_");
   return std::stoull(ExecuteWorldScalar(
-      *db, "CALL pop_select_character(?,?,?,?)",
+      *db, "CALL pop_select_character(?,?,?,?,?)",
       {std::to_string(request.m_account), std::to_string(request.m_character),
-       std::to_string(request.m_request), request.m_connection}));
+       std::to_string(request.m_request), request.m_connection,
+       request.m_playerInstance}));
 }
 
 Id CurrentPlayerEpoch(const AdmissionRequest& request, Id epoch) {
   auto db = OpenSessionMysql("POP_PLAYER_MYSQL_");
   const auto current = ExecuteWorldScalar(
       *db,
-      "SELECT IFNULL((SELECT p.session_epoch FROM player_character p WHERE "
+      "SELECT IFNULL((SELECT p.session_epoch FROM player_character p JOIN "
+      "player_owner_guard g "
+      "ON g.character_id=p.character_id AND g.active AND g.owner_instance_id=? "
+      "WHERE "
       "p.character_id=? AND p.account_id=? AND (EXISTS(SELECT 1 FROM "
       "player_entry_request e WHERE e.character_id=p.character_id AND "
       "e.session_epoch=p.session_epoch AND e.session_epoch=? AND "
       "e.connection_id=? AND e.state='ACTIVE') OR EXISTS(SELECT 1 FROM "
       "player_selected_binding s WHERE s.character_id=p.character_id AND "
       "s.selected_epoch=? AND s.connection_id=?))),0)",
-      {std::to_string(request.m_character), std::to_string(request.m_account),
-       std::to_string(epoch), request.m_connection, std::to_string(epoch),
-       request.m_connection});
+      {request.m_playerInstance, std::to_string(request.m_character),
+       std::to_string(request.m_account), std::to_string(epoch),
+       request.m_connection, std::to_string(epoch), request.m_connection});
   return std::stoull(current);
 }
 

@@ -2,6 +2,7 @@
 
 #include "tools/cluster/world_store.h"
 
+#include <array>
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
@@ -86,6 +87,11 @@ void CheckWorkerCommand(std::string_view check, SpaceId space,
 }
 
 }  // namespace
+
+std::unique_lock<std::mutex> LockAvatarBinding(Id character) {
+  static std::array<std::mutex, 128> locks;
+  return std::unique_lock(locks[character % locks.size()]);
+}
 
 void CheckActivation(SpaceId space, const std::string& instance, Id epoch) {
   CheckWorkerCommand("check_activation", space, instance, epoch, "");

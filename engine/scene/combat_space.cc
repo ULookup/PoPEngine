@@ -384,6 +384,7 @@ CombatReceipt CombatSpace::accept(const CombatAction& action, Tick tick,
   const auto id = action.m_requestId;
   if (id == 0 || !std::isfinite(action.m_aimX) || !std::isfinite(action.m_aimZ))
     return {InputResult::Invalid, tick};
+  if (id <= actor.m_departedRequest) return {InputResult::Stale, tick};
   if (id <= actor.m_highRequest && actor.m_highRequest - id >= REQUEST_WINDOW) {
     return {InputResult::Stale, tick};
   }

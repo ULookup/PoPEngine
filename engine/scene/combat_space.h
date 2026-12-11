@@ -40,6 +40,7 @@ struct CombatActor {
   int m_health;                          // 规则定义的临时生命值。
   int m_resource;                        // 可供动作消耗的临时资源。
   Tick m_dodgeUntil = 0;                 // 闪避状态的排他截止 Tick。
+  Id m_departedRequest = 0;              // 前一地图已结束作用域的动作水位。
   Id m_highRequest = 0;                  // 本生命周期已处理的最大请求号。
   std::map<Id, CombatRecord> m_history;  // 可返回原终态的请求窗口。
   std::map<Id, Tick> m_cooldowns;        // 动作再次可受理的最早服务器步。
@@ -67,6 +68,13 @@ class CombatSpace {
   bool bind(EntityBinding binding, Position position,
             const CombatDefaults& defaults, Id character = 0);
 
+  // 游戏规则选择携带的临时状态；冻结与移除在同一个场景安全点。
+  std::string depart(EntityBinding binding, Tick tick,
+                     const CombatDefaults& rules);
+  // 移除该角色在旧图的在途效果与空间索引。
+  void removeAvatar(Id entity);
+  // 仅对已验证的刚迁入实体安装源规则导出的值。
+  void importAvatar(EntityBinding binding, Tick tick, const std::string& carry);
   // 读取刚刚提交的各实体状态以更新本步发布帧。
   const std::map<Id, CombatActor>& actors() const { return m_actors; }
 

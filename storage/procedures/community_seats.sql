@@ -39,7 +39,7 @@ proc: BEGIN
     UPDATE community_match SET retry_at=TIMESTAMPADD(SECOND,1,NOW(6)) WHERE match_id=selected_match;
     IF worker IS NULL OR pending_id IS NOT NULL OR (owner_epoch_value<>1 AND last_id IS NULL) OR
        (last_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM space_transfer WHERE
-         transfer_id=last_id AND state='ACTIVATED' AND space_id=target_space
+         transfer_id=last_id AND state IN ('ACTIVATED','CLEANED') AND space_id=target_space
          AND new_epoch=owner_epoch_value AND target_instance=worker)) THEN LEAVE step; END IF;
     SELECT seat_limit,require_grant INTO capacity,wants_grant
       FROM admission_space WHERE space_id=target_space FOR SHARE;
@@ -47,7 +47,8 @@ proc: BEGIN
       ON t.ticket_id=a.ticket_id WHERE t.match_id=selected_match;
     IF capacity IS NULL OR party_size=0 OR
       (SELECT COUNT(*) FROM admission_seat WHERE space_id=target_space AND (has_avatar OR state='RESERVED'))+
-      (SELECT COUNT(*) FROM admission_match_seat WHERE space_id=target_space AND state='HELD')+party_size>capacity
+      (SELECT COUNT(*) FROM admission_match_seat WHERE space_id=target_space AND state='HELD')+
+      (SELECT COUNT(*) FROM avatar_transfer a WHERE a.target_space=target_space AND state IN ('PREPARING','COPYING'))+party_size>capacity
       THEN LEAVE step; END IF;
     INSERT INTO admission_character_guard(character_id)
       SELECT a.character_id FROM community_applicant a JOIN community_ticket t ON t.ticket_id=a.ticket_id

@@ -6,6 +6,9 @@
 #include "services/admission/admission.h"
 #include "services/admission/store.h"
 #include "services/game_worker.h"
+#include "storage/world_query.h"
+#include "tools/cluster/activation_guard.h"
+#include "tools/cluster/world_store.h"
 
 namespace pop {
 
@@ -20,6 +23,22 @@ AdmissionOutcome AttachScene(GameWorker& worker, const std::string& instance,
   if (!route.m_ownerEpoch || route.m_instance != instance) {
     return {AdmissionCode::Retry, "scene_owner_changed"};
   }
+  auto guard = LockAvatarBinding(request.m_character);
+  auto db = OpenWorldConnection();
+  const auto valid = ExecuteWorldScalar(
+      *db,
+      "SELECT EXISTS(SELECT 1 FROM admission_seat s WHERE s.character_id=? "
+      "AND s.account_id=? AND s.space_id=? AND s.request_id=? AND "
+      "s.connection_id=? "
+      "AND s.session_epoch=? AND s.worker_instance_id=? AND s.owner_epoch=? "
+      "AND s.state IN ('RESERVED','ACTIVE') AND NOT EXISTS "
+      "(SELECT 1 FROM avatar_transfer t WHERE "
+      "t.active_character=s.character_id))",
+      {std::to_string(request.m_character), std::to_string(request.m_account),
+       std::to_string(request.m_space), std::to_string(request.m_request),
+       request.m_connection, std::to_string(route.m_binding.m_sessionEpoch),
+       instance, std::to_string(route.m_ownerEpoch)});
+  if (valid != "1") return {AdmissionCode::Retry, "scene_seat_changed"};
   BindEntity binding{.m_binding = route.m_binding,
                      .m_reply = {},
                      .m_ownerEpoch = route.m_ownerEpoch,

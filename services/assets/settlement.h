@@ -28,6 +28,7 @@ struct SettlementResult {
   Id m_quantity = 0;    // 本次授予或消耗的数量。
   Id m_sequence = 0;    // 世界分片提交决定时分配的恢复水位。
   int m_health = 0;     // 应用效果后应恢复的绝对生命值。
+  bool m_priorVisit = false;  // 恢复时该效果已属于角色离开的上一次入场。
 };
 
 // 为同一实体出生代次返回原 life_id，新的出生代次取得新标识。

@@ -3,6 +3,7 @@
 SOURCE storage/tables/control_guard.sql
 SOURCE storage/tables/space_guard.sql
 SOURCE storage/tables/space_transfer.sql
+SOURCE storage/tables/avatar_transfer.sql
 SOURCE storage/tables/space_release.sql
 SOURCE storage/views/cluster_owner.sql
 SOURCE storage/views/cluster_transfer.sql

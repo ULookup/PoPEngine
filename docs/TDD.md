@@ -496,6 +496,8 @@ Player 资产写入由角色分片守卫行隔离。Scene 的经济终态与换�
 
 有三类有持久完成点的交接，每次分配独立 transfer_id。Player 业务 Actor 换承载时推进 player_owner_epoch。Avatar 通过正式换图入口从源 Space 转到同一 World 的目标 Space 时推进 avatar_owner_epoch。整场换 Worker 时保持 SpaceId 与各 Avatar 归属代次，推进 space_owner_epoch，并登记目标 worker_instance_id。普通 Grid 越界仅更新本地索引。
 
+游戏服务通过独立的 mTLS MapAuthority 端点，以稳定交接号、角色号、源场、目标场与期望 Avatar 归属代次授权同一 World 的换图。源场的版本化游戏规则选择携带生命、资源、剩余冷却和剩余闪避。动作防重水位随身份交接。目标激活后游戏服务告知客户端目标 Space，客户端重新认证，通过已有 RECONNECT 安装目标基线。长效资产操作按原号查询。[接口与完成点](Phase11.md#游戏服务发起换图)
+
 显式换图在世界元数据分片按 control_guard、依 SpaceId 排序的源和目标 space_guard、avatar_owner、transfer 的顺序加锁。校验控制任期、有效租约、两个 Space 的承载状态和 Avatar 的旧归属，再提交新 SpaceId 和更高 avatar_owner_epoch。源 Space 的战斗意图与目标 Space 输入分别绑定原有作用域，准备中的目标 Avatar 保持只读。
 
 整场迁移锁定 control_guard、目标 Space 的 space_guard 和 transfer，并将其登记为迁移中。已有涉该 Space 的换图操作先达成已提交或已取消的持久阶段，再冻结最终场景状态。迁移期间新换图请求等待或返回重试。相同守卫锁序使单人换图与整场承载交接串行化，完成后该 Space 只在新 Worker 激活。

@@ -59,6 +59,19 @@ class SpaceSimulation {
   // 在可信入场方给定的坐标创建生命周期；没有地图位置的模块拒绝此请求。
   virtual bool bindAt(EntityBinding, Position) { return false; }
 
+  // 验证目标位置可用于动态角色入场。
+  virtual bool acceptsArrival(Id, Position) const { return false; }
+  // 在源场退出本实体及旧场内意图，返回由规则选定的接管状态。
+  virtual std::string depart(EntityBinding, Tick) {
+    throw std::logic_error("unsupported avatar departure");
+  }
+  // 恢复世界成员时从旧检查点移除已转出的角色。
+  virtual void removeAvatar(Id) {}
+  // 给刚绑定的角色安装源规则导出的临时状态。
+  virtual void importAvatar(EntityBinding, Tick, const std::string&) {
+    throw std::logic_error("unsupported avatar arrival");
+  }
+
   // 当前只读地图版本，空载或不依赖地图的模块使用零。
   virtual Id resourceVersion() const { return 0; }
 

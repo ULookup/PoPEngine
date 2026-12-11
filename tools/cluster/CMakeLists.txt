@@ -12,6 +12,7 @@ target_include_directories(pop_cluster_guard PUBLIC "${PROJECT_SOURCE_DIR}"
 target_link_libraries(pop_cluster_guard PRIVATE "${POP_CLUSTER_MYSQL_LIBRARY}")
 
 add_executable(cluster_store store.cc world_command.cc directory.cc objects.cc
+  "${PROJECT_SOURCE_DIR}/storage/session_mysql.cc"
   "${PROJECT_SOURCE_DIR}/storage/tables/control_guard.cc"
   "${PROJECT_SOURCE_DIR}/storage/tables/space_guard.cc"
   "${PROJECT_SOURCE_DIR}/storage/tables/space_transfer.cc"

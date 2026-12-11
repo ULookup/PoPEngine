@@ -1,15 +1,6 @@
 -- 安装角色分片的资产守卫、游戏商品、余额、请求结果、流水及可靠收发记录。
 SOURCE storage/asset_events.sql
 
-CREATE TABLE IF NOT EXISTS player_owner_guard (
-  character_id BIGINT UNSIGNED PRIMARY KEY,
-  owner_instance_id VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  player_owner_epoch BIGINT UNSIGNED NOT NULL,
-  active BOOLEAN NOT NULL DEFAULT TRUE,
-  asset_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
-  FOREIGN KEY(character_id) REFERENCES player_character(character_id)
-) ENGINE=InnoDB;
-
 CREATE TABLE IF NOT EXISTS asset_product (
   product_id BIGINT UNSIGNED PRIMARY KEY,
   currency_id BIGINT UNSIGNED NOT NULL,
@@ -91,14 +82,16 @@ SQL SECURITY INVOKER
 BEGIN
   DECLARE curr VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin;
   DECLARE epoch_value BIGINT UNSIGNED DEFAULT 0;
+  DECLARE lease_row BIGINT UNSIGNED;
   DECLARE ok BOOLEAN DEFAULT FALSE;
   DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
   START TRANSACTION;
+  SELECT shard_id INTO lease_row FROM control_guard WHERE shard_id=1 FOR SHARE;
   SELECT owner_instance_id INTO curr FROM player_owner_guard WHERE character_id=who FOR UPDATE;
   SELECT (account_id=acct AND session_epoch=sess AND (has_session OR EXISTS (
     SELECT 1 FROM player_selected_binding WHERE character_id=who AND session_epoch=sess))) INTO ok
     FROM player_character WHERE character_id=who FOR SHARE;
-  IF ok AND sess>0 AND LENGTH(instance_key)>0 AND curr IS NULL THEN
+  IF ok AND sess>0 AND LENGTH(instance_key)>0 AND curr IS NULL AND NOT EXISTS(SELECT 1 FROM player_worker_drain WHERE instance_id=instance_key) THEN
     INSERT INTO player_owner_guard(character_id,owner_instance_id,player_owner_epoch)
       VALUES(who,instance_key,1) ON DUPLICATE KEY UPDATE character_id=who;
   END IF;
@@ -203,7 +196,7 @@ BEGIN
       INSERT INTO asset_outbox(event_id,event_type,destination,character_id,operation_id,
         aggregate_version,payload) VALUES(CONCAT(event_kind,':',original_id),event_kind,
         IF(command_kind='BUY','AUDIT','WORLD'),who,original_id,version_value,
-        JSON_OBJECT('item',item_key,'quantity',take_items,'space',target_space,'generation',generation));
+        JSON_OBJECT('item',item_key,'quantity',take_items,'space',target_space,'generation',generation,'session',sess));
     END;
     INSERT INTO asset_operation VALUES(who,rid,operation_kind,original_id,product,amount,
       target_space,generation,code,why,balance_result,items_result,

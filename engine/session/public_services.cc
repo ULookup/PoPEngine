@@ -133,7 +133,8 @@ grpc::Status PublicPlayer::select(grpc::ServerContext* context,
                                   session::Outcome& out) {
   auto value = std::make_shared<session::Outcome>();
   auto task = [who = Identity(entry), value, assets = m_assetsEnabled,
-               instance = m_instance] {
+               instance = m_instance]() mutable {
+    who.m_playerInstance = instance;
     const auto epoch = SelectPlayer(who);
     if (epoch && assets &&
         !ActivateAssetOwner(who.m_account, who.m_character, epoch, instance)) {
@@ -159,7 +160,8 @@ grpc::Status PublicPlayer::authorize(grpc::ServerContext* context,
   auto value = std::make_shared<business::Reply>();
   auto job = [who = Identity(input.identity()), epoch = input.session_epoch(),
               command = input.request().season(), value, instance = m_instance,
-              assets = m_assetsEnabled, claiming = claim != nullptr] {
+              assets = m_assetsEnabled, claiming = claim != nullptr]() mutable {
+    who.m_playerInstance = instance;
     value->set_code(business::Reply::REJECTED);
     const Id current_epoch = epoch ? CurrentPlayerEpoch(who, epoch) : 0;
     if (!current_epoch) return;

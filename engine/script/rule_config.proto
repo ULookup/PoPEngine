@@ -29,6 +29,10 @@ message Combat {
   int32 resource = 2;            // 新生命周期的临时动作资源。
   float body_radius_meters = 3;  // 地图水平碰撞半径，单位米。
   bool blocking = 4;             // 是否让动态角色互相阻挡。
+  bool transfer_health = 6;     // 换图时携带当前生命。
+  bool transfer_resource = 7;   // 换图时携带剩余动作资源。
+  bool transfer_cooldowns = 8;  // 按剩余 Tick 携带动作冷却。
+  bool transfer_dodge = 9;      // 按剩余 Tick 携带闪避时间。
   repeated Action actions = 5;   // 本包声明的全部动作，标识唯一。
 }
 

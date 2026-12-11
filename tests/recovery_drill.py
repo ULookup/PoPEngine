@@ -1,6 +1,7 @@
 """在独立的源库与恢复库中，用一致备份、兼容字段和 binlog 验证可恢复的提交边界。"""
 
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import re
@@ -31,7 +32,7 @@ def main():
 
     def sql(site, query):
         try:
-            reply = in_db(site, "mysql", "-uroot", "-N", "-B", "pop_world",
+            reply = in_db(site, "sh", "-c", 'cd /opt/pop && exec mysql -uroot -N -B pop_world',
                           input=query + "\n", capture_output=True, text=True)
         except subprocess.CalledProcessError as error:
             code = re.search(r"ERROR (\d+)", error.stderr or "")
@@ -61,11 +62,23 @@ def main():
                       "(space_id,worker_instance_id,owner_epoch,desired_instance) "
                       "VALUES ({},'worker-a',1,'worker-a')")
         sql("source", old_writer.format(101))
+        sql("source", "CREATE DATABASE actors; USE actors;\nSOURCE storage/player.sql\n"
+            "SOURCE storage/assets.sql\nINSERT INTO player_character VALUES(501,11,1,TRUE);"
+            "INSERT INTO asset_product VALUES(7,1,9,3,1,TRUE);"
+            "INSERT INTO asset_balance VALUES(501,'CURRENCY',1,50);"
+            "CALL pop_asset_owner(11,501,1,'worker-a')")
+
+        def purchase(site, kind, rid):
+            """使用与 Player 相同的正式过程提交或查询一次确定身份的购买。"""
+            item, amount = (7, 1) if kind == "BUY" else (0, 0)
+            return json.loads(sql(site, f"USE actors; CALL pop_asset_operation('{kind}',"
+                                  f"11,501,1,{rid},{item},{amount},0,0,'worker-a',1,'{rid:032x}')"))
+
         backup = Path(temp) / "base.sql"
         with backup.open("wb") as stream:
             in_db("source", "mysqldump", "-uroot", "--single-transaction",
                   "--source-data=2", "--routines", "--set-gtid-purged=OFF",
-                  "--databases", "pop_world", stdout=stream)
+                  "--databases", "pop_world", "actors", stdout=stream)
         point = re.search(rb"(?:MASTER|SOURCE)_LOG_FILE='([\w.-]+)', (?:MASTER|SOURCE)_LOG_POS=(\d+)",
                           backup.read_bytes())
         if not point:
@@ -76,9 +89,14 @@ def main():
         sql("source", migration.read_text(encoding="utf-8"))
         sql("source", old_writer.format(102))
         sql("source", "UPDATE space_guard SET rollout_note='prepared' WHERE space_id=102")
+        bought = purchase("source", "BUY", 701)
+        if bought["code"] != "committed" or bought["balance"] != 41:
+            raise RuntimeError(f"边界内购买未提交 {bought}")
         end_file, end = log_position()
         # 边界后的真实提交用于验证 stop-position 确实生效。
         sql("source", old_writer.format(103))
+        if purchase("source", "BUY", 702)["code"] != "committed":
+            raise RuntimeError("边界后的第二笔购买未提交")
         if filename != end_file:
             raise RuntimeError("本轮短演练发生日志轮换，需按文件序列恢复")
         with backup.open("rb") as stream:
@@ -108,6 +126,12 @@ def main():
                        " FROM space_guard ORDER BY space_id")
         if restored != "101\t1\told\n102\t1\tprepared":
             raise RuntimeError(f"恢复库的代次、兼容字段或提交边界不符：{restored}")
+        if (purchase("restore", "QUERY_BUY", 701) != bought or
+                purchase("restore", "QUERY_BUY", 702)["code"] != "not_found" or
+                purchase("restore", "BUY", 701) != bought or
+                sql("restore", "SELECT COUNT(*) FROM actors.asset_ledger") != "2"):
+            raise RuntimeError("恢复库中交易终态、幂等流水或恢复边界不符")
+        print(f"恢复原交易 {bought['op']}，保留购买 701，排除购买 702", flush=True)
         print(f"恢复完成 {filename}:{start}..{end}，保留 101、102，排除后续提交 103",
               flush=True)
 

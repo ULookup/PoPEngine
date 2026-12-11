@@ -71,6 +71,8 @@ Helm Chart 有四个角色副本池、角色 Service、版本化配置和独立�
 | Worker 资源 | 空场是默认配置。通过 `--set-string workerResourcesClaim=资源卷名` 为 Worker 只读挂载已有 PVC 到 `/opt/pop/resources`。用 `--set-file config.game_worker=发布配置.yaml` 指定 Space、规则版本与对应的文件路径，资源卷需支持各目标节点读取。 |
 | 配置与网络 | 通过 `config` 覆盖各角色配置。公网 UDP/TCP 接入转到 Gateway 7443。平台 HTTP 8080 交给受控 HTTPS 前端。配置 Prometheus 抓取带注解的 Pod，并以 `otlpEndpoint` 指向已有 Collector。 |
 
+启用正式会话并滚动迁移 Player 时，在 `workerPlayerPort`、`workerAttachPort` 指定实际监听端口。向 Control 注入对应角色主写库配置，给 Gateway 提供读取当前 World 的 `workers/`、`player-shards/` 租约的权限。滚动操作先封闭源 Player 的新角色持有，再迁出有归属的角色和 Space。[角色与场景交接](../docs/Phase11.md#运行与交接查询)
+
 首次发布应给所有节点配置可拉取的镜像、确定的镜像引用和制品标识，并提前创建检查点桶。世界主写库的手工初始化命令从仓库根目录运行，连接参数指向待安装的库。
 
 ```bash

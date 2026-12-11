@@ -17,6 +17,10 @@ message Command {
     RESTORE = 5;
     VALIDATE_RULES = 6;
     SWITCH_RULES = 7;
+    INSPECT_ARRIVAL = 10;  // 目标场先核对地图资源与出生位置。
+    DEPART_AVATAR = 11;    // 源场在安全点导出指定角色。
+    ARRIVE_AVATAR = 12;    // 目标应用世界主库确认的交接。
+    FINISH_DEPARTURE = 13; // 源回收已持久提交的冻结结果。
     DRAIN = 8;
     RESUME = 9;  // operation 指向已取消的持久交接。
   }
