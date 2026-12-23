@@ -2,6 +2,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "engine/net/input_forwarder.h"
@@ -32,6 +33,9 @@ class GatewayWorkerLink {
   StateChannel& states() { return *m_states; }
 
  private:
+  // 旧连接撤回后等待最后一次入队标记完成，再清理已提交的未决请求。
+  void disconnected();
+
   // 从可信内网应答找回原输入来源、序号与权威完成步。
   void receiveReceipt(const WireBytes& bytes);
 
@@ -41,8 +45,9 @@ class GatewayWorkerLink {
 
   PendingReplies m_pending;                     // 本 Worker 的输入回执表。
   PendingReplies m_actions;                     // 离散动作独立关联及等待预算。
-  std::unique_ptr<TlsClient> m_scene;           // 单独承载重要输入和回执。
-  std::unique_ptr<InputForwarder> m_forwarder;  // 按 Space、代次和实体成批。
+  NetLimits m_limits;                         // 输入转发的既有单连接限制。
+  std::mutex m_submission;                    // 串行化异步写入队及已提交标记。
+  std::unique_ptr<TlsClient> m_scene;          // 先于在途表与提交锁析构。
   std::unique_ptr<StateChannel> m_states;       // 普通采样的独立长连接。
 };
 

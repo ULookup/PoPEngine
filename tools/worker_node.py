@@ -15,10 +15,20 @@ from cluster.control import Cluster
 from cluster_observe import observe_worker_line, start_observability
 
 
+def runtime_environment():
+    """节点代理保留协调权限，带会话的 Worker 只经 Platform 访问持久业务。"""
+    secrets = ("POP_DB_", "POP_AUTH_MYSQL_", "POP_PLAYER_MYSQL_",
+               "POP_AUTH_REDIS_", "POP_DATA_SECRET", "POP_ASSET_AMQP_",
+               "POP_SEASON_AMQP_", "AWS_ACCESS_KEY_", "AWS_SECRET_ACCESS_",
+               "AWS_SESSION_TOKEN", "MYSQL_PWD")
+    return {k: v for k, v in os.environ.items() if not k.startswith(secrets)}
+
+
 @contextmanager
-def supervised(binary, config, role):
+def supervised(binary, config, role, *, runtime_only=False):
     """从受管子进程的就绪日志读取其启动 UUID，转发日志并在退出时回收子进程。"""
-    child = subprocess.Popen([binary, "--config", config], stdout=subprocess.PIPE,
+    env = runtime_environment() if runtime_only else None
+    child = subprocess.Popen([binary, "--config", config], stdout=subprocess.PIPE, env=env,
                              text=True, bufsize=1)
     ready = queue.Queue()
     pattern = re.compile(rf"^role={role} (?:worker_)?instance_id=([0-9a-f-]{{36}}) event=ready$")
@@ -68,7 +78,8 @@ def main():
     if ready_file:
         ready_file.unlink(missing_ok=True)
     cluster = Cluster()
-    with supervised(args.worker, args.config, "game_worker") as (child, instance):
+    with supervised(args.worker, args.config, "game_worker",
+                    runtime_only=bool(args.player_endpoint)) as (child, instance):
         descriptor = dict(instance=instance, endpoint=args.endpoint,
                           artifact=args.artifact)
         if args.player_endpoint:

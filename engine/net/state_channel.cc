@@ -126,7 +126,8 @@ class ViewAssembly {
          page.space_id() != m_view.space_id() ||
          page.server_tick() != m_view.server_tick() ||
          page.total_entities() != m_view.total_entities() ||
-         page.page_count() != m_view.page_count() || page.threats_size()))
+         page.page_count() != m_view.page_count() || page.threats_size() ||
+         page.combat_events_size()))
       return false;
     const auto remaining =
         page.total_entities() - m_pages * MAX_OBSERVER_BLOCKS;
@@ -199,12 +200,13 @@ class SnapshotChannel final : public StateChannel {
                  std::shared_ptr<ObserverReplication> observer,
                  SendFrame reply) override {
     const auto query_id = request.m_queryId;
+    const auto after = observer->combatAfter();
     auto process = [observer = std::move(observer),
                     request = std::move(request),
                     reply](const wire::ObserverView& view) {
       observer->publish(request, view, reply);
     };
-    fetch(query_id, route, false, std::move(process));
+    fetch(query_id, route, false, after, std::move(process));
   }
 
   // 仅绑定会话可以建订阅；弱观察者使关闭的连接及换代的路由自动释放。
@@ -261,15 +263,20 @@ class SnapshotChannel final : public StateChannel {
         return s->m_closed.load() || s->m_observer.expired();
       });
       auto batch = m_streams;
-      if (!batch.empty()) {
-        const auto stride = std::min(batch.size(), m_limits.m_queueEntries);
+      if (batch.size() > 1) {
+        // 一轮能覆盖全部订阅时，移动整个列表会让首尾始终不变。
+        // 当容量不足时，下一轮仍从本轮首批额度之外的观察者开始。
+        const auto stride =
+            batch.size() <= m_limits.m_queueEntries ? 1 : m_limits.m_queueEntries;
         std::rotate(m_streams.begin(), m_streams.begin() + stride,
                     m_streams.end());
       }
       lock.unlock();
       for (const auto& sub : batch) {
         if (sub->m_pending.exchange(true)) continue;
-        fetch(0, sub->m_route, true,
+        const auto consumer = sub->m_observer.lock();
+        if (!consumer) continue;
+        fetch(0, sub->m_route, true, consumer->combatAfter(),
               [sub, limits = m_limits](const auto& view) {
                 if (auto observer = sub->m_observer.lock()) {
                   if (view.status() == wire::STATE_AVAILABLE) {
@@ -291,7 +298,7 @@ class SnapshotChannel final : public StateChannel {
 
   // 两种观察协议都使用原路由和截止表。推流请求可以接收多页同 Tick 数据。
   void fetch(Id query_id, const SceneRoute& route, bool streaming,
-             ObserverReply process) {
+             Id after, ObserverReply process) {
     const auto space = route.m_target.m_space;
     if (streaming) {
       process = AssembleObserverPages(std::move(process), m_pageBudget);
@@ -314,6 +321,7 @@ class SnapshotChannel final : public StateChannel {
     query.set_entity_generation(binding.m_generation);
     query.set_session_epoch(binding.m_sessionEpoch);
     query.set_streaming(streaming);
+    query.set_combat_after(after);
     const auto status = m_client->send(
         EncodeFrame(wire::OBSERVER_QUERY, query.SerializeAsString()));
     if (status != SendStatus::Queued && m_views.take(ticket, space)) {
@@ -464,6 +472,18 @@ void ServeObserverQuery(const wire::Envelope& envelope,
     } else {
       view.set_status(wire::STATE_AVAILABLE);
       view.set_server_tick(sampled->m_tick);
+      // 事件只随首页返回。先为这一页的已编码位姿及信封留足空间，余下
+      // 的事件按序续取，不用一次查询的字节上限裁掉已判定的命中。
+      auto attach_events = [&] {
+        if (view.page_index() || sampled->m_combatEvents.empty()) return;
+        auto bytes = view.ByteSizeLong() + 32;
+        for (const auto& event : sampled->m_combatEvents) {
+          if (event->event_seq() <= query.combat_after()) continue;
+          bytes += event->ByteSizeLong() + 8;
+          if (bytes > MAX_REALTIME_FRAME_BYTES) break;
+          *view.add_combat_events() = *event;
+        }
+      };
       if (query.streaming()) {
         const auto total = sampled->m_entities.size();
         view.set_page_count(std::max<std::size_t>(
@@ -482,11 +502,13 @@ void ServeObserverQuery(const wire::Envelope& envelope,
       }
       for (const auto& entity : sampled->m_entities) {
         if (view.poses_size() == MAX_OBSERVER_BLOCKS) {
+          attach_events();
           if (send(EncodeFrame(wire::OBSERVER_VIEW, view.SerializeAsString()),
                    {}) != SendStatus::Queued)
             return;
           view.clear_poses();
           view.clear_threats();
+          view.clear_combat_events();
           view.set_page_index(view.page_index() + 1);
         }
         auto* pose = view.add_poses();
@@ -499,6 +521,21 @@ void ServeObserverQuery(const wire::Envelope& envelope,
         pose->set_nearby(entity.m_near);
         pose->set_distant(entity.m_distant);
         pose->set_action_id(entity.m_actionId);
+        if (FootEnabled()) {
+          auto& state = entity.m_foot;
+          auto* foot = pose->mutable_foot();
+          foot->set_yaw(state.m_yaw);
+          foot->set_pitch(state.m_pitch);
+          foot->set_flags(state.m_flags);
+          foot->set_control(state.m_control);
+          foot->set_deadline_unix_ms(state.m_deadline);
+          foot->set_target_id(state.m_target);
+          foot->set_progress_ms(state.m_progress);
+          foot->set_interaction(state.m_interaction);
+          foot->set_map_version(state.m_mapVersion);
+          foot->set_seat(state.m_seat);
+          if (state.m_vehicle) *foot->mutable_vehicle() = *state.m_vehicle;
+        }
         pose->set_death_pending(entity.m_deathPending);
         if (entity.m_entity == binding.m_entity &&
             entity.m_generation == binding.m_generation) {
@@ -506,6 +543,7 @@ void ServeObserverQuery(const wire::Envelope& envelope,
           pose->set_last_input_seq(entity.m_lastInputSeq);
         }
       }
+      attach_events();
     }
   } else {
     view.set_status(wire::STATE_STALE_ROUTE);

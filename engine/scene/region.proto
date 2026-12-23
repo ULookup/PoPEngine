@@ -1,0 +1,104 @@
+// 区域间的内部模拟帧。场景发布一份快照，按同一承载代次和步号收回各区结果。
+syntax = "proto3";
+package pop.region;
+import "realtime.proto";
+
+service Simulation {
+  rpc Advance(Batch) returns (Result);
+}
+
+// Control 只给出下一轮计算放置建议，不改变场景持有者或资产写权。
+service Placement {
+  rpc Balance(Load) returns (Layout);
+}
+message Load {
+  uint64 space = 1;
+  uint64 epoch = 2;
+  uint64 revision = 3;
+  uint32 workers = 4;  // 含场景所在的 0 号进程。
+  repeated uint32 owner = 5;
+  repeated uint32 work = 6;  // 窗口内角色步数与车辆物理步数。
+}
+message Layout {
+  uint64 revision = 1;
+  repeated uint32 owner = 2;
+}
+
+message Key {
+  uint64 space = 1;    // 逻辑场景。
+  uint64 epoch = 2;    // Control 分配的场景代次。
+  uint64 tick = 3;     // 本次裁定步号。
+  uint64 region = 4;   // 空间分区。
+  uint64 revision = 5; // 本区域的分配版本。
+  uint64 resource = 6; // 道路与地形版本。
+  string origin = 7;   // 场景所在进程的启动身份。
+  bool physics = 8;    // 车辆阶段只处理车和乘员。
+}
+
+message Body {
+  uint64 id = 1;
+  uint64 generation = 2;
+  uint64 session = 3;
+  float x = 4;
+  float y = 5;
+  float z = 6;
+  float yaw = 7;
+  float pitch = 8;
+  float view = 9;
+  float velocity = 10; // 垂直速度。
+  bool jump = 11;
+  uint32 flags = 12;
+  uint64 seq = 13;     // 最近处理的输入。
+  uint32 interaction = 14;
+  uint64 target = 15;
+  uint32 progress = 16;
+}
+message Walker {
+  Body body = 1;
+  bytes input = 2; // 序列化后的 FootInput，空值代表没有输入。
+  uint64 input_seq = 3;
+  float jog_step = 4;
+  bool carrying = 5;
+  float cap = 6;
+  bool sprint = 7;
+  bool can_jump = 8;
+}
+message Blocker {
+  uint64 id = 1;
+  float x = 2;
+  float y = 3;
+  float z = 4;
+}
+message TruckStep {
+  pop.wire.VehiclePose pose = 1; // 同一车辆、车仓、乘员和驾驶许可。
+  float power = 2;
+  float turn = 3;
+  float brake = 4;
+  bool park = 5;
+  float angular_x = 6;
+  float angular_y = 7;
+  float angular_z = 8;
+  uint64 previous = 9; // 上一步已采用的区域物理状态号，0 强制从快照恢复。
+}
+message TruckResult {
+  pop.wire.VehiclePose pose = 1; // 仅更新物理字段，座位和车仓由场景保留。
+  float spin = 2;
+  float angular_x = 3;
+  float angular_y = 4;
+  float angular_z = 5;
+  uint64 state = 6; // 成功步进后的物理状态号。
+}
+message Batch {
+  Key key = 1;
+  repeated Walker walkers = 2;
+  repeated Blocker blockers = 3; // 周边可阻挡角色，包含本区可动角色。
+  pop.wire.VehiclePose obstacle = 4;
+  pop.wire.VehiclePose reservation = 5;
+  TruckStep truck = 6;
+}
+message Result {
+  Key key = 1;
+  repeated Body bodies = 2;
+  TruckResult truck = 3;
+  string worker = 4; // 执行区域模拟的进程身份。
+}

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <iterator>
 #include <list>
 #include <mutex>
 #include <stdexcept>
@@ -19,12 +18,12 @@ namespace {
 
 // 保存一个待发包；MsQuic 完成发送前缓冲地址保持稳定。
 struct Packet {
-  std::optional<Id> m_key;  // 空键表示可靠回执。
+  std::optional<Id> m_key;  // 位姿替换键，独立收件通知和可靠回执均不使用。
   WireBytes m_bytes;        // 自有的线格式字节，可靠帧包含长度前缀。
   QUIC_BUFFER m_buffer{};   // 指向上述字节，直到发送回调才释放。
 };
 
-// 各交付类别独立推进，一份待确认的数据报不会延后可靠流回执。
+// 每条可靠流保持单个在途写入，数据报使用单独的窗口。
 struct SendLane {
   std::list<Packet> m_queue;  // 队首先提交给 MsQuic，地址在回调前保持稳定。
   bool m_sending = false;     // 当前队首的发送缓冲已由传输层借用。
@@ -50,6 +49,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
     if (event->Type == QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE) {
       {
         std::lock_guard lock(peer.m_mutex);
+        peer.m_closed = true;
         peer.m_connection = nullptr;
       }
       --peer.m_active;
@@ -61,8 +61,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
     try {
       peer.onEvent(*event);
     } catch (...) {
-      peer.m_api->ConnectionShutdown(connection,
-                                     QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 1);
+      peer.abortConnection();
     }
     return QUIC_STATUS_SUCCESS;
   }
@@ -106,6 +105,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
                                   quic::MAX_DATAGRAM_BYTES,
                                   event.DATAGRAM_STATE_CHANGED.MaxSendLength)
                             : 0;
+        if (!m_states.empty() && m_stream) pumpDatagrams();
         break;
       }
       case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED: {
@@ -143,8 +143,13 @@ class Peer : public std::enable_shared_from_this<Peer> {
       case QUIC_CONNECTION_EVENT_DATAGRAM_SEND_STATE_CHANGED:
         if (QUIC_DATAGRAM_SEND_STATE_IS_FINAL(
                 event.DATAGRAM_SEND_STATE_CHANGED.State)) {
-          complete(m_states, event.DATAGRAM_SEND_STATE_CHANGED.ClientContext);
+          completeDatagram(event.DATAGRAM_SEND_STATE_CHANGED.ClientContext,
+                           event.DATAGRAM_SEND_STATE_CHANGED.State);
         }
+        break;
+      case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT:
+      case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER:
+        m_closed = true;
         break;
       default:
         break;
@@ -157,9 +162,9 @@ class Peer : public std::enable_shared_from_this<Peer> {
         std::move(bytes),
         [peer = weak_from_this(),
          chat_generation = channel == QuicChannel::Chat ? m_chatGeneration : 0](
-            WireBytes reply, std::optional<Id> key) {
+            WireBytes reply, SendOptions options) {
           auto self = peer.lock();
-          return self ? self->send(reply, key, chat_generation)
+          return self ? self->send(reply, std::move(options), chat_generation)
                       : SendStatus::Closed;
         },
         channel);
@@ -257,6 +262,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
 
   // 仅在 MsQuic 串行回调或持锁的跨线程发送中请求结束本连接。
   void abortConnection() {
+    if (m_closed.exchange(true)) return;
     m_api->ConnectionShutdown(m_connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE,
                               1);
   }
@@ -269,9 +275,16 @@ class Peer : public std::enable_shared_from_this<Peer> {
     }
   }
 
+  // 数据报最多同时借给 MsQuic 的缓冲区数。
+  std::size_t datagramWindow() const {
+    return std::clamp<std::size_t>(m_limits.m_queueEntries / 4, 1, 16);
+  }
+
   // 在预算内接收回执或可覆盖状态，只合并尚未交给 MsQuic 的同键包。
-  SendStatus send(const WireBytes& bytes, std::optional<Id> key,
+  SendStatus send(const WireBytes& bytes, SendOptions options,
                   Id chat_generation) {
+    const auto key = options.m_key;
+    const bool datagram = key.has_value() || options.m_received;
     std::lock_guard lock(m_mutex);
     const bool chat = chat_generation != 0;
     if (!m_connection || !m_stream ||
@@ -280,96 +293,177 @@ class Peer : public std::enable_shared_from_this<Peer> {
         m_closed) {
       return SendStatus::Closed;
     }
+    // 收件通知沿用数据报的总窗口和预算。优先于下一次普通位姿调度，
+    // 最多占四个待发或在途位置，持续操作也不能独占整个窗口。
+    if (options.m_received) {
+      const auto receipt = [](const Packet& item) { return !item.m_key; };
+      const std::size_t count = std::count_if(m_inFlight.begin(), m_inFlight.end(), receipt)
+                                + std::count_if(m_states.begin(), m_states.end(), receipt);
+      if (chat || count >= std::min<std::size_t>(4, datagramWindow() / 2))
+        return SendStatus::Full;
+    }
     if (bytes.empty() ||
-        bytes.size() > (key ? m_maxDatagram : MAX_REALTIME_FRAME_BYTES)) {
+        bytes.size() > (datagram ? m_maxDatagram : MAX_REALTIME_FRAME_BYTES)) {
       if (chat) {
         closeChat();
-      } else if (!key) {
-        m_closed = true;
+      } else if (!datagram) {
         abortConnection();
       }
       return SendStatus::TooLarge;
     }
 
-    const auto size = bytes.size() + (key ? 0 : STREAM_PREFIX_BYTES);
-    auto& lane = chat ? m_chatReplies : (key ? m_states : m_replies);
-    auto& queue = lane.m_queue;
+    // 新判定或更新的快照已到；只替换未借给 MsQuic 的旧快照。
+    // 队列位置不变，所有事务与动作回执保持顺序。
+    const bool refresh = !datagram && !chat && !options.m_retired.empty();
+    if ((options.m_realtime || refresh) && m_refresh) {
+      m_bytes -= m_refresh->m_bytes.size();
+      m_refresh->m_bytes = std::move(m_retired);
+      m_refresh = nullptr;
+    }
+    WireBytes retired;
+    if (refresh) retired = EncodeStreamFrame(options.m_retired);
+    auto size = bytes.size() + (datagram ? 0 : STREAM_PREFIX_BYTES) +
+                retired.size();
+    auto& lane = chat ? m_chatReplies : m_replies;
+    auto& queue = datagram ? m_states : lane.m_queue;
     auto pending = queue.end();
     if (key) {
-      const auto first =
-          lane.m_sending ? std::next(queue.begin()) : queue.begin();
-      pending = std::find_if(first, queue.end(), [key](const Packet& item) {
+      // 同键替换不改变原有排队位置。已提交给 MsQuic 的节点始终不可修改。
+      pending = std::find_if(queue.begin(), queue.end(), [key](const Packet& item) {
         return item.m_key == key;
       });
     }
     const bool merge = pending != queue.end();
     const auto released = merge ? pending->m_bytes.size() : 0;
-    const auto entries =
-        chat ? m_chatReplies.m_queue.size()
-             : m_states.m_queue.size() + m_replies.m_queue.size();
     auto& charged = chat ? m_chatBytes : m_bytes;
-    if ((!merge && entries >= m_limits.m_queueEntries) ||
-        size > m_limits.m_queueBytes - (charged - released)) {
+    const auto full = [&] {
+      const auto entries = chat ? m_chatReplies.m_queue.size()
+                                : m_states.size() + m_inFlight.size() +
+                                      m_replies.m_queue.size();
+      return (!merge && entries >= m_limits.m_queueEntries) ||
+             size > m_limits.m_queueBytes - (charged - released);
+    };
+    // 可替换状态给现场反馈预留八分之一预算。可靠刷新即使超出
+    // 普通状态额度，也尝试按原位置投递短通知，避免客户端空等。
+    const auto entries =
+        m_states.size() + m_inFlight.size() + m_replies.m_queue.size();
+    const auto spare_bytes = m_limits.m_queueBytes / 8;
+    const auto spare_entries = m_limits.m_queueEntries / 8;
+    const bool reserved =
+        (!merge && entries >= m_limits.m_queueEntries - spare_entries) ||
+        size + spare_bytes > m_limits.m_queueBytes - (charged - released);
+    if (datagram && reserved) return SendStatus::Full;
+    if (options.m_received && entries + 1 >= m_limits.m_queueEntries) {
+      return SendStatus::Full;
+    }
+    const bool compact = refresh && reserved;
+    if (compact) size = retired.size();
+    // 可靠回执必要时回收尚未提交的普通增量，不能回收借出的缓冲区。
+    while (!chat && !datagram && !m_states.empty() && full()) {
+      m_bytes -= m_states.back().m_bytes.size();
+      m_states.pop_back();
+    }
+    if (full()) {
       if (chat) {
         closeChat();
-      } else if (!key) {
-        m_closed = true;
+      } else if (!datagram) {
         abortConnection();
       }
       return SendStatus::Full;
     }
 
-    WireBytes packet = key ? bytes : EncodeStreamFrame(bytes);
+    WireBytes packet = compact    ? std::move(retired)
+                       : datagram ? bytes
+                                  : EncodeStreamFrame(bytes);
     if (merge) {
       pending->m_bytes = std::move(packet);
     } else {
-      queue.push_back({key, std::move(packet), {}});
+      if (options.m_received) {
+        auto pos = std::find_if(queue.begin(), queue.end(),
+                                [](const Packet& p) { return p.m_key.has_value(); });
+        pending = queue.insert(pos, Packet{key, std::move(packet), {}});
+      } else {
+        queue.push_back({key, std::move(packet), {}});
+      }
+      if (refresh && !compact) {
+        m_refresh = &queue.back();
+        m_retired = std::move(retired);
+      }
     }
     charged = charged - released + size;
-    const auto status = pump(lane);
-    return status == SendStatus::Queued && merge ? SendStatus::Merged : status;
+    const auto status =
+        datagram ? pumpDatagrams((merge || options.m_received) ? &*pending : &queue.back()) : pump(lane);
+    return status == SendStatus::Queued && (merge || compact)
+               ? SendStatus::Merged
+               : status;
   }
 
-  // 持锁提交一项异步发送，网络栈借用队首直到相应发送完成回调。
+  // 连接锁内按入队次序提交。窗口仅占用原队列的一部分，不扩大条数或字节预算。
+  // 同一实体的增量共享已安装的基线，接收端按可见代、快照号和位姿步去旧。
+  SendStatus pumpDatagrams(const Packet* submitted = nullptr) {
+    const auto window = datagramWindow();
+    auto outcome = SendStatus::Queued;
+    while (!m_states.empty() && m_inFlight.size() < window) {
+      if (m_closed || !m_connection || !m_stream) return SendStatus::Closed;
+      auto& packet = m_states.front();
+      auto& bytes = packet.m_bytes;
+      packet.m_buffer = {static_cast<std::uint32_t>(bytes.size()), bytes.data()};
+      QUIC_STATUS status = QUIC_STATUS_INVALID_PARAMETER;
+      if (bytes.size() <= m_maxDatagram)
+        status = m_api->DatagramSend(m_connection, &packet.m_buffer, 1,
+                                      QUIC_SEND_FLAG_NONE, &packet);
+      if (QUIC_SUCCEEDED(status)) {
+        // splice 保留 context 与缓冲地址，不再分配内存。
+        m_inFlight.splice(m_inFlight.end(), m_states, m_states.begin());
+        continue;
+      }
+      // 路径变小或传输临时拒绝时仅丢弃未被接管的增量，下次采样重新入队。
+      if (&packet == submitted) {
+        outcome = status == QUIC_STATUS_INVALID_PARAMETER ? SendStatus::TooLarge
+                                                         : SendStatus::Full;
+        submitted = nullptr;
+      }
+      m_bytes -= bytes.size();
+      m_states.pop_front();
+    }
+    return outcome;
+  }
+
+  // SENT 和疑似丢包仍非终态。确认、最终丢弃或取消可乱序到达，只归还对应包。
+  void completeDatagram(void* context, QUIC_DATAGRAM_SEND_STATE state) {
+    std::lock_guard lock(m_mutex);
+    auto packet = std::find_if(m_inFlight.begin(), m_inFlight.end(),
+                               [context](const Packet& p) { return &p == context; });
+    if (packet == m_inFlight.end()) return;
+    m_bytes -= packet->m_bytes.size();
+    m_inFlight.erase(packet);
+    if (state != QUIC_DATAGRAM_SEND_CANCELED && !m_closed && m_stream)
+      pumpDatagrams();
+  }
+
+  // 持锁提交单条可靠流的队首，缓冲区借出至 SEND_COMPLETE。
   SendStatus pump(SendLane& lane) {
-    if (m_closed) {
+    if (m_closed) return SendStatus::Closed;
+    if (lane.m_sending || lane.m_queue.empty()) return SendStatus::Queued;
+    auto& packet = lane.m_queue.front();
+    if (m_refresh == &packet) {
+      // 从现在起传输层拥有完整快照，无法再替换。
+      m_refresh = nullptr;
+      m_bytes -= m_retired.size();
+      m_retired = {};
+    }
+    packet.m_buffer = {static_cast<std::uint32_t>(packet.m_bytes.size()),
+                       packet.m_bytes.data()};
+    const bool chat = &lane == &m_chatReplies;
+    if (QUIC_FAILED(m_api->StreamSend(chat ? m_chatStream : m_stream,
+                                     &packet.m_buffer, 1, QUIC_SEND_FLAG_NONE,
+                                     &packet))) {
+      if (chat) closeChat();
+      else abortConnection();
       return SendStatus::Closed;
     }
-    if (lane.m_sending) {
-      return SendStatus::Queued;
-    }
-    // 路径载荷预算可能在排队期间收紧，过大的普通状态等待下一次采样。
-    auto& queue = lane.m_queue;
-    while (!queue.empty()) {
-      auto& packet = queue.front();
-      packet.m_buffer = {static_cast<std::uint32_t>(packet.m_bytes.size()),
-                         packet.m_bytes.data()};
-      QUIC_STATUS status = QUIC_STATUS_INVALID_PARAMETER;
-      if (!packet.m_key) {
-        status = m_api->StreamSend(
-            &lane == &m_chatReplies ? m_chatStream : m_stream, &packet.m_buffer,
-            1, QUIC_SEND_FLAG_NONE, &packet);
-      } else if (packet.m_bytes.size() <= m_maxDatagram) {
-        status = m_api->DatagramSend(m_connection, &packet.m_buffer, 1,
-                                     QUIC_SEND_FLAG_NONE, &packet);
-      }
-      if (QUIC_SUCCEEDED(status)) {
-        lane.m_sending = true;
-        return SendStatus::Queued;
-      }
-      if (&lane == &m_chatReplies) {
-        closeChat();
-        return SendStatus::Closed;
-      }
-      if (!packet.m_key || status != QUIC_STATUS_INVALID_PARAMETER) {
-        m_closed = true;
-        abortConnection();
-        return SendStatus::Closed;
-      }
-      m_bytes -= packet.m_bytes.size();
-      queue.pop_front();
-    }
-    return SendStatus::TooLarge;
+    lane.m_sending = true;
+    return SendStatus::Queued;
   }
 
   // 回收已完成包的预算，在同一把锁内启动下一项。
@@ -385,7 +479,6 @@ class Peer : public std::enable_shared_from_this<Peer> {
     if (&lane == &m_chatReplies && (cancelled || m_chatClosing)) {
       closeChat();
     } else if (cancelled || !m_stream) {
-      m_closed = true;
       abortConnection();
     } else {
       pump(lane);
@@ -408,13 +501,16 @@ class Peer : public std::enable_shared_from_this<Peer> {
   std::mutex m_mutex;        // 串行化跨线程入队和传输回调。
   HQUIC m_stream = nullptr;  // 发送可靠回执的单向流。
   SendLane m_replies;        // 关键回执经有序可靠流发送。
+  Packet* m_refresh = nullptr;  // 唯一仍可替换的快照，指向可靠流 list 节点。
+  WireBytes m_retired;          // 该快照的短通知，与原包一起计费。
   SendLane m_chatReplies;    // 频道消息的独立在途与队列预算。
   std::size_t m_chatBytes = 0;  // 聊天流已占用字节。
-  SendLane m_states;         // 可替换状态经路径预算允许的数据报发送。
+  std::list<Packet> m_states;    // 等待中的状态，同键最多一份。
+  std::list<Packet> m_inFlight;  // 每项由独立发送上下文持有至终态。
   std::size_t m_bytes = 0;   // 包含在途包的总字节数。
   // 服务器接管连接前可能已发生首次预算通知。此时由 DatagramSend 校验路径上限。
   std::size_t m_maxDatagram = quic::MAX_DATAGRAM_BYTES;
-  bool m_closed = false;  // 本端已决定终止，不再发起新发送。
+  std::atomic_bool m_closed{false};  // 连接关闭回调和发送线程都能停止新投递。
 };
 
 // 管理一个 UDP 监听端点和其全部公网连接。

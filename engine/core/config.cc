@@ -4,6 +4,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
 #include <filesystem>
 #include <limits>
 #include <set>
@@ -80,7 +81,15 @@ SessionConfig ReadSessions(const YAML::Node& node, const std::string& role) {
       config.m_players.push_back(ReadSessionEndpoint(player));
     }
   } else {
-    config.m_listen = ReadSessionEndpoint(node["listen"]);
+    config.m_storageOnly =
+        role == "platform" && node["storage_only"].as<bool>(false);
+    if (!config.m_storageOnly)
+      config.m_listen = ReadSessionEndpoint(node["listen"]);
+    if (role == "game_worker" || config.m_storageOnly ||
+        (role == "platform" && (node["persistence"] || node["settlement"]))) {
+      config.m_persistence = ReadSessionEndpoint(node["persistence"]);
+      config.m_settlement = ReadSessionEndpoint(node["settlement"]);
+    }
     if (role == "control" && node["map_authority"])
       config.m_mapAuthority = ReadSessionEndpoint(node["map_authority"]);
     if (role == "platform" && node["season_authority"]) {
@@ -262,6 +271,48 @@ Config LoadConfig(const std::string& path, const std::string& role) {
     return config;
   }
 
+  if (const auto regions = yaml["regions"]) {
+    RegionConfig map;
+    if (regions["listen"]) {
+      if (yaml["network"] || config.m_sessions || yaml["cluster"] ||
+          yaml["spaces"])
+        throw std::runtime_error("region peer cannot accept public sessions");
+      map.m_listen = ReadSessionEndpoint(regions["listen"]);
+      map.m_mapFile = RequiredText(regions, "map_file");
+      config.m_regions = std::move(map);
+      return config;
+    }
+    if (!config.m_sessions || !regions["peers"].IsSequence() ||
+        !regions["peers"].size() || regions["peers"].size() > 63)
+      throw std::runtime_error("invalid region peers");
+    for (const auto& peer : regions["peers"])
+      map.m_peers.push_back(ReadSessionEndpoint(peer));
+    const auto read = [&](const char* name, std::vector<float>& edges) {
+      if (!regions[name].IsSequence() || regions[name].size() > 255)
+        throw std::runtime_error("invalid region edges");
+      for (const auto& edge : regions[name]) {
+        const auto coordinate = edge.as<float>();
+        if (!std::isfinite(coordinate) ||
+            (!edges.empty() && coordinate <= edges.back()))
+          throw std::runtime_error("region edges must be increasing");
+        edges.push_back(coordinate);
+      }
+    };
+    read("x", map.m_x);
+    read("z", map.m_z);
+    map.m_balance = regions["balance"].as<bool>(false);
+    const auto count = (map.m_x.size() + 1) * (map.m_z.size() + 1);
+    if (count < 2 || count > 256 || !regions["owners"].IsSequence() ||
+        regions["owners"].size() != count)
+      throw std::runtime_error("invalid region layout");
+    for (const auto& owner : regions["owners"]) {
+      auto index = owner.as<unsigned>();
+      if (index > map.m_peers.size())
+        throw std::runtime_error("invalid region owner");
+      map.m_owners.push_back(index);
+    }
+    config.m_regions = std::move(map);
+  }
   if (const auto cluster = yaml["cluster"]) {
     WorkerClusterConfig settings{ReadEndpoint(cluster["rpc"]),
                                  ReadTls(cluster["tls"], true),

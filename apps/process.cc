@@ -7,6 +7,7 @@
 #include <signal.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -22,6 +23,10 @@
 #ifdef POP_BUILD_SESSIONS
 #include "engine/session/economy.h"
 #include "engine/session/endpoints.h"
+#include "engine/session/platform_rpc.h"
+#include "engine/session/region_rpc.h"
+#include "godogs/combat_delivery.h"
+#include "godogs/foot_state.h"
 #include "services/assets/delivery.h"
 #include "services/auth/auth_backend.h"
 #include "services/auth/auth_http.h"
@@ -35,6 +40,7 @@
 #include "engine/net/realtime.h"
 #include "engine/scene/map_config.h"
 #include "services/game_worker.h"
+#include "storage/database_access.h"
 
 namespace pop {
 namespace {
@@ -77,6 +83,8 @@ int RunProcess(Role role, int argc, char** argv) {
   bool logging_ready = false;  // 初始化前的错误直接写 stderr。
   try {
     auto config = LoadConfig(ConfigPath(argc, argv), assembly.m_role);
+    if (role == Role::GameWorker && (config.m_sessions || config.m_regions))
+      DatabaseAccess::Disable();
 
     // 后续启动的线程继承信号屏蔽设置，由主线程统一等待停机信号。
     sigset_t signals;
@@ -90,25 +98,52 @@ int RunProcess(Role role, int argc, char** argv) {
     const auto instance = StartLogging(assembly.m_role, config.m_logEntries);
     logging_ready = true;
 
+    // 业务通道先构造，保证异常退出时也晚于所有后台执行器释放。
+    std::unique_ptr<NetworkListener> persistence;
     SceneEconomyFactory economy;
+#ifndef POP_BUILD_SESSIONS
+    if (config.m_regions)
+      throw std::runtime_error("region simulation requires POP_BUILD_SESSIONS");
+#endif
 #ifdef POP_BUILD_SESSIONS
-    std::unique_ptr<MarketWorker> market;
-    std::unique_ptr<SeasonDelivery> season;
-    if (config.m_sessions && role == Role::GameWorker) {
-      market = StartMarketWorker(instance);
-      season = StartSeasonDelivery(true);
-    } else if (config.m_sessions && role == Role::Platform) {
-      market = StartMarketCoordinator();
-      season = StartSeasonDelivery(false);
-    }
+    std::unique_ptr<MarketWorker> market, player_market;
+    std::unique_ptr<SeasonDelivery> season, player_season;
     std::unique_ptr<AssetDelivery> asset_delivery;
-    if (role == Role::GameWorker && config.m_sessions)
-      asset_delivery = StartAssetDelivery(instance);
+    std::unique_ptr<CombatDelivery> combat;
+    std::unique_ptr<NetworkListener> regions;
+    if (config.m_regions) {
+      regions = StartRegions(config, instance);
+      if (config.m_regions->m_listen)
+        assembly.m_services = {"RegionSimulation"};
+    }
+    bool assets_enabled = false;
+    if (config.m_sessions && role == Role::GameWorker) {
+      persistence = ConnectPlatform(*config.m_sessions);
+      assets_enabled = PlatformAssetsEnabled();
+      if (FootEnabled() && std::getenv("GODOGS_MINING"))
+        combat = std::make_unique<CombatDelivery>(instance);
+      LOG_INFO("event=platform_connected asset_delivery={}", assets_enabled);
+    } else if (config.m_sessions && role == Role::Platform) {
+      if (!config.m_sessions->m_storageOnly) {
+        market = StartMarketCoordinator();
+        season = StartSeasonDelivery(false);
+      }
+      if (config.m_sessions->m_persistence) {
+        asset_delivery = StartAssetDelivery("");
+        player_market = StartMarketWorker("");
+        player_season = StartSeasonDelivery(true);
+        persistence =
+            ListenPersistence(*config.m_sessions, config.m_network.m_limits,
+                              bool(asset_delivery));
+        LOG_INFO(
+            "event=persistence_ready services=character,assets,world,combat");
+      }
+    }
     if (role == Role::GameWorker &&
         std::ranges::any_of(config.m_spaces, [](const SpaceConfig& space) {
           return space.m_scene && space.m_scene->m_economyEnabled;
         })) {
-      if (!config.m_cluster || !asset_delivery)
+      if (!config.m_cluster || !assets_enabled)
         throw std::invalid_argument(
             "durable effects require world ownership and asset delivery");
       economy = CreateSceneEconomyFactory(instance);
@@ -116,7 +151,8 @@ int RunProcess(Role role, int argc, char** argv) {
 #endif
     std::unique_ptr<GameWorker> worker;
     std::unique_ptr<NetworkListener> admin;
-    if (role == Role::GameWorker) {
+    if (role == Role::GameWorker &&
+        !(config.m_regions && config.m_regions->m_listen)) {
       if (config.m_cluster) {
 #ifdef POP_BUILD_CLUSTER
         LOG_INFO("event=worker_warming artifact={}",
@@ -141,6 +177,7 @@ int RunProcess(Role role, int argc, char** argv) {
       const auto& settings = *config.m_sessions;
       switch (role) {
         case Role::Platform:
+          if (settings.m_storageOnly) break;
           if (settings.m_seasonAuthority) {
             session_listeners.push_back(StartSeasonAuthority(
                 *settings.m_seasonAuthority, network.m_limits));
@@ -162,9 +199,8 @@ int RunProcess(Role role, int argc, char** argv) {
         case Role::GameWorker:
           session_listeners.push_back(
               ListenScene(settings, network.m_limits, instance, *worker));
-          session_listeners.push_back(ListenPlayer(settings, network.m_limits,
-                                                   instance, *worker,
-                                                   bool(asset_delivery)));
+          session_listeners.push_back(ListenPlayer(
+              settings, network.m_limits, instance, *worker, assets_enabled));
           break;
       }
     }
@@ -210,6 +246,12 @@ int RunProcess(Role role, int argc, char** argv) {
       worker.reset();
     }
 #ifdef POP_BUILD_SESSIONS
+    economy = {};
+    regions.reset();
+    combat.reset();
+    persistence.reset();
+    player_market.reset();
+    player_season.reset();
     season.reset();
     market.reset();
     asset_delivery.reset();

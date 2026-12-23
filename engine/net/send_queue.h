@@ -31,10 +31,10 @@ class SendQueue {
   void open(std::function<void(bool)> schedule);
 
   // 同键待写状态可合并。可靠帧超预算时通知断线，调用方获知背压。
-  SendStatus push(WireBytes payload, std::optional<std::uint64_t> replace_key,
+  SendStatus push(WireBytes payload, SendOptions options,
                   FullQueueAction on_full = FullQueueAction::Close);
 
-  // 锁定队首并借出独立持有的完整 TCP 帧，空队列或已有在途写时返回空。
+  // 借出队首现有的完整帧。相邻同类帧可一次写出，不额外等待、不改变帧边界。
   std::shared_ptr<const WireBytes> beginWrite();
 
   // I/O 完成后归还队首的预算，返回是否还有帧待写。
@@ -47,14 +47,17 @@ class SendQueue {
   // 一项待写消息；可替换项仅在进入套接字前参与合并。
   struct Item {
     std::optional<std::uint64_t> m_key;       // 会话内替换键，空值表示可靠。
-    std::shared_ptr<const WireBytes> m_wire;  // 含长度前缀的完整数据。
+    std::shared_ptr<WireBytes> m_wire;  // 含长度前缀的完整数据。
+    std::size_t m_receipts;  // 连续的内部执行回执数，其余写项为零。
+    bool m_notification;  // 只标记公网收件计时，不标记正式执行结果。
+    TimePoint m_queued;  // 单调时钟下进入队列的时刻，用于记录拥塞时的等待。
   };
 
   const NetLimits m_limits;  // 每条连接独享的预算。
   std::mutex m_mutex;        // 串行化跨线程入队和 I/O 完成。
   std::deque<Item> m_items;  // 包括在途写的全部帧。
   std::size_t m_bytes = 0;   // 所有帧的线上字节数。
-  bool m_writing = false;    // 队首已交给套接字，禁止原位替换。
+  std::size_t m_writing = 0;  // 这次写出的写项数，写完前均计入条数和字节预算。
 
   // 发给本连接 I/O 线程的唤醒函数，空值表示当前不受理。
   std::function<void(bool)> m_schedule;

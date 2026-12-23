@@ -12,6 +12,14 @@
 #include "engine/scene/space_management.h"
 
 namespace pop {
+namespace {
+
+// 移动边界保持原始单调时钟精度。以相同原点划分战斗毫秒，负偏移向下取整。
+TimePoint SceneMillisecond(TimePoint now, TimePoint boundary) {
+  return boundary + std::chrono::floor<Milliseconds>(now - boundary);
+}
+
+}  // namespace
 
 SpaceChannel::SpaceChannel(SpaceConfig config, Budgets budgets)
     : m_config(config), m_mailbox(budgets) {}
@@ -67,6 +75,31 @@ void SpaceChannel::publish(const Snapshot& snapshot, Id active_epoch,
 
 SceneShard::SceneShard(Dispatch dispatch) : m_dispatch(std::move(dispatch)) {}
 
+SceneShard::~SceneShard() {
+  // 已出队的回执不再由 Mailbox::cancelRemaining 管理。管理请求在进入
+  // 区域阶段之前已答复，只清理等待本步发布的绑定、检查和输入回调。
+  for (auto& [id, space] : m_spaces) {
+    if (!space.m_step) continue;
+    auto& current = *space.m_step;
+    for (auto& item : current.m_skills) {
+      auto& request = std::get<std::shared_ptr<SpaceManagement>>(
+          item.m_message.m_payload);
+      if (request) request->complete({.m_error = "cancelled"});
+    }
+    for (auto& item : current.m_controls) {
+      auto& payload = item.m_message.m_payload;
+      if (auto* bind = std::get_if<BindEntity>(&payload))
+        bind->m_reply.set_value(RequestStatus::Cancelled);
+      if (auto* inspect = std::get_if<Inspect>(&payload))
+        inspect->m_reply.set_value(RequestStatus::Cancelled);
+    }
+    for (const auto& reply : current.m_inputs.m_actionReplies)
+      if (reply) NotifyInput(reply, InputResult::Cancelled, 0);
+    for (const auto& [reply, receipt] : current.m_inputs.m_replies)
+      NotifyInput(reply, InputResult::Cancelled, 0);
+  }
+}
+
 void SceneShard::addSpace(SpaceChannel& channel, TimePoint now,
                           std::unique_ptr<SpaceSimulation> simulation,
                           bool standby) {
@@ -77,6 +110,7 @@ void SceneShard::addSpace(SpaceChannel& channel, TimePoint now,
     throw std::logic_error("duplicate Space on Scene shard");
   }
   auto& space = insertion.first->second;
+  space.m_open = now;
   if (standby) {
     space.m_placement = Placement::Standby;
     space.m_epoch = 0;
@@ -94,11 +128,27 @@ void SceneShard::addSpace(SpaceChannel& channel, TimePoint now,
       }
     }
   }
+  syncInputBindings(space);
   channel.publish(space.m_state, space.m_epoch, {});
 }
 
+void SceneShard::syncInputBindings(Space& space) {
+  const bool active = space.m_placement == Placement::Active;
+  std::vector<EntityBinding> bindings;
+  if (active) {
+    bindings.reserve(space.m_entities.size());
+    for (const auto& [id, entity] : space.m_entities) {
+      if (!space.m_simulation || space.m_simulation->controllable(id))
+        bindings.push_back(entity.m_binding);
+    }
+  }
+  space.m_channel.m_mailbox.setInputBindings(
+      active ? space.m_epoch : 0, space.m_nextTick, bindings);
+}
+
 RequestStatus SceneShard::bindEntity(Space& space, EntityBinding binding,
-                                     std::optional<Position> spawn) {
+                                     std::optional<Position> spawn,
+                                     const FootState& stance) {
   if (space.m_departures.contains(binding.m_entity))
     return RequestStatus::StaleBinding;
   const auto& map = space.m_channel.m_config.m_scene;
@@ -128,7 +178,7 @@ RequestStatus SceneShard::bindEntity(Space& space, EntityBinding binding,
   }
 
   if (spawn) {
-    if (!space.m_simulation || !space.m_simulation->bindAt(binding, *spawn)) {
+    if (!space.m_simulation || !space.m_simulation->bindAt(binding, *spawn, stance)) {
       return RequestStatus::UnknownEntity;
     }
   } else if (space.m_simulation && !space.m_simulation->bind(binding)) {
@@ -197,6 +247,9 @@ SceneShard::TickInputs SceneShard::receiveInputs(Space& space, TimePoint now) {
   TickInputs batch;
   auto& channel = space.m_channel;
   const Tick tick = space.m_state.m_tick;
+  // 同一角色的本步候选连续排列。保留步前序号，区分迟到旧包和本步替换。
+  Id selected = 0;
+  Id prior_seq = 0;
   for (auto& item :
        channel.m_mailbox.take(Lane::Input, now, space.m_nextTick)) {
     auto finish = [&](InputResult result) {
@@ -212,11 +265,12 @@ SceneShard::TickInputs SceneShard::receiveInputs(Space& space, TimePoint now) {
           actor == space.m_entities.end() ||
           actor->second.m_binding != action->m_binding) {
         finish(InputResult::Stale);
-      } else if (!space.m_simulation) {
+      } else if (!space.m_simulation ||
+                 !space.m_simulation->controllable(action->m_binding.m_entity)) {
         finish(item.m_expired ? InputResult::Expired : InputResult::Invalid);
       } else {
         if (item.m_expired) {
-          action->m_validUntil = std::min(action->m_validUntil, now);
+          action->m_validUntil = std::min(action->m_validUntil, space.m_nextTick);
         }
         batch.m_actions.push_back(*action);
         batch.m_actionReplies.push_back(std::move(item.m_message.m_inputReply));
@@ -225,10 +279,11 @@ SceneShard::TickInputs SceneShard::receiveInputs(Space& space, TimePoint now) {
     }
     auto& input = std::get<ControlInput>(item.m_message.m_payload);
     auto it = space.m_entities.find(input.m_binding.m_entity);
+    const bool chosen = selected == input.m_binding.m_entity;
     if (space.m_placement != Placement::Active ||
         input.m_ownerEpoch != space.m_epoch || it == space.m_entities.end() ||
         it->second.m_binding != input.m_binding ||
-        input.m_seq <= it->second.m_inputSeq) {
+        input.m_seq <= (chosen ? prior_seq : it->second.m_inputSeq)) {
       LOG_INFO(
           "event=input_discard space={} tick={} entity={} input_seq={} "
           "reason=invalid_binding_or_sequence",
@@ -239,11 +294,18 @@ SceneShard::TickInputs SceneShard::receiveInputs(Space& space, TimePoint now) {
     }
 
     if (space.m_simulation &&
-        !space.m_simulation->acceptsInput(input.m_state)) {
+        (!space.m_simulation->controllable(input.m_binding.m_entity) ||
+         !space.m_simulation->acceptsControl(input))) {
       finish(InputResult::Invalid);
       continue;
     }
+    if (chosen) {
+      finish(item.m_expired ? InputResult::Expired : InputResult::Superseded);
+      continue;
+    }
     auto& entity = it->second;
+    selected = input.m_binding.m_entity;
+    prior_seq = entity.m_inputSeq;
     entity.m_inputSeq = input.m_seq;
     ++entity.m_version;
     ++space.m_state.m_inputs;
@@ -266,17 +328,19 @@ SceneShard::TickInputs SceneShard::receiveInputs(Space& space, TimePoint now) {
   return batch;
 }
 
+void SceneShard::expireInput(Space& space, Entity& entity, TimePoint now) {
+  if (!entity.m_input || now < entity.m_input->m_validUntil) return;
+  entity.m_input.reset();
+  if (space.m_simulation)
+    space.m_simulation->stopInput(entity.m_binding, entity.m_inputSeq);
+  ++entity.m_version;
+}
+
 void SceneShard::advanceEntities(Space& space, TimePoint now) {
   const auto& config = space.m_channel.m_config;
   for (auto& [id, entity] : space.m_entities) {
     entity.m_pending.reset();  // 上一步的回投窗口到此关闭。
-    if (entity.m_input && now >= entity.m_input->m_validUntil) {
-      entity.m_input.reset();
-      if (space.m_simulation) {
-        space.m_simulation->stopInput(entity.m_binding, entity.m_inputSeq);
-      }
-      ++entity.m_version;
-    }
+    expireInput(space, entity, now);
 
     if (!space.m_simulation) {
       continue;
@@ -317,14 +381,22 @@ void SceneShard::advanceEntities(Space& space, TimePoint now) {
   }
 }
 
-void SceneShard::step(Space& space, TimePoint now) {
-  const auto start = Clock::now();  // 本步实际开始时间，用于统计执行耗时。
+void SceneShard::beginStep(Space& space, TimePoint now) {
+  auto& current = space.m_step.emplace();
+  current.m_now = now;
+  current.m_start = Clock::now();
   auto& channel = space.m_channel;
-  const auto& config = channel.m_config;
   auto& state = space.m_state;
 
-  auto controls = channel.m_mailbox.take(Lane::Control, now, space.m_nextTick);
-  std::vector<std::pair<BindEntity*, RequestStatus>> bind_replies;
+  auto& controls = current.m_controls;
+  controls = channel.m_mailbox.take(Lane::Control, now, space.m_nextTick);
+  if (space.m_simulation)
+    space.m_simulation->setSceneTime(space.m_nextTick, state.m_tick);
+  // 补算时只推进早先的移动和在途动作，不把新意图插进过去的移动步。
+  if (SceneMillisecond(now, space.m_nextTick) == space.m_nextTick)
+    current.m_skills = channel.m_mailbox.take(Lane::Skill, now, now);
+  auto pending = channel.m_mailbox.take(Lane::Mining, now, space.m_nextTick);
+  for (auto& item : pending) controls.push_back(std::move(item));
   for (auto& item : controls) {
     if (auto* bind = std::get_if<BindEntity>(&item.m_message.m_payload)) {
       RequestStatus status = RequestStatus::Expired;
@@ -336,19 +408,21 @@ void SceneShard::step(Space& space, TimePoint now) {
         status = space.m_placement == Placement::Active &&
                          space.m_epoch == epoch &&
                          !(space.m_managed && lagged && new_admission)
-                     ? bindEntity(space, bind->m_binding, bind->m_spawn)
+                     ? bindEntity(space, bind->m_binding, bind->m_spawn,
+                                  bind->m_stance)
                      : RequestStatus::Unavailable;
       }
-      bind_replies.emplace_back(bind, status);
+      current.m_bindReplies.emplace_back(bind, status);
     }
   }
 
+  if (!current.m_bindReplies.empty()) syncInputBindings(space);
   receiveResults(space, now);
   for (auto& item : controls) {
     if (auto* request = std::get_if<std::shared_ptr<SpaceManagement>>(
             &item.m_message.m_payload)) {
       if (item.m_expired) {
-        (*request)->m_reply.set_value({.m_error = "expired"});
+        (*request)->complete({.m_error = "expired"});
       } else {
         manage(space, **request, now);
       }
@@ -357,16 +431,47 @@ void SceneShard::step(Space& space, TimePoint now) {
   const bool active = space.m_placement == Placement::Active;
   if (active) {
     ++state.m_tick;
+    if (space.m_simulation)
+      space.m_simulation->setSceneTime(space.m_nextTick, state.m_tick);
   }
-  auto inputs = receiveInputs(space, now);
-  if (active) {
-    advanceEntities(space, now);
+  current.m_inputs = receiveInputs(space, now);
+  if (!active || !space.m_simulation ||
+      !space.m_simulation->beginRegions(space.m_epoch, state.m_tick,
+                                        space.m_nextTick))
+    return;
+
+  current.m_phase = StepPhase::Movement;
+  for (auto& [id, entity] : space.m_entities) {
+    expireInput(space, entity, now);
+    space.m_simulation->regionInput(
+        entity.m_binding, entity.m_input ? &*entity.m_input : nullptr);
+  }
+  space.m_simulation->dispatchRegions();
+}
+
+bool SceneShard::step(Space& space, TimePoint now) {
+  if (!space.m_step) beginStep(space, now);
+  auto& current = *space.m_step;
+  // 等待区域会使已到期的动作继续迟到时，按原输入在本地补齐缺失结果。
+  const auto urgent = [&] {
+    return !current.m_skills.empty() || space.m_channel.m_mailbox.hasSkill() ||
+           space.m_simulation->nextCombatTime() <= now;
+  };
+  if (current.m_phase == StepPhase::Movement &&
+      !space.m_simulation->collectRegions(urgent()))
+    return false;
+
+  if (space.m_placement == Placement::Active &&
+      current.m_phase != StepPhase::Vehicle) {
+    auto& inputs = current.m_inputs;
+    auto& state = space.m_state;
+    advanceEntities(space, current.m_now);
     if (space.m_simulation) {
       space.m_simulation->allowEconomicDecisions(
           !space.m_managed ||
           state.m_tick - space.m_savedTick <= MAX_CHECKPOINT_LAG);
-      auto receipts =
-          space.m_simulation->finishStep(state.m_tick, now, inputs.m_actions);
+      auto receipts = space.m_simulation->finishStep(
+          state.m_tick, space.m_nextTick, inputs.m_actions);
       if (receipts.size() != inputs.m_actions.size()) {
         throw std::logic_error("combat reply count differs from request count");
       }
@@ -376,9 +481,54 @@ void SceneShard::step(Space& space, TimePoint now) {
                                         receipts[i]);
         }
       }
+      inputs.m_actionReplies.clear();
     }
+    if (current.m_phase == StepPhase::Movement)
+      current.m_phase = StepPhase::Vehicle;
   }
 
+  if (current.m_phase == StepPhase::Vehicle) {
+    if (!space.m_simulation->collectRegions(urgent())) return false;
+    space.m_simulation->publishRegions(space.m_state.m_tick, space.m_nextTick);
+  }
+
+  resolveCombat(space, space.m_nextTick, current.m_skills, true);
+
+  // 将控制消息和回执一起移出，发布期间即使抛出异常也不会再次取消回执。
+  auto done = std::move(current);
+  space.m_step.reset();
+  publishStep(space, done);
+  return true;
+}
+
+void SceneShard::resolveCombat(Space& space, TimePoint instant,
+                               std::vector<Delivery>& skills, bool movement) {
+  space.m_open = instant + Milliseconds(1);
+  const auto tick = space.m_state.m_tick;
+  const bool active = space.m_placement == Placement::Active;
+  if (active && space.m_simulation)
+    space.m_simulation->setSceneTime(instant, tick);
+  for (auto& item : skills) {
+    auto request = std::move(std::get<std::shared_ptr<SpaceManagement>>(
+        item.m_message.m_payload));
+    if (item.m_expired)
+      request->complete({.m_error = "expired"});
+    else
+      manage(space, *request, instant);
+  }
+  if (!active || !space.m_simulation) return;
+  space.m_simulation->advanceCombat(instant, tick, movement);
+  if (!movement)
+    space.m_channel.publish(space.m_state, space.m_epoch,
+                            space.m_simulation->observationFrame());
+}
+
+void SceneShard::publishStep(Space& space, PendingStep& current) {
+  const auto now = current.m_now;
+  auto& channel = space.m_channel;
+  const auto& config = channel.m_config;
+  auto& state = space.m_state;
+  const bool active = space.m_placement == Placement::Active;
   state.m_phases = active && space.m_simulation
                        ? space.m_simulation->phaseMetrics()
                        : PhaseMetrics{};
@@ -387,7 +537,7 @@ void SceneShard::step(Space& space, TimePoint now) {
       state, active ? space.m_epoch : 0,
       space.m_simulation ? space.m_simulation->observationFrame() : nullptr);
   // 同批后续重绑或冻结可能使早先采纳的绑定失效。只对发布点的有效绑定确认。
-  for (auto [bind, status] : bind_replies) {
+  for (auto [bind, status] : current.m_bindReplies) {
     if (status == RequestStatus::Completed) {
       if (!active ||
           bind->m_ownerEpoch.value_or(INITIAL_SPACE_OWNER_EPOCH) !=
@@ -400,11 +550,11 @@ void SceneShard::step(Space& space, TimePoint now) {
     }
     bind->m_reply.set_value(status);
   }
-  for (const auto& [reply, receipt] : inputs.m_replies) {
+  for (const auto& [reply, receipt] : current.m_inputs.m_replies) {
     NotifyInput(reply, receipt.m_result, receipt.m_tick);
   }
 
-  for (auto& item : controls) {
+  for (auto& item : current.m_controls) {
     if (auto* request = std::get_if<Inspect>(&item.m_message.m_payload)) {
       request->m_reply.set_value(item.m_expired ? RequestStatus::Expired
                                                 : RequestStatus::Completed);
@@ -419,7 +569,7 @@ void SceneShard::step(Space& space, TimePoint now) {
     auto lag = std::chrono::duration_cast<Milliseconds>(std::max(
         now - (space.m_nextTick - TICK_STEP), Clock::duration::zero()));
     auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-        Clock::now() - start);
+        Clock::now() - current.m_start);
     LOG_INFO(
         "event=tick shard={} space={} tick={} entities={} inputs={} "
         "dispatched={} commits={} dropped_results={} tick_lag_ms={} tick_us={} "
@@ -441,7 +591,8 @@ void SceneShard::step(Space& space, TimePoint now) {
         phase.m_projectileMicros, phase.m_ruleMicros, phase.m_observerMicros);
 
     for (Lane lane :
-         {Lane::Control, Lane::Input, Lane::Result, Lane::Background}) {
+         {Lane::Control, Lane::Input, Lane::Result, Lane::Background,
+          Lane::Skill, Lane::Mining}) {
       const auto stats = channel.m_mailbox.stats(lane, now);
       LOG_INFO(
           "event=queue space={} lane={} entries={} bytes={} oldest_ms={} "
@@ -460,10 +611,33 @@ void SceneShard::step(Space& space, TimePoint now) {
 
 TimePoint SceneShard::advance(TimePoint now) {
   auto deadline = TimePoint::max();  // 各 Space 下一截止点中的最早时刻。
-  for (auto& [id, space] : m_spaces) {
-    int steps = 0;  // 本场在当前调度轮已推进的步数。
-    while (steps < MAX_CATCH_UP && now >= space.m_nextTick) {
-      step(space, now);
+  const auto advance_space = [&](Space& space) {
+    const auto instant = SceneMillisecond(now, space.m_nextTick);
+    const auto combat_due = [&] {
+      if (!space.m_simulation || space.m_placement != Placement::Active)
+        return TimePoint::max();
+      return std::max(space.m_open, space.m_simulation->nextCombatTime());
+    };
+    // 已经送往区域计算的步不能被战斗越过。补算按时间处理两个移动步
+    // 范围内的事件；同一毫秒只封闭一次，不等待仍在路上的命令。
+    int steps = 0;
+    auto& mailbox = space.m_channel.m_mailbox;
+    while (steps < MAX_CATCH_UP) {
+      const auto next = combat_due();
+      if (!space.m_step && next < space.m_nextTick && next <= instant) {
+        std::vector<Delivery> skills;
+        if (next == instant) skills = mailbox.take(Lane::Skill, now, now);
+        resolveCombat(space, next, skills, false);
+        continue;
+      }
+      if (!space.m_step && space.m_nextTick > now) break;
+      if (space.m_step && now < space.m_step->m_poll &&
+          next > now && !mailbox.hasSkill())
+        break;
+      if (!step(space, now)) {
+        space.m_step->m_poll = now + std::chrono::microseconds(500);
+        break;
+      }
       ++steps;
     }
 
@@ -475,10 +649,53 @@ TimePoint SceneShard::advance(TimePoint now) {
       LOG_INFO(
           "event=catch_up shard={} space={} tick={} steps={} "
           "remaining_ticks={}",
-          space.m_channel.m_config.m_shard, id, space.m_state.m_tick, steps,
-          remaining);
+          space.m_channel.m_config.m_shard, space.m_channel.m_config.m_id,
+          space.m_state.m_tick, steps, remaining);
     }
-    deadline = std::min(deadline, space.m_nextTick);
+    if (space.m_step) {
+      // 正在合并中的步只按区域轮询时刻唤醒。已经到期的事件不能触发空转。
+      auto poll = space.m_step->m_poll;
+      const auto next = combat_due();
+      if (next > now) poll = std::min(poll, next);
+      deadline = std::min(deadline, poll);
+      return;
+    }
+    const auto next = std::min(space.m_nextTick, combat_due());
+    if (next > now && instant >= space.m_open && mailbox.hasSkill()) {
+      auto skills = mailbox.take(Lane::Skill, now, now);
+      if (!skills.empty()) resolveCombat(space, instant, skills, false);
+    }
+    auto wake = std::min(space.m_nextTick, combat_due());
+    if (space.m_open > instant && mailbox.hasSkill())
+      wake = std::min(wake, space.m_open);
+    deadline = std::min(deadline, wake);
+  };
+  // 同步到期的两场若永远按编号调度，后者的交接会总遇到前者正在计算。
+  // 每轮只确定一次顺序，正在处理的命令改变的是下一轮的优先场。
+  const auto first =
+      m_transferFirst ? m_spaces.find(*m_transferFirst) : m_spaces.end();
+  if (first != m_spaces.end()) advance_space(first->second);
+  for (auto it = m_spaces.begin(); it != m_spaces.end(); ++it)
+    if (it != first) advance_space(it->second);
+
+  // 先遍历本分片所有已到安全点的场景，再收业务取证。区域轮询到期
+  // 不阻塞另一场的技能，也不能借技能优先权把同场查询一并提前。
+  for (auto& [id, space] : m_spaces) {
+    if (space.m_step) continue;
+    if (Clock::now() >= deadline) break;
+    auto& mailbox = space.m_channel.m_mailbox;
+    for (auto& item : mailbox.take(Lane::Mining, now, now)) {
+      auto& request = *std::get<std::shared_ptr<SpaceManagement>>(
+          item.m_message.m_payload);
+      if (item.m_expired) {
+        request.complete({.m_error = "expired"});
+      } else {
+        const auto instant = SceneMillisecond(now, space.m_nextTick);
+        if (space.m_simulation)
+          space.m_simulation->setSceneTime(instant, space.m_state.m_tick);
+        manage(space, request, now);
+      }
+    }
   }
   return deadline;
 }

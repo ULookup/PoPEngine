@@ -21,7 +21,7 @@ class AssetConnectionPool final : public odb::mysql::connection_pool_factory {
  public:
   // 单域最多八条物理连接，数据库执行线程之外没有调用者等待此池。
   explicit AssetConnectionPool(AssetDomain domain)
-      : connection_pool_factory(8), m_domain(domain) {}
+      : connection_pool_factory(domain == AssetDomain::PlayerView ? 4 : 8), m_domain(domain) {}
 
  private:
   // 首次借用在业务线程创建连接，失效连接由 ODB 丢弃并重新建立。
@@ -44,8 +44,26 @@ std::string AssetScalar(AssetDomain domain, std::string_view sql,
   static odb::mysql::database world(
       "", "", "", "", 0, nullptr, "utf8mb4", 0,
       std::make_unique<AssetConnectionPool>(AssetDomain::World));
-  auto connection =
-      (domain == AssetDomain::Player ? player : world).connection();
+  // 高频视图和路由读各自借用主库连接，绝不借用提交财物和伤害的槽位。
+  static odb::mysql::database views(
+      "", "", "", "", 0, nullptr, "utf8mb4", 0,
+      std::make_unique<AssetConnectionPool>(AssetDomain::PlayerView));
+  static odb::mysql::database directory(
+      "", "", "", "", 0, nullptr, "utf8mb4", 0,
+      std::make_unique<AssetConnectionPool>(AssetDomain::Directory));
+  static odb::mysql::database combat(
+      "", "", "", "", 0, nullptr, "utf8mb4", 0,
+      std::make_unique<AssetConnectionPool>(AssetDomain::Combat));
+  static odb::mysql::database inbox(
+      "", "", "", "", 0, nullptr, "utf8mb4", 0,
+      std::make_unique<AssetConnectionPool>(AssetDomain::CombatInbox));
+  auto& pool = domain == AssetDomain::CombatInbox  ? inbox
+               : domain == AssetDomain::Combat     ? combat
+               : domain == AssetDomain::PlayerView ? views
+               : domain == AssetDomain::Directory  ? directory
+               : domain == AssetDomain::World      ? world
+                                                   : player;
+  auto connection = pool.connection();
   try {
     return ExecuteWorldScalar(*connection->handle(), sql, params);
   } catch (...) {

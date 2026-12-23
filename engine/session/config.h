@@ -16,6 +16,10 @@ struct SessionEndpoint {
 
 // 当前进程实际启用的阶段六服务；角色无关的端点保持空置。
 struct SessionConfig {
+  bool m_storageOnly = false;  // 额外角色库实例不重复启动公共域协调器与登录。
+  std::optional<SessionEndpoint>
+      m_persistence;                            // Worker 与 Platform 角色业务。
+  std::optional<SessionEndpoint> m_settlement;  // 独立战斗记录与恢复通道。
   std::optional<SessionEndpoint> m_mapAuthority;  // Control 接受游戏换图授权。
   std::optional<SessionEndpoint> m_listen;        // Auth、Player 或 Control。
   std::optional<SessionEndpoint>

@@ -1,0 +1,98 @@
+// GameWorker 只发送已裁定的日志、恢复游标或原单查询。Platform 持有数据库凭据。
+syntax = "proto3";
+package pop.session;
+
+import "combat_batch.proto";
+import "realtime.proto";
+
+// 仅供部署内的战斗交付与恢复线程调用，不暴露通用查询或数据库语句。
+service CombatStore {
+  // 接收并可靠记录原始裁定，后台完成资产事务，重发返回对应的阶段。
+  rpc Accept(CombatCommit) returns (CombatAcceptance);
+  // 只查受理状态，不重新入队。
+  rpc Status(CombatCommit) returns (CombatAcceptance);
+  // 查询相关角色或场景的未执行记录，冻结和离场按提交进度等待。
+  rpc Pending(CombatScopeQuery) returns (CombatPending);
+  // 在 History 之后分页补齐已受理记录，避免重启后重做在途的受击。
+  rpc Recorded(CombatCursor) returns (CombatPage);
+  // 仅向当前承载者或已登记的接管者返回本场景恢复数据。
+  rpc RecoverScene(CombatSceneQuery) returns (CombatSceneState);
+  // 交付器启动时，以固定页长恢复原单索引。
+  rpc History(CombatCursor) returns (CombatPage);
+  // 仅查询既有订单，绝不重新执行技能。
+  rpc Lookup(CombatLookup) returns (pop.wire.MiningReply);
+}
+
+// 复用本地日志行，避免重建战斗事实时改变原有提交内容。
+message CombatCommit {
+  string instance = 1;                // 写入本地日志的 Worker。
+  pop.journal.Decision decision = 2;  // 一个触点的完整裁定。
+}
+
+// 首次传零，其后沿用上一页的主键上界。
+message CombatCursor {
+  uint64 after_seq = 1;  // 只读取此序号之后的记录。
+}
+
+// 同一角色的各类业务共用请求号空间。
+message CombatKey {
+  uint64 character = 1;   // 原单所属角色。
+  uint64 request_id = 2;  // 原单号。
+  uint64 root_id = 3;     // 关联起手号。只防止重复起手，不代替首段原单。
+}
+
+// Platform 控制范围，Worker 不指定每页的数据库读取量。
+message CombatPage {
+  uint64 next_seq = 1;          // 本次读取的最大序号。
+  repeated CombatKey keys = 2;  // 用于重建查重索引的原单键。
+  bool more = 3;                // 本页已满，仍需再查询一次。
+  uint64 through_seq = 4;       // 整组受理上界，与成员分页游标分开。
+}
+
+// 由 Worker 从受信绑定和原始指令构造，Platform 复核原单内容。
+message CombatLookup {
+  uint64 character = 1;               // 查询角色。
+  pop.wire.MiningRequest intent = 2;  // 待核对的完整请求。
+}
+
+// UNKNOWN 和 FENCED 均不是成功。只有 COMMITTED 表示资产事务已经完成。
+message CombatAcceptance {
+  enum Outcome {
+    UNKNOWN = 0;    // 未受理或结果未知。
+    RECORDED = 1;   // Platform 持久记录并接管重试。
+    COMMITTED = 2;  // 已在资产事务中确认。
+    FENCED = 3;     // 首次受理时已失去场景写权。
+    ACTOR_FENCED = 4;  // 已确认角色转属或原会话代次被替换。
+  }
+  uint64 request_id = 1;  // 原始请求编号。
+  Outcome outcome = 2;    // 持久化阶段。
+  uint64 seq = 3;         // 受理序号，历史旧单无受理序号。
+}
+
+// 保留业务请求截取时的上界，不让后续攻击延长此次等待。
+message CombatScopeQuery {
+  uint64 space = 1;        // 未指定角色时按场景过滤，零为全部。
+  uint64 character = 2;    // 指定角色时包含该角色跨场景的所有冲突。
+  uint64 through_seq = 3;  // 受理序号上界，零为全部。
+  bool critical_only = 4;  // 复活只需要生命和物品关键记录。
+}
+
+// 只返回是否有前置依赖，业务层不接收其他角色的事件。
+message CombatPending {
+  bool pending = 1;  // 仍有相关记录尚未完成。
+}
+
+// 目标 Worker 申请恢复时提供新代次，Platform 根据正式归属或接管记录核实。
+message CombatSceneQuery {
+  string instance = 1;  // 恢复方进程身份。
+  uint64 space = 2;     // 所属场景。
+  uint64 epoch = 3;     // 目标承载代次。
+}
+
+// 此数据只进入场景恢复流程，不能直接下发给游戏客户端。
+message CombatSceneState {
+  string facts = 1;  // 该场景的完整内部恢复 JSON，等待中保持为空。
+  uint64 space = 2;  // 请求的场景。
+  uint64 epoch = 3;  // 已验证的目标代次。
+  bool pending = 4;  // 该场景仍有影响恢复的在途事实。
+}

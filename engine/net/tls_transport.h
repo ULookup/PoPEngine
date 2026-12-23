@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -31,9 +32,11 @@ class TlsClient {
       std::optional<std::uint64_t> replace_key = std::nullopt) = 0;
 };
 
-// 异步解析、建连并验证服务端证书；提供本机证书和私钥时启用双向认证。
+// 异步解析、建连并验证服务端证书。已握手的连接被撤回后、开始重连前，
+// 原 I/O 线程调用 disconnected。尚未完成握手的尝试不会触发通知。
 std::unique_ptr<TlsClient> StartTlsClient(Endpoint endpoint, TlsFiles files,
                                           NetLimits limits,
-                                          ReceiveFrame receive);
+                                          ReceiveFrame receive,
+                                          std::function<void()> disconnected = {});
 
 }  // namespace pop

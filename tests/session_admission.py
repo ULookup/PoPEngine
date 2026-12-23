@@ -26,6 +26,7 @@ from replication_integration import Receiver
 from session_dependencies import session_dependencies
 from session_ticket_check import check_restored_ticket
 from stream_client import check_stream
+from worker_node import runtime_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "fixture\0suffix"
@@ -41,15 +42,33 @@ class Client:
         self.transport = transport
         self.quic = quic
         self.receiver = Receiver()
+        self.receipt_id = 0
+        self.pending_receipts = {}
+
+    def receipt(self, kind):
+        if kind not in {"PLAYER_INPUT", "PLAYER_ACTION", "MINING_COMMAND", "PUBLIC_COMMAND", "PURCHASE", "ITEM_USE"}:
+            return 0
+        self.receipt_id += 1
+        self.pending_receipts[self.receipt_id] = kind
+        return self.receipt_id
 
     def send(self, message, kind, fields, channel=b"S"):
-        frame = self.protocol.envelope(message, kind, fields)
+        frame = self.protocol.envelope(message, kind, fields, self.receipt(kind))
         if self.quic:
             self.transport.send(channel, frame)
         else:
             self.transport.sendall(framed(frame))
 
     def packet(self):
+        while True:
+            channel, kind, data = self._packet()
+            if kind != "COMMAND_RECEIVED":
+                return channel, kind, data
+            receipt = self.protocol.decode("CommandReceived", data)
+            sent = self.pending_receipts.pop(int(receipt["receipt_id"]), None)
+            require(sent == receipt["command_type"], "网关收件编号或类型不匹配")
+
+    def _packet(self):
         """返回一条完整帧的通道、类型及原始载荷，持续推流允许异步交错。"""
         channel = b"S"
         if self.quic:
@@ -141,16 +160,35 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
 
     auth, platform_http, control, player = (endpoint() for _ in range(4))
     scene, attach, admin, scene_player = (endpoint() for _ in range(4))
+    # 市场场次的两台 Player 对应不同角色库。每个桶均有独立的业务与战斗端口。
+    stores = [(endpoint(), endpoint()) for _ in range(2 if domain == "Market" else 1)]
+
+    def store_channels(shard, role, peer):
+        persistence, settlement = stores[shard]
+        return dict(persistence=rpc(persistence, role, peer),
+                    settlement=rpc(settlement, role, peer))
+
+    def platform_config(name, http, sessions):
+        return config(name, dict(role="platform", log_entries=128,
+            network=dict(http=http, limits=dict(max_connections=1, queue_entries=8,
+                queue_bytes=32768, timeout_ms=4000)), sessions=sessions))
+
     protocol = Protocol(compiler)
     with ExitStack() as stack:
-        platform_sessions = dict(listen=rpc(auth, "platform", "gateway"))
+        platform_sessions = dict(listen=rpc(auth, "platform", "gateway"),
+                                 **store_channels(0, "platform", "worker"))
         if domain == "Season":
             season_admin = endpoint()
             platform_sessions["season_authority"] = rpc(season_admin, "platform", "season-game")
-        platform_config = config("platform", dict(role="platform", log_entries=128,
-            network=dict(http=platform_http, limits=dict(max_connections=1, queue_entries=8,
-                queue_bytes=32768, timeout_ms=4000)), sessions=platform_sessions))
-        stack.enter_context(running_role(build / "platform", platform_config))
+        primary = platform_config("platform", platform_http, platform_sessions)
+        stack.enter_context(running_role(build / "platform", primary))
+        if domain == "Market":
+            # 仅首桶承载登录和全服市场协调。奇数桶独立处理其角色事务和投递。
+            secondary = platform_config("platform-1", endpoint(), dict(
+                storage_only=True, **store_channels(1, "platform", "worker")))
+            with patch.dict(os.environ, POP_ASSET_PLAYER_SHARD="1",
+                            POP_PLAYER_MYSQL_DATABASE="market_player_1"):
+                stack.enter_context(running_role(build / "platform", secondary))
         https = endpoint()["port"]
         template = (ROOT / "tests/fixtures/network/platform.conf.in").read_text()
         template = template.replace("    server {", f"    limit_req_zone $binary_remote_addr zone=pop_auth:1m rate=10r/s;\n    upstream pop_platform {{server 127.0.0.1:{platform_http['port']};}}\n    server {{")
@@ -175,8 +213,9 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
             finally:
                 conn.close()
 
-        def worker_sessions(address, attach_address):
+        def worker_sessions(address, attach_address, shard=0):
             return dict(listen=rpc(address, "worker", "gateway"),
+                        **store_channels(shard, "worker", "platform"),
                         attach_listen=rpc(attach_address, "worker", "worker"),
                         control=rpc(control, "worker", "coordinator"),
                         attach_tls=tls_files(root, "worker", "worker"))
@@ -216,15 +255,16 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
             successor, next_instance = scene_node("successor", *(endpoint() for _ in range(4)))
         shard = worker_config([])
         shard.update(network=dict(scene=endpoint(), tls=tls_files(root, "worker", "gateway")),
-                     sessions=worker_sessions(player, endpoint()))
+                     sessions=worker_sessions(player, endpoint(), 1 if domain == "Market" else 0))
         if domain == "Recovery":
             home_admin = endpoint()
             shard["cluster"] = dict(rpc=home_admin, tls=tls_files(root, "worker", "coordinator"), artifact="phase6")
         player_config = config("player", shard)
         if domain == "Market":
-            # 首个 GameWorker 同时承载场景和偶数角色，另一个实际 Player 独占奇数角色库。
+            # 首个 Worker 同时承载场景和偶数角色。奇数角色由独立 Player 协调。
             players = [scene_player, player]
-            with patch.dict(os.environ, POP_ASSET_PLAYER_SHARD="1", POP_PLAYER_MYSQL_DATABASE="market_player_1"):
+            with patch.dict(os.environ, dict(runtime_environment(), POP_ASSET_PLAYER_SHARD="1"),
+                            clear=True):
                 stack.enter_context(running_role(build / "game_worker", player_config))
         else:
             players = [player]
@@ -235,7 +275,9 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
                                "--endpoint", f"127.0.0.1:{home_admin['port']}", "--player-endpoint", f"127.0.0.1:{player['port']}")
                 node.line("event=worker_registered")
             else:
-                home.enter_context(running_role(build / "game_worker", player_config))
+                # 独立 Player 未经过节点代理，复用相同的运行时环境过滤。
+                with patch.dict(os.environ, runtime_environment(), clear=True):
+                    home.enter_context(running_role(build / "game_worker", player_config))
         ctl = [sys.executable, "-B", ROOT/"tools/space_manager.py", "--socket", root/"control.sock"]
         control_sessions = dict(listen=rpc(control, "coordinator", "worker"))
         if domain == "Recovery":

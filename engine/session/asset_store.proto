@@ -1,0 +1,30 @@
+// 角色分片的持久业务入口。只允许 Worker 在独立双向 TLS 端口调用。
+syntax = "proto3";
+package pop.session;
+import "session_rpc.proto";
+import "realtime.proto";
+
+service AssetStore {
+  // 握手只公布本端已启用的投递能力，不返回连接信息。
+  rpc Describe(StoreHello) returns (StoreFeatures);
+  // 持久归属只返回逻辑承载，由原目录解析路由。
+  rpc Owner(OwnerRequest) returns (OwnerResult);
+  // 同一请求号查询或提交一次购买、道具使用。
+  rpc Execute(AssetOperation) returns (pop.wire.AssetReceipt);
+}
+message StoreHello {}
+message StoreFeatures {
+  bool assets_enabled = 1; // 已启用可靠资产投递。
+}
+message OwnerRequest {
+  uint64 character = 1; // 可信角色号。
+  string worker = 2;    // 当前承载身份。
+}
+message OwnerResult {
+  string instance = 1; // 空表示沿用原路由。
+  bool draining = 2;   // 正在排空，拒绝新的角色归属。
+}
+message AssetOperation {
+  string worker = 1;       // 角色所在实例，用于写权校验。
+  PlayerAsset input = 2;   // 请求、会话与操作参数。
+}

@@ -68,6 +68,9 @@ class SceneShard {
   // 保存计算任务的派发入口，初始时尚未承载 Space。
   explicit SceneShard(Dispatch dispatch);
 
+  // 停服时取消已从邮箱取出、但仍在等待区域结果的回执。
+  ~SceneShard();
+
   // 接管 channel 对应的 Space；首步在 now 加一个固定步长后到期。
   void addSpace(SpaceChannel& channel, TimePoint now,
                 std::unique_ptr<SpaceSimulation> simulation = {},
@@ -99,6 +102,33 @@ class SceneShard {
     Frozen     // 冻结证据已形成；原代次仅在持久取消后恢复。
   };
 
+  // 本步已验证的动作和回调，所有回执在对应快照发布后通知。
+  struct TickInputs {
+    std::vector<CombatAction> m_actions;      // 待按规则优先级执行的动作。
+    std::vector<InputReply> m_actionReplies;  // 与动作逐项对应，允许为空回调。
+    std::vector<std::pair<InputReply, CombatReceipt>> m_replies;  // 已知终态。
+  };
+
+  // 分片只在两个阶段之间让出执行权，同一步的实体和战斗逻辑各执行一次。
+  enum class StepPhase {
+    Local,     // 本步不使用区域模拟。
+    Movement,  // 等待第一阶段，尚未推进实体。
+    Vehicle    // 已执行 finishStep，等待第二阶段。
+  };
+
+  // 尚未发布的一步。控制消息不再扩容后才记录绑定指针，随本步共同释放。
+  struct PendingStep {
+    TimePoint m_now{};    // 本步首次取件时间，恢复时仍按此时刻判定输入。
+    TimePoint m_start{};  // 计入总耗时的实际开始时间。
+    TimePoint m_poll{};   // 单调时钟上下一次收集结果的时间。
+    StepPhase m_phase = StepPhase::Local;  // 本次恢复的执行位置。
+    std::vector<Delivery> m_controls;      // 控制消息及其承诺的所有权。
+    std::vector<Delivery> m_skills;        // 合并全部区域后才可受理的同刻意图。
+    std::vector<std::pair<BindEntity*, RequestStatus>>
+        m_bindReplies;    // 待发布点复核的绑定，指向上方控制消息。
+    TickInputs m_inputs;  // 已采样动作及尚未通知的回执。
+  };
+
   // 分片独占的一场模拟，场内实体共享时钟，各自拥有输入和任务状态。
   struct Space {
     SpaceChannel& m_channel;                        // 消息入口和快照发布位置。
@@ -118,10 +148,22 @@ class SceneShard {
     std::shared_ptr<const checkpoint::SpaceImage>
         m_frozenImage{};                // 冻结证据。
     Id m_droppedResults = 0;            // 本场丢弃的回投总数。
+    std::optional<PendingStep> m_step{};  // 本场唯一尚未发布的模拟步。
+    TimePoint m_open{};  // 尚未封闭的最早逻辑毫秒，晚到命令不能插入过去。
   };
 
-  // 安装到期的控制绑定，接收结果和输入，推进模块并发布此步统计。
-  void step(Space& space, TimePoint now);
+  // 统一在同一毫秒处理已接纳意图和自动到期的动作，再发布完整结果。
+  void resolveCombat(Space& space, TimePoint instant,
+                     std::vector<Delivery>& skills, bool movement);
+
+  // 只在本步首次进入时安装绑定和采样，必要时提交区域移动。
+  void beginStep(Space& space, TimePoint now);
+
+  // 推进或恢复本步，未收齐区域结果时返回 false 并让出分片。
+  bool step(Space& space, TimePoint now);
+
+  // 全部计算完成后发布一次统计和观察帧，再通知本步回执。
+  void publishStep(Space& space, PendingStep& current);
 
   // 在前一步结果提交窗口关闭后处理本地控制动作，异常只拒绝该请求。
   void manage(Space& space, SpaceManagement& request, TimePoint now);
@@ -140,25 +182,26 @@ class SceneShard {
   // 在当前结果窗口按派发顺序提交匹配项，一项最多提交一次。
   void receiveResults(Space& space, TimePoint now);
 
-  // 同步移交本步已验证的动作与回调，所有回执在对应快照发布后通知。
-  struct TickInputs {
-    std::vector<CombatAction> m_actions;      // 待按规则优先级执行的动作。
-    std::vector<InputReply> m_actionReplies;  // 与动作逐项对应，允许为空回调。
-    std::vector<std::pair<InputReply, CombatReceipt>> m_replies;  // 已知终态。
-  };
-
   // 采纳本步截止前的输入和离散动作，并区分不再拥有写权的路由。
   TickInputs receiveInputs(Space& space, TimePoint now);
 
+  // 在成员或承载资格变化后更新邮箱。只复制控制身份，不暴露可变实体。
+  void syncInputBindings(Space& space);
+
+  // 按步前采样时间撤销已过期的持续输入，区域与本地推进共用此水位。
+  void expireInput(Space& space, Entity& entity, TimePoint now);
+
   // 安装由可信控制方提交的绑定，新实体或更高代次开始新的输入序列。
   RequestStatus bindEntity(Space& space, EntityBinding binding,
-                           std::optional<Position> spawn = {});
+                           std::optional<Position> spawn = {},
+                           const FootState& stance = {});
 
   // 推进一场的实体状态，只派发场景模块在本步实际请求的任务。
   void advanceEntities(Space& space, TimePoint now);
 
   Dispatch m_dispatch;                // 分片向计算队列投递工作的回调。
   std::map<SpaceId, Space> m_spaces;  // 按 Space 标识组织的本分片权威状态。
+  std::optional<SpaceId> m_transferFirst;  // 因目标场挂起而需优先重试的源场。
 };
 
 }  // namespace pop

@@ -36,6 +36,15 @@ enum MessageType {
   PUBLIC_RESULT = 29;     // 按调用号返回 pop.business.Reply。
   CHAT_COMMAND = 30;      // 在线频道命令，QUIC 使用专属双向流。
   CHAT_RESULT = 31;       // 频道回执与主动消息沿同一可靠聊天流分发。
+  LEAVE_WORLD = 32;       // 可靠发送 EnterWorld，按角色内稳定请求号正常离场。
+  VEHICLE_HANDOFF = 34; // 可靠通知同车成员安装目标现场，载荷 VehiclePose。
+  MINING_COMMAND = 35;  // 当前角色的现场与资产请求。
+  MINING_RESULT = 36;   // 仅在同一可靠连接返回本人结果。
+  QUERY_LEAVE = 33;       // 已认证账号用 EnterWorld 查询本人现场及原离场结果。
+  COMBAT_INTENT = 38;    // 可靠操作，仅接收本人真实战斗选择。
+  COMBAT_RECEIPT = 39;   // MiningReply，受理、缓存、明确拒绝或原号待查。
+  COMBAT_EVENT = 40;     // CombatEvent，场景提交后分别投递给相关角色。
+  COMMAND_RECEIVED = 37;  // 接入网关收件通知，与业务结果和场景执行回执独立。
 }
 
 // 传输层完成边界检查后，应用再验证类型与载荷声明的字节数。
@@ -44,6 +53,15 @@ message Envelope {
   MessageType message_type = 2;  // 决定接收方用于解释载荷的消息类型。
   uint32 payload_length = 3;     // 序列化载荷的字节数，不含信封和流前缀。
   bytes payload = 4;             // 一条完整的对应类型消息。
+  // 公网操作必填。客户端按物理连接逐次编号，重试同一业务也分配新号。
+  // 用于移动、动作、现场操作、公开业务命令、购买和使用物品。
+  uint64 receipt_id = 5;
+}
+
+// 只表示网关收到该次发送，不能据此判定场景已执行或资产已变化。
+message CommandReceived {
+  uint64 receipt_id = 1;         // 原始发送编号，仅在发起连接内有效。
+  MessageType command_type = 2;  // 原始操作类型，防止跨类错配。
 }
 
 // 仅在回环验收环境装配此消息。可信角色、Space 与会话代次取自网关配置。
@@ -146,6 +164,7 @@ message SampleReplicaPoll {
 
 // 网关到 Worker 的只读请求，在独立状态连接上与输入分开传输。
 message ObserverQuery {
+  uint64 combat_after = 9; // 本绑定最后进入可靠发送队列的事件。
   uint64 query_id = 1;           // 网关分配的在途号。
   uint64 space_id = 2;           // 可信路由对应的场景。
   uint64 space_owner_epoch = 3;  // 预期场景承载代次。
@@ -156,7 +175,39 @@ message ObserverQuery {
   bool streaming = 8;            // 请求同一快照的完整有界分页视图。
 }
 
-// 服务端以米为单位表达右手坐标系中的一个实体中心。
+// 院落版本 1 的 PlayerInput.state。方向向量按世界 XZ 表达，服务器限制模长。
+message FootInput {
+  float x = 1;            // 右为正，通常为 -1 至 1。
+  float z = 2;            // 前为正，通常为 -1 至 1。
+  float yaw = 3;          // 镜头偏航角，0 指向 +Z，90 指向 +X，单位度。
+  float pitch = 4;        // 镜头俯仰角，单位度。
+  uint32 flags = 5;       // 位值 1 步行，2 疾跑，4 蹲，8 跳跃请求。M5 的 16 仅表示身体跟随视角。
+  uint64 vehicle_id = 7;       // 车辆、驾驶许可和绝对意图，只在司机持有当前版本时采纳。
+  uint64 control_version = 8;
+  float throttle = 9;          // [-1,1]，负为倒车。
+  float steer = 10;            // [-1,1]，正为右。
+  float brake = 11;            // [0,1]。
+  bool park = 12;              // 请求驻车。
+  uint32 map_version = 6; // 碰撞与高程版本。
+}
+
+// 与复制块的位置、处理水位同一步采样，增量块中的这些字段也是绝对值。
+message FootPose {
+  float yaw = 1;               // 身体朝向，角度约定同 FootInput。
+  float pitch = 2;             // 观察俯仰角，单位度。
+  uint32 flags = 3;            // 1 步行，2 疾跑，4 蹲，8 离地，16 发生位移。
+  uint32 control = 4;          // 0 可控，1 失联留场，2 恢复保护。
+  int64 deadline_unix_ms = 5;  // 本人首次失联截止，未失联为零。
+  uint64 target_id = 6;        // 最近交互目标，当前地图生命周期为 1。
+  uint32 progress_ms = 7;      // 本次动作已经历的有效模拟时间。
+  uint32 interaction = 8;      // 0 无，1 进行，2 完成，3 中断。
+  uint32 seat = 10;            // 0 徒步，1 左驾，2 右前，3 左后，4 右后。
+  VehiclePose vehicle = 11;    // 当前交互车，乘车时必须为本人的座车。
+  repeated VehiclePose vehicles = 12; // 同一步在场的所有已提车辆。
+  uint32 map_version = 9;      // 身份与坐标所依赖的当前地图版本。
+}
+
+// 服务端以米为单位表达实体根节点，院落角色为脚底中心。
 message VisiblePose {
   uint64 entity_id = 1;          // 稳定实体标识。
   uint64 entity_generation = 2;  // 实体生命周期代次。
@@ -170,10 +221,12 @@ message VisiblePose {
   uint64 action_id = 10;         // 最近提交的游戏动作，零表示尚无动作。
   bool death_pending = 11;       // 致死效果等待世界分片的持久决定。
   bool distant = 12;             // 超出中景范围，未升档时使用远景精度和频率。
+  FootPose foot = 13;            // 徒步角色同一步的公开姿态与控制阶段。
 }
 
 // 内网一次 AOI 采样的结果；可见集合来自同一个已发布 Tick。
 message ObserverView {
+  repeated CombatEvent combat_events = 11; // 本观察者的连续事件。
   uint64 query_id = 1;             // 对应内网请求。
   uint64 space_id = 2;             // 所属场景。
   StateStatus status = 3;          // 采样结果。
@@ -217,6 +270,7 @@ message ReplicaBlock {
   bool coarse = 19;             // 远景位置按米取整，模型仍保留独立身份。
   uint64 action_id = 20;        // 最近提交的游戏动作摘要。
   bool death_pending = 21;      // 待持久确认的致死状态，切换时可靠发布。
+  FootPose foot = 22;           // 徒步角色同一步的公开姿态与控制阶段。
 }
 
 // Gateway 通过受控 Auth 接口消费随机票据并将账号绑定到本连接。
@@ -244,6 +298,9 @@ enum SessionResultStatus {
 
 // 绑定连接仅返回状态。角色接入成功后返回路由对应身份与权威完成步。
 message SessionResult {
+  MiningReply mining = 48; // 内部 Player 到网关。
+  VehiclePose handoff = 40;  // 仅内部可信交接操作使用。
+  uint64 destination_epoch = 41;
   uint64 request_id = 1;          // 客户端提交的稳定标识。
   SessionResultStatus status = 2; // 本次调用的完成状态。
   uint64 character_id = 3;        // 已获准控制的角色。
@@ -252,6 +309,13 @@ message SessionResult {
   uint64 entity_generation = 6;   // 当前 Avatar 的生命周期代次。
   uint64 session_epoch = 7;       // 本物理连接获得的会话代次。
   uint64 server_tick = 8;         // Scene 发布该会话绑定的权威 Tick。
+  uint32 control = 9;             // 现场查询 0 初次，1 留场，2 恢复中，3 在用，4 已离场。
+  int64 deadline_unix_ms = 10;    // 首次失联后的绝对截止。
+  float x = 11;                   // 离场时已保存的脚底位置，米。
+  float y = 12;
+  float z = 13;
+  bool leave_confirmed = 14;      // 离场命令或查询中该请求号已正式离场。
+  uint32 map_version = 15;        // 现场位置的地图版本。
 }
 
 // 公网连续输入只携带会话内序号和状态，身份与路由由 Gateway 补充。
@@ -354,4 +418,459 @@ message AssetReceipt {
 message SelectCharacter {
   uint64 request_id = 1;
   uint64 character_id = 2;
+}
+
+// M2 可见车辆。坐标单位米，速度米每秒，转角度，朝向使用 Unity 顺序四元数。
+message VehiclePose {
+  uint64 vehicle_id = 1;
+  uint64 cargo_id = 2;
+  uint64 control_version = 3;
+  uint64 driver_id = 4;
+  repeated uint64 occupants = 5; // 依座序四项，0 是空位。
+  float x = 6;
+  float y = 7;
+  float z = 8;
+  float qx = 9;
+  float qy = 10;
+  float qz = 11;
+  float qw = 12;
+  float vx = 13;
+  float vy = 14;
+  float vz = 15;
+  float speed = 16;              // 带方向的纵向速度。
+  float steer = 17;              // 前轮转角，右正。
+  bool parked = 18;
+  bool braking = 19;
+  bool in_bay = 20;
+  uint32 contacts = 21;          // 接地轮数。
+  uint32 cargo_count = 22;   // 车斗外观只需公开周转箱数。
+  uint64 owner_id = 34;
+  bool locked = 35;
+  uint64 cargo_version = 36;
+  int32 cargo_kg = 37;
+  int32 cargo_half = 38; // 半公斤计，支持单枚宝石。
+  int32 model_id = 39;
+  uint64 transfer_id = 23;       // 最近一次交接。
+  uint64 space_id = 24;          // 当前权威现场。
+  uint32 transfer_state = 25;    // 0 无，1 冻结，2 已交接，3 已退回。
+  uint64 destination = 26;
+  repeated float wheel_y = 28;     // 左前、右前、左后、右后，车根本地坐标。
+  repeated float wheel_omega = 29; // 弧度每秒。
+  uint32 contact_mask = 30;
+  float rpm = 31;
+  sint32 gear = 32;
+  bool stopped = 33;
+  uint32 driver_control = 27;    // 与 FootPose.control 同义。
+}
+
+// 0 快照 1 领镐 2 买车 3 提车 4 作业 5 装箱 6 拆箱 7 装车 8 卸车
+// 9 交背包 10 交车仓 11 原号查询 12 取消采矿 13 上锁 14 解锁。
+// 15 买工具，16 装备，17 卸下，18 取出或收起，19 维修。
+// 矿物向量统一为铜、银、金、天然宝石。服务端只接受动作与选择，不接受玩家自报掉落。
+message MiningRequest {
+  uint64 request_id = 1;
+  int32 op = 2;
+  int32 qty = 3;
+  uint64 price_version = 4;
+  uint64 tool_id = 5;
+  int32 slot = 6;
+  repeated int32 amounts = 7;
+  float hit_x = 8; // 角色指向的作业面坐标，Scene 仍须判定可达性。
+  float hit_y = 9;
+  bool finish = 10; // 同号收镐。不得开启新作业，服务器按单调时钟复核。
+  // 21 放箱、22 挂牌或改价、23 撤单、24 购买、25 撬锁、26 取物、27 收回、28 补货。
+  int32 site_id = 11;
+  uint64 box_id = 12;
+  uint64 box_version = 13;
+  int32 kind = 14; // 铜、银、金、宝石依次是 0 至 3。
+  int32 ask_price = 15;
+  uint64 target_cargo = 16;
+  uint64 target_owner = 17;
+  uint64 target_version = 18;
+  uint64 placement_id = 19;
+  // 30 徒手交锋、31 防御、32 主城复活、33 取遗物、34 夺车，35~39 护送。
+  uint64 life_id = 20;
+  uint64 contract_id = 21;
+  uint64 remains_id = 22;
+  // 40 轻击、41 重击、42 远程、43 短闪、44 补充、45 恢复、46 购补给、47 兑换、48 接委托。
+  float aim_pitch = 23; // 仰角，向上为正，度。hit_x、hit_y 是平面方向。
+  bool focused = 24;
+  int32 model_id = 25;          // 仅购车时指定车型。
+  uint64 intent_seq = 27;   // 本绑定的战斗意图序号。
+  uint64 parent_id = 28;    // 释放、取消或改按防守时指向的起手号。
+  uint64 movement_seq = 29; // 最后发出的移动序号，仅用于追踪。
+  int32 intent_kind = 30;   // 1 起手、2 松手、3 撤回。查原单用独立查询。
+  uint64 target_vehicle = 26;   // 明确提车、上锁、装卸、交易或争夺目标。
+}
+
+// 一次放箱和一次挂牌周期分别编号。未授权的实物分项不出现场。
+message MarketBox {
+  uint64 box_id = 1;
+  int32 site_id = 2;
+  uint64 box_version = 3;
+  uint64 placement_id = 4;
+  uint64 listing_id = 5;
+  int32 mine = 6;
+  int32 opened = 7;
+  repeated int32 items = 8;
+  repeated int32 offers = 9;
+  repeated int32 asks = 10;
+  uint64 updated_ms = 11;
+  string status = 12;
+  uint64 space_id = 13;
+}
+
+// 仅当事人的收支及箱内变化。
+message MarketEntry {
+  uint64 box_id = 1;
+  int32 op = 2;
+  int32 kind = 3;
+  int32 qty = 4;
+  int32 ask_price = 5;
+  int32 delta = 6;
+  uint64 at_ms = 7;
+  uint64 request_id = 8;
+  int32 site_id = 9;
+}
+
+message ToolInstance {
+  uint64 tool_id = 1;
+  int32 kind = 2; // 福利、普通、重型。商店展示的样品不分配实例号。
+  int32 slot = 3; // 0 背包，1、2 穿戴
+  int32 durability = 4;
+  int32 max_durability = 5;
+  int32 repair_cost = 6;
+  int32 next_max = 7;
+  int32 weight_half = 8;
+  int32 swing_ms = 9;
+  int32 yield_count = 10;
+  int32 silver_bp = 11; // 矿区和工具共同决定的万分比。
+  int32 gold_bp = 12;
+  int32 gem_bp = 13;
+  int32 loaded = 14; // 跟随装备实例转移
+  int32 capacity = 15;
+  int32 price = 16;
+}
+
+// 只向同一现场公开动作和外观，不下发他人账目和背包内容。
+message MiningActor {
+  uint64 entity_id = 1;
+  bool tool = 2;
+  bool carrying = 3;
+  bool mining = 4;
+  int32 action = 5;
+  uint64 action_id = 6;
+  int32 hand_kind = 7;
+  int32 first_kind = 8;
+  int32 second_kind = 9;
+  float hit_x = 10;
+  float hit_y = 11;
+  uint64 swing_id = 12;
+  int32 rare_mask = 13;
+  int32 market_site = 14;
+  bool picking = 15;
+  uint64 life_id = 16;
+  int32 hp = 17;
+  uint64 hit_id = 18;
+  float hit_from_x = 19;
+  float hit_from_z = 20;
+  bool guarding = 21;
+  bool claiming = 22;
+  bool attacking = 23;
+  float dir_x = 24;
+  float dir_z = 25;
+  uint64 combat_id = 26;
+  bool ally = 27;
+  bool engaged = 28;
+  bool dead = 29;
+  int32 stamina = 30;
+  int32 combat_op = 31;
+  int32 elapsed_ms = 32;
+  int32 duration_ms = 33;
+  int32 impact_ms = 34;
+  float aim_pitch = 35;
+  int32 hit_result = 36; // 1 命中、2 全挡、3 部分、4 破防、5 反制、6 闪避
+  int32 stagger_ms = 37;
+  int32 armor_kind = 38;
+  int32 combo = 39;
+  bool focused = 40;
+  uint64 action_vehicle = 41; // 装卸动作实际结算的车辆，旁观者据此定位货舱。
+}
+
+// ok 为 1 成功、0 明确拒绝、2 采矿中、-1 结果待原号确认。
+// 查询未命中时 receipt_id 为 0。重量用千克，时间用毫秒。
+message MiningReply {
+  uint64 request_id = 1;
+  uint64 owner_id = 2;
+  uint64 vehicle_id = 3;
+  uint64 cargo_id = 4;
+  uint64 cargo_version = 5;
+  uint64 price_version = 6;
+  uint64 price_since_ms = 7;
+  uint64 receipt_version = 8;
+  uint64 receipt_at_ms = 9;
+  uint64 receipt_since_ms = 10;
+  uint64 held_id = 11;
+  uint64 space_id = 12;
+  uint64 vehicle_space_id = 13;
+  uint64 receipt_id = 14;
+  uint64 mine_request = 15;
+  int32 op = 16;
+  int32 ok = 17;
+  int32 tool = 18;
+  int32 picked_up = 19;
+  int32 balance = 20;
+  int32 start_money = 21;
+  int32 truck_price = 22;
+  int32 unit_price = 23;
+  int32 bag_ore = 24;
+  int32 bag_kg = 25;
+  int32 bag_max_kg = 26;
+  int32 bag_slots = 27;
+  int32 bag_max_slots = 28;
+  int32 held_ore = 29;
+  int32 cargo_ore = 30;
+  int32 cargo_boxes = 31;
+  int32 cargo_kg = 32;
+  int32 cargo_max_kg = 33;
+  int32 cargo_max_boxes = 34;
+  int32 ore_kg = 35;
+  int32 box_kg = 36;
+  int32 box_size = 37;
+  int32 stack_size = 38;
+  int32 mine_left = 39;
+  int32 mine_max = 40;
+  int32 mine_wait_ms = 41;
+  int32 receipt_qty = 42;
+  int32 receipt_price = 43;
+  int32 receipt_paid = 44;
+  int32 receipt_balance = 45;
+  int32 tool_kg = 46;
+  int32 held_kg = 47;
+  int32 mine_batch = 48;
+  int32 receipt_op = 49;
+  int32 locked = 50;
+  int32 mine_ready = 51;
+  int32 mine_elapsed_ms = 52;
+  int32 mine_duration_ms = 53;
+  string reason = 54;
+  repeated MiningActor actors = 55;
+  int32 active_slot = 56;
+  int32 bag_half = 57;
+  int32 held_half = 58;
+  int32 cargo_half = 59;
+  int32 box_max_half = 60;
+  repeated int32 bag_items = 61;
+  repeated int32 held_items = 62;
+  repeated int32 cargo_items = 63;
+  repeated int32 prices = 64;
+  repeated int32 receipt_items = 65;
+  repeated int32 receipt_prices = 66;
+  repeated int32 weights_half = 67;
+  repeated int32 stacks = 68;
+  repeated int32 shop_prices = 69;
+  repeated ToolInstance tools = 70;
+  repeated ToolInstance shop_tools = 71;
+  repeated MarketBox market_boxes = 72;
+  repeated MarketEntry market_entries = 73;
+  uint64 receipt_box = 74;
+  uint64 receipt_cargo = 75;
+  uint64 receipt_owner = 76;
+  uint64 receipt_goods_owner = 77;
+  int32 alert_site = 78;
+  uint64 alert_id = 79;
+  uint64 market_time_ms = 80;
+  uint64 life_id = 81;
+  int32 hp = 82;
+  uint64 pvp_until = 83; // 绝对毫秒。时间基准 market_time_ms。
+  uint64 killer_id = 84;
+  int32 death_x = 85; // 位置为厘米。
+  int32 death_z = 86;
+  repeated Remains remains = 87;
+  repeated EscortContract contracts = 88;
+  repeated EscortEntry escort_entries = 89;
+  uint64 victim_id = 90; // 本次交锋的实际结果
+  uint64 victim_life = 91;
+  int32 victim_hp = 92;
+  int32 damage = 93;
+  string death_summary = 94;
+  bool safe = 95;
+  bool vehicle_safe = 96;
+  string scene_facts = 97; // 仅现场到 Player 内部的数据，禁止外发。
+  uint64 last_hit = 98;
+  int32 hit_x_cm = 99;
+  int32 hit_z_cm = 100;
+  int32 stamina = 101;
+  int32 stagger_ms = 102;
+  int32 hit_result = 103; // 0 落空、1 命中、2 全挡、3 部分、4 破防、5 反制、6 闪避
+  int32 ammo = 104;
+  int32 medicine = 105;
+  int32 marks = 106;
+  repeated int32 mastery = 107; // 剑、刀、长枪、枪械
+  int32 heal_wait_ms = 108;
+  repeated Beast beasts = 109;
+  int32 hunt_status = 110; // 0 可接、1 赴约、2 已触发、3 已参与、4 已到账、5 失败、6 已被接取
+  uint64 hunt_until = 111;
+  uint64 hunt_id = 112;
+  int32 bounty = 113;
+  string hunt_note = 114;
+  repeated CombatHit hits = 115;
+  int32 received_result = 116;
+  int32 cooldown_ms = 117;
+  uint64 hunt_ready = 118;
+  int32 ammo_price = 119;
+  int32 medicine_price = 120;
+  int32 mark_price = 121;
+  int32 model_id = 122;         // 当前交互车的车型。
+  uint64 owned_vehicle = 123;    // 本人车行订单，独立于附近车辆。
+  int32 owned_model = 124;
+  bool owned_picked_up = 125;
+  uint64 intent_seq = 126;    // 绑定内战斗意图序号。
+  uint64 parent_id = 127;     // 此次选择引用的原动作。
+  uint64 movement_seq = 128;   // 发送时最近移动序号。
+  uint64 attempt_id = 129;    // 同一意图本次投递的收件号。
+  string reject_at = 130;     // 明确拒绝或结果待核对的组件与检查位置。
+}
+
+// 公开位置按厘米记录，只有在近处才能查询物品。
+message Remains {
+  uint64 remains_id = 1;
+  uint64 owner_id = 2;
+  uint64 version = 3;
+  int32 x = 4;
+  int32 z = 5;
+  repeated int32 items = 6;
+  repeated ToolInstance tools = 7;
+  uint64 held_id = 8;
+  repeated int32 held_items = 9;
+  bool reachable = 10;
+  uint64 expires_ms = 11;
+  int32 ammo = 12;
+  int32 medicine = 13;
+  int32 marks = 14;
+}
+message EscortMember {
+  uint64 entity_id = 1;
+  int32 status = 2; // 1接单 2就绪 3随行 4落后 5断线 6已付 7退还
+  int32 grace_ms = 3;
+  int32 distance_cm = 4;
+  int32 x = 5;
+  int32 z = 6;
+  uint64 pvp_until = 7;
+  string reason = 8;
+}
+message EscortContract {
+  uint64 contract_id = 1;
+  uint64 employer_id = 2;
+  int32 status = 3; // 1招募 2出发
+  int32 site_id = 4;
+  int32 fee = 5;
+  int32 slots = 6;
+  int32 taken = 7;
+  int32 start_x = 8;
+  int32 start_z = 9;
+  uint64 deadline_ms = 10;
+  repeated EscortMember members = 11; // 仅参与人，含雇主
+}
+message EscortEntry {
+  uint64 contract_id = 1;
+  uint64 other_id = 2;
+  int32 delta = 3;
+  uint64 at_ms = 4;
+  string reason = 5;
+  uint64 request_id = 6;
+}
+
+// 动作回执。范围效果逐个列出，防住也单独记录。
+message CombatHit {
+  uint64 victim_id = 1;
+  uint64 victim_life = 2;
+  int32 victim_hp = 3;
+  int32 damage = 4;
+  int32 hit_result = 5; // 1 命中、2 全挡、3 部分、4 破防、5 反制、6 闪避。
+  int32 pressure = 6;
+  int32 theoretical_damage = 7; // 分配剩余生命前的有效伤害。
+  float x = 8;
+  float z = 9;
+}
+
+// 公开遭遇的场景姿态与生效预告。位置、范围均为米，x/z 是脚下，target_x/z 是预警中心。
+message Beast {
+  uint64 entity_id = 1;
+  uint64 life_id = 2;
+  int32 kind = 3; // 1 近身、2 范围、3 委托精英、4 自然精英
+  int32 hp = 4;
+  int32 max_hp = 5;
+  float x = 6;
+  float y = 7;
+  float z = 8;
+  float dir_x = 9;
+  float dir_z = 10;
+  int32 action = 11; // 0 游荡、1 追逐、2 正面起手、3 不可挡范围、4 收势、5 返回、6 死亡
+  int32 remaining_ms = 12;
+  float target_x = 13;
+  float target_z = 14;
+  float radius = 15;
+  uint64 hit_id = 16;
+  uint64 target_id = 17;
+  int32 phase = 18;
+  int32 duration_ms = 19;
+  uint64 next_ms = 20;
+  uint64 last_by = 21;
+}
+
+
+// 公网战斗输入与场景内部命令共用字段编号，接入时仅映射这些字段。
+message CombatIntent {
+  int32 site_id = 11; // 牵引锚点。
+  uint64 request_id = 1; // 非零奇数，第二段原单由服务器分配相邻偶数。
+  int32 op = 2;
+  int32 qty = 3;
+  uint64 tool_id = 5;
+  int32 slot = 6;
+  float hit_x = 8;
+  float hit_y = 9;
+  uint64 life_id = 20;
+  float aim_pitch = 23;
+  bool focused = 24;
+  uint64 intent_seq = 27;   // 本绑定的战斗意图序号。
+  uint64 parent_id = 28;    // 释放、取消或改按防守时指向的起手号。
+  uint64 movement_seq = 29; // 最后发出的移动序号，仅用于追踪。
+  int32 intent_kind = 30;   // 1 起手、2 松手、3 撤回。查原单用独立查询。
+}
+
+// 预定和实际时间使用同一场景单调毫秒，禁止与客户端系统时间相减。
+message CombatEvent {
+  uint64 event_seq = 1;    // 本接收者序号。
+  uint64 commit_seq = 2;   // 本场景提交序号。
+  uint64 actor_id = 3;
+  uint64 life_id = 4;
+  uint64 root_id = 5;
+  int32 op = 6;
+  int32 stage = 7;         // 1 起手、2 接触、3 中断、4 缓存、5 预警、6 结束。
+  int32 segment = 8;       // 接触段从 1 起。
+  int64 start_ms = 9;
+  int64 due_ms = 10;
+  int64 actual_ms = 11;
+  uint64 movement_tick = 12;
+  uint64 movement_seq = 13;
+  float x = 14;
+  float z = 15;
+  float dir_x = 16;
+  float dir_z = 17;
+  MiningReply result = 18; // 本段结论。仅本人可见自己的资源与原单。
+  int64 next_ms = 19;
+  int64 end_ms = 20;
+  uint64 source_id = 21;   // 中断或反制来源。
+  uint64 intent_seq = 22;
+  uint64 binding = 23;
+  uint64 space_id = 24;
+  uint64 owner_epoch = 25;
+  uint64 related_input = 26;
+  int32 stamina_before = 27;
+  int32 combo = 28;
+  int32 hand_kind = 29;
+  bool focused = 30;
+  float radius = 31;
+  int64 second_ms = 32; // 第二段的预定生效时刻。
 }

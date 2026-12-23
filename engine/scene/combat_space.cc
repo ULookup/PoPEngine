@@ -172,6 +172,128 @@ bool CombatSpace::bind(EntityBinding binding, Position position,
   return true;
 }
 
+void CombatSpace::setPresence(EntityBinding binding, unsigned control,
+                              Position at) {
+  auto& actor = m_actors.at(binding.m_entity);
+  if (actor.m_binding != binding)
+    throw std::invalid_argument("presence binding changed");
+  actor.m_control = control;
+  actor.m_position = at;
+  m_grid.upsert(binding.m_entity, at);
+}
+
+int CombatSpace::syncActor(EntityBinding binding, Position at, int resource) {
+  auto& actor = m_actors.at(binding.m_entity);
+  if (actor.m_binding != binding) throw std::logic_error("stale actor sync");
+  if (actor.m_position != at) {
+    actor.m_position = at;
+    m_grid.upsert(binding.m_entity, at);
+  }
+  actor.m_resource = resource;
+  return actor.m_health;
+}
+
+void CombatSpace::beginLife(EntityBinding binding, int health) {
+  auto& actor = m_actors.at(binding.m_entity);
+  if (actor.m_binding != binding || health < 0) throw std::logic_error("stale life");
+  actor.m_health = health;
+}
+
+int CombatSpace::applyContact(EntityBinding binding, int delta, int maximum) {
+  auto& actor = m_actors.at(binding.m_entity);
+  if (actor.m_binding != binding || actor.m_control >= 2 ||
+      actor.m_life != LifeState::Alive || actor.m_health <= 0)
+    throw std::logic_error("stale contact");
+  actor.m_health = ChangeAttribute(actor.m_health, delta, maximum);
+  return actor.m_health;
+}
+
+std::optional<RuleCast> CombatSpace::evaluateCast(
+    const CombatAction& action, Tick tick, SpaceRules& rules, int health, int resource) {
+  const View view(*this, action, rules.combatDefaults().m_bodyRadiusMeters);
+  const auto start = Clock::now();
+  auto values = rules.cast(action.m_binding, tick, action.m_actionId,
+                           health, resource, &view);
+  m_metrics.m_ruleMicros +=
+      std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+  if (!values || values->m_cost > resource) return std::nullopt;
+  return values;
+}
+
+std::optional<ContactSkill> CombatSpace::prepareContact(
+    SpaceRules& rules, EntityBinding source, Id request, Id life, Id action,
+    int health, int resource, float aim_x, float aim_z) {
+  const auto it = m_actors.find(source.m_entity);
+  const auto* rule = rules.action(action);
+  if (it == m_actors.end() || it->second.m_binding != source ||
+      !canMove(source.m_entity) || itemLocked(it->second) || !request || !life ||
+      health <= 0 || !rule || !std::isfinite(aim_x) || !std::isfinite(aim_z) ||
+      (rule->m_query != RuleQuery::Self && rule->m_query != RuleQuery::Area) ||
+      rule->m_delayTicks >= rule->m_cooldownTicks ||
+      rule->m_cooldownTicks > std::numeric_limits<int>::max() / TICK_STEP.count())
+    return std::nullopt;
+  CombatAction intent{source, 0, request, action, 0, 0, aim_x, aim_z, TimePoint::max()};
+  auto values = evaluateCast(intent, m_phase.m_tick, rules, health, resource);
+  // 此入口只冻结动作参数，不在接触前改变其他角色或额外触发瞬发效果。
+  if (!values || values->m_nextState != rules.state() || values->m_healthDelta > 0 ||
+      values->m_healthDelta == std::numeric_limits<int>::min() ||
+      values->m_knockbackMeters || values->m_recipient || values->m_dodgeTicks)
+    return std::nullopt;
+  return ContactSkill{source, request, life, *rule, *values};
+}
+
+std::vector<Id> CombatSpace::contactCandidates(const ContactSkill& skill,
+                                                Position center, float radius) const {
+  const auto source = m_actors.find(skill.m_source.m_entity);
+  if (source == m_actors.end() || source->second.m_binding != skill.m_source ||
+      source->second.m_control || skill.m_rule.m_query != RuleQuery::Area)
+    return {};
+  return candidates(center, center, radius);
+}
+
+std::vector<ContactHit> CombatSpace::resolveContacts(
+    const ContactVolume& v, std::span<const ContactTarget> targets) {
+  std::vector<std::optional<ContactHit>> hits(targets.size());
+  const float cosine = std::cos(v.m_halfArc);
+  const float slope = v.m_ranged ? std::tan(v.m_pitch) : 0.f;
+  RunPhase(m_pool, m_phase, targets.size(), [&](size_t i) {
+    const auto& target = targets[i];
+    const auto at = target.m_at;
+    const float dx = at.m_x - v.m_origin.m_x, dz = at.m_z - v.m_origin.m_z;
+    const float distance = std::hypot(dx, dz);
+    const float ahead = dx * v.m_x + dz * v.m_z;
+    const float side = dx * v.m_z - dz * v.m_x;
+    if (v.m_radial) {
+      if (std::hypot(at.m_x - v.m_center.m_x, at.m_z - v.m_center.m_z) > v.m_range) return;
+    } else if (v.m_halfWidth > 0) {
+      const float back = v.m_range - ahead;
+      if (v.m_span <= 0 || back < 0 || back > v.m_span ||
+          std::abs(side + v.m_drift * (back / v.m_span)) > v.m_halfWidth) return;
+    } else {
+      if (distance > v.m_range) return;
+      if (v.m_halfArc > 0 ? ahead < distance * cosine
+                          : (ahead <= 0 || std::abs(side) > target.m_radius)) return;
+    }
+    auto end = at;
+    if (v.m_ranged) {
+      const float h = v.m_start.m_y + ahead * slope;
+      const float margin = v.m_halfArc > 0 ? .4f : .02f;
+      if (h < at.m_y - margin || h > at.m_y + target.m_height + margin) return;
+      end.m_y = std::max(h, at.m_y + .02f);
+    } else {
+      if (std::abs(v.m_origin.m_y - at.m_y) > 1.4f) return;
+      end.m_y += target.m_aimHeight;
+    }
+    hits[i] = ContactHit{target, end, distance};
+  }, m_metrics);
+  std::vector<ContactHit> ordered;
+  for (const auto& hit : hits) if (hit) ordered.push_back(*hit);
+  std::ranges::sort(ordered, [](const ContactHit& a, const ContactHit& b) {
+    return std::tie(a.m_distance, a.m_target.m_id) < std::tie(b.m_distance, b.m_target.m_id);
+  });
+  return ordered;
+}
+
 std::vector<Id> CombatSpace::candidates(Position from, Position to,
                                         float margin) const {
   const auto center = At(from, to, 0.5f);
@@ -200,7 +322,7 @@ void CombatSpace::moveActors(const std::map<Id, Position>& destinations,
   for (const auto& [id, to] : destinations) {
     auto it = m_actors.find(id);
     if (it == m_actors.end() || it->second.m_life != LifeState::Alive ||
-        !std::isfinite(to.m_x) || !std::isfinite(to.m_z))
+        it->second.protectedFromContact() || !std::isfinite(to.m_x) || !std::isfinite(to.m_z))
       continue;
     const auto from = it->second.m_position;
     const auto delta = Difference(to, from);
@@ -255,6 +377,7 @@ void CombatSpace::moveActors(const std::map<Id, Position>& destinations,
           const float diameter = 2 * defaults.m_bodyRadiusMeters;
           for (Id other :
                candidates(from, to, diameter + m_maxTravel * remaining)) {
+            if (m_actors.at(other).protectedFromContact()) continue;
             auto moving = speeds.find(other);
             if (other == id || (moving != speeds.end() && other < id)) continue;
             ++out.m_pairs;
@@ -418,7 +541,8 @@ CombatReceipt CombatSpace::accept(const CombatAction& action, Tick tick,
 
 InputResult CombatSpace::cast(const CombatAction& action, Tick tick,
                               SpaceRules& rules, CombatActor& actor) {
-  if (actor.m_life == LifeState::Dead) return InputResult::Invalid;
+  if (actor.m_control || actor.m_life == LifeState::Dead)
+    return InputResult::Invalid;
   if (actor.m_life != LifeState::Alive || itemLocked(actor))
     return InputResult::Busy;
   const auto* rule = rules.action(action.m_actionId);
@@ -445,15 +569,8 @@ InputResult CombatSpace::cast(const CombatAction& action, Tick tick,
   if ((rule->m_query == RuleQuery::Projectile || rule->m_delayTicks) &&
       m_outstanding >= MAX_PENDING)
     return InputResult::Busy;
-  const View view(*this, action, rules.combatDefaults().m_bodyRadiusMeters);
-  const auto rule_start = Clock::now();
-  const auto values = rules.cast(actor.m_binding, tick, action.m_actionId,
-                                 actor.m_health, actor.m_resource, &view);
-  m_metrics.m_ruleMicros +=
-      std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() -
-                                                            rule_start)
-          .count();
-  if (!values || values->m_cost > actor.m_resource) return InputResult::Invalid;
+  const auto values = evaluateCast(action, tick, rules, actor.m_health, actor.m_resource);
+  if (!values) return InputResult::Invalid;
   auto effect = Effect{.m_source = actor.m_binding,
                        .m_request = action.m_requestId,
                        .m_target = action.m_target,
@@ -589,7 +706,7 @@ RuleSweep CombatSpace::trace(Position from, Position to, float radius,
       m_pool, m_phase, ids.size(),
       [&](size_t index) {
         const Id id = ids[index];
-        if (id == source) return;
+        if (id == source || m_actors.at(id).protectedFromContact()) return;
         auto& earliest = times[index];
         const auto& actor = m_actors.at(id);
         auto test_segment = [&](float t0, Position a, float t1, Position b) {
@@ -656,12 +773,12 @@ void CombatSpace::apply(const Effect& effect, CombatActor& target, Tick tick,
                         Position origin, const CombatDefaults& defaults) {
   if (target.m_life != LifeState::Alive) return;
   const auto& cast = effect.m_cast;
-  if (target.m_dodgeUntil > tick &&
+  // 即使效果在失联前已受理，最终生命与位移仍按生效步的保护资格裁决。
+  if ((target.protectedFromContact() || EffectWindow<Tick>{0, target.m_dodgeUntil}.active(tick)) &&
       (cast.m_healthDelta < 0 || cast.m_knockbackMeters > 0))
     return;
   auto change = [&cast](int current) {
-    return int(std::clamp<int64_t>(int64_t(current) + cast.m_healthDelta, 0,
-                                   std::numeric_limits<int>::max()));
+    return ChangeAttribute(current, cast.m_healthDelta, std::numeric_limits<int>::max());
   };
   if (itemLocked(target)) {
     m_itemBarrier->m_applyHealth = change(m_itemBarrier->m_applyHealth);
@@ -677,8 +794,7 @@ void CombatSpace::apply(const Effect& effect, CombatActor& target, Tick tick,
     }
   }
   if (cast.m_dodgeTicks) {
-    target.m_dodgeUntil =
-        std::max(target.m_dodgeUntil, AddTicks(tick, cast.m_dodgeTicks));
+    ExtendEffect(target.m_dodgeUntil, AddTicks(tick, cast.m_dodgeTicks));
   }
   if (cast.m_knockbackMeters == 0) return;
   const auto from = target.m_position;

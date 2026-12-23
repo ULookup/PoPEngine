@@ -47,11 +47,11 @@ class Protocol:
             check=True, timeout=3,
         ).stdout
 
-    def envelope(self, name, kind, fields):
+    def envelope(self, name, kind, fields, receipt_id=0):
         """将样例或内网批次编码成受正式入口校验的完整信封。"""
         payload = self.convert("encode", name, fields.encode())
         meta = (
-            f"protocol_id: 1 message_type: {kind} "
+            f"protocol_id: 1 message_type: {kind} receipt_id: {receipt_id} "
             f"payload_length: {len(payload)} payload: {quoted(payload)}"
         )
         return self.convert("encode", "Envelope", meta.encode())

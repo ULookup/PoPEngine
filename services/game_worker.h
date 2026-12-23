@@ -48,6 +48,11 @@ class GameWorker {
   // 将可靠动作投递到指定承载，不与连续输入合并。终态在发布后回送。
   Admission postAction(SpaceId space_id, CombatAction action, InputReply reply);
 
+  // 只投递已绑定的技能和取消。受理后由场景或停机清理回投一次。
+  // 回调只允许唤醒调度器，入队失败由调用方立即完成。
+  Admission postSkill(SpaceId space_id, SpaceCommand command,
+                      std::function<void(SpaceCommandResult)> done);
+
   // 在所属分片的安全点执行已授权命令。二进制编解码留在调用线程。
   SpaceCommandResult manageSpace(SpaceId space_id, SpaceCommand command);
 

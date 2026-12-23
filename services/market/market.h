@@ -21,6 +21,7 @@ class MarketWorker {
 // Platform 只凭交易域主写连接协调两个分片，回执按原订单与参与方指令核验。
 std::unique_ptr<MarketWorker> StartMarketCoordinator();
 
-// 显式启用市场后按本实例已登记的角色写权恢复未完成的预留、释放与交割。
+// 显式启用市场后恢复本桶的预留、释放与交割。空实例供 Platform 按当前
+// 写权轮转双方，非空时仅处理指定 Worker 持有的角色。
 std::unique_ptr<MarketWorker> StartMarketWorker(const std::string& instance);
 }  // namespace pop

@@ -1,0 +1,108 @@
+// Worker 与 Platform 之间的角色存储协议。控制面只收有界的授权结果与成员分页。
+syntax = "proto3";
+package pop.session;
+
+import "session_rpc.proto";
+import "business.proto";
+import "season.proto";
+
+// 仅对受信 Worker 开放，所有操作都带原角色、会话或承载身份。
+service CharacterStore {
+  rpc Select(CharacterIdentity) returns (CharacterEpoch);
+  rpc Current(CharacterIdentity) returns (CharacterEpoch);
+  rpc Activate(CharacterIdentity) returns (CharacterEpoch);
+  rpc Claim(MailClaim) returns (pop.business.Reply);
+  rpc Advance(EntryChange) returns (EntryProgress);
+  rpc VerifySeat(SeatQuery) returns (SeatStatus);
+  rpc Authority(AuthorityQuery) returns (AuthorityPage);
+}
+
+// 同一角色分片的当前调用身份。选角时尚未分配会话代次。
+message CharacterIdentity {
+  Entry entry = 1;
+  string worker = 2;
+  uint64 session_epoch = 3;
+}
+
+// 选角、验权返回会话代次，激活返回持久写权代次。零表示拒绝。
+message CharacterEpoch { uint64 epoch = 1; }
+
+// 平台同时复核会话和角色写权后才能调用领取事务。
+message MailClaim {
+  CharacterIdentity identity = 1;
+  pop.season.SeasonRequest command = 2;
+}
+
+// 首次受理、结束与撤销均携带完整的原始入场身份。
+message EntryChange {
+  enum Phase {
+    INVALID = 0;
+    BEGIN = 1;
+    FINISH = 2;
+    CANCEL = 3;
+  }
+  CharacterIdentity identity = 1;
+  Phase phase = 2;
+  string reason = 3;
+}
+
+// 若前次入场未结束，先按当时的身份和会话代次恢复。
+message EntryProgress {
+  Outcome.Code code = 1;
+  string reason = 2;
+  uint64 session_epoch = 3;
+  Entry previous = 4;
+}
+
+// 目标 Worker 绑定前必须验证预约。仅需要恢复持久姿态时申请读取。
+message SeatQuery {
+  Step seat = 1;
+  bool restore_stance = 2;
+}
+
+// 当前承载与会话完全匹配时才返回允许。姿态角单位为度。
+message SeatStatus {
+  bool valid = 1;
+  float yaw = 2;
+  float pitch = 3;
+  uint32 flags = 4;
+}
+
+// 管理命令和角色迁移只传操作标识，不接受调用者提供的权威角色数据。
+message AuthorityQuery {
+  enum Action {
+    INVALID = 0;
+    ACTIVATE = 1;
+    FREEZE = 2;
+    RESUME = 3;
+    INSPECT_ARRIVAL = 4;
+    DEPART_AVATAR = 5;
+    ARRIVE_AVATAR = 6;
+    FINISH_DEPARTURE = 7;
+  }
+  Action action = 1;
+  uint64 space = 2;
+  string instance = 3;
+  uint64 owner_epoch = 4;
+  string operation = 5;
+  bool load_members = 6;
+  uint64 after = 7;
+}
+
+// 当前场景的持久席位或转交成员，携带经校验的角色交接包。
+message StoredMember {
+  uint64 character = 1;
+  uint64 session_epoch = 2;
+  uint64 avatar_epoch = 3;
+  float x = 4;
+  float y = 5;
+  float z = 6;
+  bytes carry = 7;
+  int64 lost_until_ms = 8;  // 进程退出交接的原会话失联截止。
+}
+
+// 每次最多返回 32 个角色。只核验授权时成员为空。
+message AuthorityPage {
+  bool allowed = 1;
+  repeated StoredMember members = 2;
+}

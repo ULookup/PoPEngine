@@ -4,6 +4,7 @@
 #include <map>
 #include <optional>
 
+#include "engine/core/log.h"
 #include "engine/net/wire_frame.h"
 
 namespace pop {
@@ -56,6 +57,29 @@ void ObserverReplication::acceptFeedback(const ReplicationRequest& request) {
   }
 }
 
+void ObserverReplication::publishCombat(const wire::ObserverView& view,
+                                         const SendFrame& send) {
+  if (!m_owner.valid()) return;
+  Id last = combatAfter();
+  // 事件来自观察历史，不能证明它比本人的最新私有快照更新。与动作回执
+  // 共用可靠流并保持顺序，但不能仅因附近有人出招就替换待发的本人快照。
+  for (const auto& event : view.combat_events()) {
+    if (event.event_seq() <= last) continue;
+    if (event.space_id() != view.space_id()) return;
+    auto bytes = EncodeFrame(wire::COMBAT_EVENT, event.SerializeAsString());
+    if (bytes.empty() || send(std::move(bytes), {}) != SendStatus::Queued)
+      return;
+    if (event.event_seq() != last + 1) {
+      LOG_INFO("event=combat_history_gap space={} entity={} session={} "
+               "expected={} resumed={}",
+               view.space_id(), m_owner.m_entity, m_owner.m_sessionEpoch,
+               last + 1, event.event_seq());
+    }
+    last = event.event_seq();
+    m_combatAfter.store(last);
+  }
+}
+
 void ObserverReplication::publish(const ReplicationRequest& request,
                                   const wire::ObserverView& view,
                                   const SendFrame& send,
@@ -64,6 +88,7 @@ void ObserverReplication::publish(const ReplicationRequest& request,
   if (stream_limits) {
     if (view.status() == wire::STATE_AVAILABLE && view.server_tick() &&
         view.server_tick() >= m_tick && view.poses_size() <= MAX_STREAM_ENTITIES) {
+      publishCombat(view, send);
       publishStream(view, send, *stream_limits);
     }
     return;
@@ -84,6 +109,7 @@ void ObserverReplication::publish(const ReplicationRequest& request,
     return;
   }
   m_tick = view.server_tick();
+  publishCombat(view, send);
   acceptFeedback(request);
 
   std::map<Id, const wire::VisiblePose*> visible;
@@ -165,6 +191,7 @@ void ObserverReplication::publish(const ReplicationRequest& request,
       const auto& pose = baseline ? slot.m_base : *current->second;
       block.set_pose_tick(baseline ? slot.m_baseTick : m_tick);
       block.set_health(pose.health());
+      if (pose.has_foot()) *block.mutable_foot() = pose.foot();
       block.set_death_pending(pose.death_pending());
       block.set_resource(pose.resource());
       block.set_last_input_seq(pose.last_input_seq());

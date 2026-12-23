@@ -64,13 +64,27 @@ void GatewayBusiness::submit(const wire::Envelope& frame,
   const bool chat = frame.message_type() == wire::CHAT_COMMAND;
   business::Request request;
   if (!reliable || !request.ParseFromString(frame.payload()) ||
-      !request.request_id() ||
+      !request.request_id() || (!chat && !frame.receipt_id()) ||
       request.command_case() == business::Request::COMMAND_NOT_SET || !peer ||
       chat != (ServiceFor(request) == PublicService::Chat) ||
       request.community().kind() == community::RECEIVE_MESSAGES) {
     Publish(reply, Result(request.request_id(), business::Reply::REJECTED),
             chat);
     return;
+  }
+  if (!chat) {
+    bool authenticated;
+    {
+      std::lock_guard lock(peer->m_mutex);
+      authenticated = peer->m_account && peer->m_selected && peer->m_epoch &&
+                      !peer->m_revoked;
+    }
+    if (!authenticated) {
+      Publish(reply, Result(request.request_id(), business::Reply::REJECTED),
+              false);
+      return;
+    }
+    NotifyReceived(reply, frame);
   }
   const Id id = request.request_id();
   const auto index = static_cast<std::size_t>(ServiceFor(request));

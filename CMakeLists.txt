@@ -53,7 +53,16 @@ target_link_libraries(pop_business_proto PUBLIC pop_protobuf)
 add_subdirectory(engine/spatial)
 add_subdirectory(services/auth)
 
+# 场景只依赖区域快照类型，gRPC 传输由会话构建单独链接。
+set(region_schema "${PROJECT_SOURCE_DIR}/engine/scene/region.proto")
+add_custom_command(
+  OUTPUT region.pb.cc region.pb.h
+  COMMAND pop_protoc "-I${PROJECT_SOURCE_DIR}/engine/scene" "-I${PROJECT_SOURCE_DIR}/proto"
+          "--cpp_out=${CMAKE_CURRENT_BINARY_DIR}" "${region_schema}"
+  DEPENDS "${region_schema}" "${realtime_proto}" pop_protoc VERBATIM)
 add_library(pop_runtime
+  "${CMAKE_CURRENT_BINARY_DIR}/region.pb.cc"
+  "${CMAKE_CURRENT_BINARY_DIR}/realtime.pb.cc"
   engine/core/config.cc
   engine/core/log.cc
   engine/runtime/mailbox.cc
@@ -63,11 +72,12 @@ add_library(pop_runtime
   engine/scene/scene_shard.cc
   services/admission/player_queue.cc
   services/game_worker.cc)
-target_include_directories(pop_runtime PUBLIC ${PROJECT_SOURCE_DIR} PRIVATE ${LUA_INCLUDE_DIR})
+target_include_directories(pop_runtime PUBLIC ${PROJECT_SOURCE_DIR} PRIVATE ${LUA_INCLUDE_DIR} "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(pop_runtime PUBLIC Threads::Threads spdlog::spdlog
-  PRIVATE pop_spatial yaml-cpp::yaml-cpp ${LUA_LIBRARIES})
+  PRIVATE pop_protobuf pop_spatial yaml-cpp::yaml-cpp ${LUA_LIBRARIES})
 add_subdirectory(engine/script)
 add_subdirectory(engine/scene)
+add_subdirectory(games/godogs)
 target_compile_options(pop_runtime PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pop_net
@@ -86,8 +96,7 @@ add_library(pop_net
   engine/net/gateway_assets.cc
   engine/net/gateway_admission.cc
   engine/net/gateway_worker_link.cc
-  engine/net/realtime_gateway.cc
-  "${CMAKE_CURRENT_BINARY_DIR}/realtime.pb.cc")
+  engine/net/realtime_gateway.cc)
 target_include_directories(pop_net PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(pop_net PUBLIC pop_runtime PRIVATE Boost::headers
   OpenSSL::SSL OpenSSL::Crypto MsQuic::MsQuic pop_protobuf pop_business_proto)
@@ -112,6 +121,19 @@ if(POP_BUILD_SESSIONS)
   add_subdirectory(services/market)
   add_subdirectory(services/season)
   add_subdirectory(engine/session)
+  # 仅会话进程装配游戏的持久化适配器，独立的场景库无需数据库依赖。
+  set(combat_batch "${PROJECT_SOURCE_DIR}/games/godogs/combat_batch.proto")
+  add_custom_command(OUTPUT combat_batch.pb.cc combat_batch.pb.h
+    COMMAND pop_protoc "-I${PROJECT_SOURCE_DIR}/games/godogs"
+            "-I${PROJECT_SOURCE_DIR}/proto" "--cpp_out=${PROJECT_BINARY_DIR}"
+            "${combat_batch}"
+    DEPENDS "${combat_batch}" "${realtime_proto}" pop_protoc VERBATIM)
+  add_custom_target(godogs_journal_proto DEPENDS combat_batch.pb.cc combat_batch.pb.h)
+  add_dependencies(pop_sessions godogs_journal_proto)
+  target_sources(pop_sessions PRIVATE
+    "${PROJECT_BINARY_DIR}/combat_batch.pb.cc"
+    "${PROJECT_SOURCE_DIR}/games/godogs/combat_delivery.cc")
+  target_compile_definitions(pop_worker_admin PRIVATE POP_BUILD_SESSIONS)
   target_compile_definitions(pop_apps PRIVATE POP_BUILD_SESSIONS)
   target_link_libraries(pop_apps PRIVATE pop_sessions pop_auth_backend pop_market pop_season)
 endif()

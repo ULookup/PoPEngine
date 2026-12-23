@@ -40,6 +40,12 @@ class PendingReplies {
   Id reserve(Id client_id, SpaceId space, const SendFrame& send,
              ObserverReply observer = {});
 
+  // 仅在输入连接的异步写队列接管该请求后标记，已收到结果的项不再处理。
+  void submitted(Id request);
+
+  // 连接撤回且提交线程完成标记后，在锁外通知已提交且尚无回复的请求。
+  void disconnected();
+
   // 以请求号和目标取回路径；输入回执还须核对原序号。已到期的项走超时回送。
   std::optional<ReplyRoute> take(Id request, SpaceId space,
                                  std::optional<Id> expected_client = {},
@@ -50,6 +56,7 @@ class PendingReplies {
   struct Entry {
     ReplyRoute m_route;    // 等候结果的原观察连接。
     TimePoint m_deadline;  // 本地单调时钟截止点。
+    bool m_submitted = false;  // 原输入连接已接管，断开后无法确认执行结果。
   };
 
   // 将超时通知失败限制在原连接，其他查询继续处理。

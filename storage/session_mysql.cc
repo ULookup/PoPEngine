@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "storage/database_access.h"
+
 namespace pop {
 namespace {
 
@@ -23,6 +25,7 @@ std::string Setting(std::string_view prefix, const char* field,
 
 std::unique_ptr<MYSQL, decltype(&mysql_close)> OpenSessionMysql(
     std::string_view env_prefix) {
+  DatabaseAccess::Require();
   const auto port_text = Setting(env_prefix, "PORT", "3306");
   unsigned port = 0;
   const auto* end = port_text.data() + port_text.size();

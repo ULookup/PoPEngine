@@ -47,7 +47,7 @@ def public_call(client, rid, domain, command_dict, *, chat=False, expected="DONE
     """以本连接已选角色请求，应用层幂等键来自具体命令。"""
     payload = codec("encode", json.dumps(dict(request_id=rid, **{domain: command_dict})).encode())
     kind = "CHAT_COMMAND" if chat else "PUBLIC_COMMAND"
-    fields = (f"protocol_id: 1 message_type: {kind} payload_length: {len(payload)} "
+    fields = (f"protocol_id: 1 message_type: {kind} receipt_id: {client.receipt(kind)} payload_length: {len(payload)} "
               f"payload: {quoted(payload)}")
     frame = client.protocol.convert("encode", "Envelope", fields.encode())
     if client.quic:

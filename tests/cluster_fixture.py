@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 
 @contextmanager
-def isolated_world(cluster_store):
-    """随机回环端口及独占数据卷只服务本次运行，完成后释放整组资源。"""
+def isolated_world(cluster_store, *, world_override=None):
+    """使用独占数据卷和随机回环端口，允许调用方指定本实例的网络和挂载。"""
     repo = Path(__file__).resolve().parents[1]
     project = "pop5-" + uuid.uuid4().hex[:12]
     secrets_env = dict(POP_DB_PASSWORD=secrets.token_hex(24),
@@ -24,6 +24,9 @@ def isolated_world(cluster_store):
         def run(*args, **kwargs):
             return subprocess.run([*compose, *args], check=True, timeout=135,
                                   text=True, **kwargs)
+
+        if world_override is not None:
+            compose.extend(["-f", str(world_override)])
 
         def port(service, number):
             line = run("port", service, str(number), capture_output=True).stdout.strip()

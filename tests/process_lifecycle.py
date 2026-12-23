@@ -128,7 +128,7 @@ def worker_config(spaces):
         "max_age_ms": 100,
         "per_source": 1,
     }
-    queues = dict.fromkeys(("control", "input", "result", "background"), budget)
+    queues = {lane: budget.copy() for lane in ("control", "input", "result", "background")}
     return {
         "role": "game_worker",
         "log_entries": 32,

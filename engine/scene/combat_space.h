@@ -11,6 +11,7 @@
 
 #include "engine/runtime/mailbox.h"
 #include "engine/scene/combat_action.h"
+#include "engine/scene/combat_effects.h"
 #include "engine/scene/economy.h"
 #include "engine/scene/observer_view.h"
 #include "engine/scene/phase_queries.h"
@@ -49,7 +50,92 @@ struct CombatActor {
   Id m_killer = 0;                       // 待结算死亡的致死源实体标识。
   LifeReward m_pendingReward{};          // 首次致死时固定的奖励与受益角色。
   bool m_deathSubmitted = false;         // 该死亡已获准由世界分片提交或重试。
+  // 由 Scene 在绑定或控制切换的同一步更新。失联留场仍可受击。
+  unsigned m_control = 0;
+
+  // 当前连接正在重建场景或已经冻结离场时，实体不阻挡、不承伤。
+  bool protectedFromContact() const { return m_control == 2 || m_control == 4; }
+
   Id m_lastAction = 0;                   // 最近一次成功受理的游戏动作标识。
+};
+
+// 起手冻结的规则和 Lua 结果。需要持久事务的接触不提前改写临时生命值。
+struct ContactSkill {
+  EntityBinding m_source;   // 原会话与角色代次，重绑后旧动作不可执行。
+  Id m_request;             // 关联原单的起手号。
+  Id m_life;                // 游戏生命代次，复活后作废。
+  ActionRule m_rule;        // 生效时点、收势与索敌参数。
+  RuleCast m_effect;        // 本段原始效果，按现场格挡与免伤修正。
+  // 服务器单调时间，保留在两个模拟步之间完成操作的能力。
+  Milliseconds delay() const { return TICK_STEP * static_cast<int>(m_rule.m_delayTicks); }
+  Milliseconds recovery() const { return TICK_STEP * static_cast<int>(m_rule.m_cooldownTicks); }
+};
+
+// 保留本次动作已冻结的各段。由角色所属的 Scene 独占，技能切换、取消和死亡时清理。
+class SkillExecution {
+ public:
+  // 两段共用单调时钟起点。连续动作的后段不能靠重新起手延长时限。
+  void begin(ContactSkill first, std::optional<ContactSkill> second, TimePoint now) {
+    m_first = first;
+    m_second = second;
+    m_start = now;
+    m_following = false;
+  }
+  // 断线、打断与终段完成后丢弃原执行权，已提交的原单仍由持久层查回。
+  void cancel() { *this = {}; }
+  // 到期时复核起手冻结的身份。后续段不再依赖网络完成包。
+  bool matches(EntityBinding binding, Id life, Id root) const {
+    return root && m_first.m_source == binding && m_first.m_life == life &&
+           m_first.m_request == root;
+  }
+  // 必须先完成前段判定，再开放下段。任何一段被反制均结束本次动作。
+  bool advance(bool deflected) {
+    if (deflected || !m_second || m_following) return false;
+    m_following = true;
+    return true;
+  }
+  bool following() const { return m_following; }  // 是否正在等待后段。
+  const ContactSkill& current() const { return m_following ? *m_second : m_first; }
+  // 每段以原起点加绝对偏移，上一段执行和回传耗时不计入。
+  TimePoint due() const { return m_start + current().delay(); }
+
+ private:
+  ContactSkill m_first{};                // 原单与起手效果。
+  std::optional<ContactSkill> m_second;   // 后段效果。
+  TimePoint m_start{};                   // 服务端受理时刻。
+  bool m_following = false;               // 前段已完成且有下一段。
+};
+
+// 接触检测只读取值快照。中心圆用于落点，条带沿施法者运动路径，扇形角为零时检查射线。
+struct ContactVolume {
+  Position m_origin;       // 施法者的脚底坐标。
+  Position m_center;       // 落点或扫掠范围中心。
+  Position m_start;        // 视线检测起点。
+  float m_x, m_z;          // 单位朝向。
+  float m_range;           // 水平距离，米。
+  float m_halfArc;         // 半角，弧度。
+  float m_pitch;           // 仰角，弧度。
+  float m_span, m_drift;   // 条带纵向长度和横向位移。
+  float m_halfWidth;       // 条带半宽，米。
+  bool m_radial;           // 圆形落点。
+  bool m_ranged;           // 按射线高度检查身体。
+};
+
+// 同一次接触的目标生命周期与碰撞体。可表示角色以及游戏自行管理的遭遇对象。
+struct ContactTarget {
+  Id m_id;                    // 目标实体。
+  Id m_life;                  // 目标生命代次。
+  Position m_at;              // 当前脚底坐标。
+  float m_radius, m_height;   // 碰撞半径与高度。
+  float m_aimHeight;          // 近战遮挡检测的目标高度。
+  bool m_external;            // 目标由场景的遭遇模块维护。
+};
+
+// 精筛结果交还 Scene 处理自定义遮挡与反制，工作线程不改动角色。
+struct ContactHit {
+  ContactTarget m_target;  // 候选值副本。
+  Position m_end;          // 遮挡检测终点。
+  float m_distance;        // 到施法者的水平距离。
 };
 
 // 一场战斗的唯一可变状态，Scene 在实例存活期间独占调用。
@@ -68,6 +154,28 @@ class CombatSpace {
   bool bind(EntityBinding binding, Position position,
             const CombatDefaults& defaults, Id character = 0);
 
+  // 在本场同一提交点接收场景控制变更。不能跨绑定修改他人状态。
+  void setPresence(EntityBinding binding, unsigned control, Position at);
+
+  // 地形和载具只更新空间索引与体力，返回当前权威生命用于发布。
+  int syncActor(EntityBinding binding, Position at, int resource);
+
+  // 仅新生命和首次装载调用。后续接触只在当前生命上按序应用增量。
+  void beginLife(EntityBinding binding, int health);
+  int applyContact(EntityBinding binding, int delta, int maximum);
+
+  // 带持久回执的动作与普通动作共用规则执行器。冻结效果，交由当前场分段接触。
+  std::optional<ContactSkill> prepareContact(
+      SpaceRules& rules, EntityBinding source, Id request, Id life, Id action,
+      int health, int resource, float aim_x, float aim_z);
+
+  // 只读阶段精筛候选，不依赖客户端可见集。合法目标随后由场景顺序结算。
+  std::vector<Id> contactCandidates(const ContactSkill& skill, Position center,
+                                    float radius) const;
+  // 同步等待本次只读阶段完成。稳定按距离和实体号返回，单目标技能也要考虑遮挡。
+  std::vector<ContactHit> resolveContacts(const ContactVolume& volume,
+                                          std::span<const ContactTarget> targets);
+
   // 游戏规则选择携带的临时状态；冻结与移除在同一个场景安全点。
   std::string depart(EntityBinding binding, Tick tick,
                      const CombatDefaults& rules);
@@ -80,7 +188,8 @@ class CombatSpace {
 
   // 生命周期登记、死亡终态和初次恢复期间不运行该角色的移动脚本。
   bool canMove(Id entity) const {
-    return !m_recovering && m_actors.at(entity).m_life == LifeState::Alive;
+    const auto& actor = m_actors.at(entity);
+    return !m_recovering && !actor.m_control && actor.m_life == LifeState::Alive;
   }
 
   // 刚提交步的真实工作量和单调时钟耗时。
@@ -172,6 +281,10 @@ class CombatSpace {
   // 校验资源、运行受保护的规则并提交成功的回调和临时消耗。
   InputResult cast(const CombatAction& action, Tick tick, SpaceRules& rules,
                    CombatActor& actor);
+
+  // 共用施法校验与 Lua 调用，不能在此修改生命、资源或推进下一段。
+  std::optional<RuleCast> evaluateCast(const CombatAction& action, Tick tick,
+                                      SpaceRules& rules, int health, int resource);
 
   // 执行已确认的生效阶段。需下步推进的效果加入有界的在途集合。
   void resolve(Effect effect, Tick tick, const CombatDefaults& defaults);

@@ -1,13 +1,15 @@
-// 声明每个 Space 的有界邮箱，以及控制请求、连续输入、计算任务和结果的消息类型。
-// 投递方通过返回值区分受理、合并和拒绝。
+// 声明每个 Space 的有界邮箱。连续输入按可信绑定和模拟步保留，
+// 离散动作、控制请求、计算任务和结果各自遵守原通道限额。
 
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,23 +21,26 @@
 #include "engine/core/types.h"
 #include "engine/scene/combat_action.h"
 #include "engine/spatial/spatial_map.h"
+#include "godogs/foot_state.h"
 
 namespace pop {
 
-// 每个 Space 的消息通道。枚举顺序也是队列和预算数组的下标。
+// 每个 Space 的消息通道。前四项对应部署预算，后两项各继承控制通道限额。
 enum class Lane {
   Control,    // 由 Scene 分片处理、需要返回终态的控制请求。
-  Input,      // 由 Scene 分片在 Tick 中采纳的连续控制输入。
+  Input,      // 分片按步收取的连续控制输入和独立排队的离散动作。
   Result,     // 计算线程回投给 Scene 分片、等待校验的结果。
-  Background  // Scene 分片派发给计算线程的只读任务。
+  Background,  // Scene 分片派发给计算线程的只读任务。
+  Skill,       // 战斗意图，独立于快照和经济队列。
+  Mining       // 业务取证、结果安装和观察。
 };
 
 // 一次投递的即时结果。消息入队后仍要等待消费者处理。
 enum class Admission {
   Accepted,     // 新增了一条待处理消息。
-  Merged,       // 新输入已替换队列中同一绑定的旧输入。
-  Full,         // 入队或替换会超过本通道的条数或字节上限。
-  Stale,        // 输入序号小于或等于同一绑定已排队的序号。
+  Merged,       // 新输入已替换同一绑定、同一计划步的旧输入。
+  Full,         // 超过该绑定或消息通道的条数或字节上限。
+  Stale,        // 输入不属于已安装的绑定，或提交的序号已经过时。
   Expired,      // 投递时已达到队列年龄上限或输入有效期。
   Invalid,      // 创建时间在未来，或绑定、输入序号、计算函数无效。
   Closed,       // 邮箱已关闭投递入口。
@@ -105,6 +110,7 @@ struct BindEntity {
   std::optional<Id> m_ownerEpoch{};
   // 可信入场方选定的出生位置（米）；仅创建新的实体生命周期时使用。
   std::optional<Position> m_spawn{};
+  FootState m_stance{};  // 可信存档的身体朝向与静止姿态，新角色使用默认站姿。
 };
 
 // 计算函数只接收任务自有的只读快照，返回独立的结果数据。
@@ -207,12 +213,21 @@ class Mailbox {
   // 用四个通道各自的预算创建一个可以立即接收消息的空邮箱。
   explicit Mailbox(Budgets budgets);
 
-  // 按消息内容选择通道，以 now 检查有效期，返回当次入队或合并结果。
-  Admission post(Message message, TimePoint now);
+  // 仅分片可安装控制绑定。保留未变化的输入，锁外通知已失效的请求。
+  // next_tick 是尚未收取输入的首个计划截止点，epoch 为零时关闭全场控制。
+  void setInputBindings(Id epoch, TimePoint next_tick,
+                        std::span<const EntityBinding> bindings);
 
-  // 取出创建时间不晚于 cutoff 的消息，每个来源最多取其配额条数。
+  // 按通道加锁后确定可写时间。显式传入单调时刻时使用调用方的时钟。
+  Admission post(Message message, std::optional<TimePoint> at = {});
+
+  // 普通队列按来源限额取件。连续输入只取本步候选，每个绑定的候选
+  // 连续排列，由分片在当前控制权限下选出至多一条。
   // 过期项也随批次返回，以 now 判定是否过期。
   std::vector<Delivery> take(Lane lane, TimePoint now, TimePoint cutoff);
+
+  // 仅供本场决定是否提前结束分区等待。取件仍须经过控制屏障。
+  bool hasSkill() const;
 
   // 返回 lane 在 now 时刻的占用、最老消息年龄与累计计数的副本。
   QueueStats stats(Lane lane, TimePoint now) const;
@@ -224,15 +239,45 @@ class Mailbox {
   std::size_t cancelRemaining();
 
  private:
+  // 裁定与作业使用独立的计数和字节预算，保留旧部署的限额。
+  const QueueBudget& budget(Lane lane) const;
+
   // 单个通道的排队消息与计数，由邮箱的互斥锁保护。
   struct Queue {
     std::deque<Message> m_items;  // 待取消息按入队顺序排列，合并时原位替换。
     QueueStats m_stats;           // 预算占用字节与事件计数，随入队和出队更新。
   };
 
+  // 记录可用于模拟的计划步。消息的原始创建时间仍用于检查队列年龄。
+  struct InputSample {
+    TimePoint m_cutoff;  // 不早于写入时刻的首个未读取模拟步。
+    Message m_message;   // 原始输入、追踪信息和唯一的终态回执。
+  };
+
+  // 模拟分片设置受控实体的代次。生产者只能写入已有绑定的待选状态。
+  struct PendingInputs {
+    EntityBinding m_binding{};           // 已安装的实体、生命和会话代次。
+    std::vector<InputSample> m_items{};  // 有界的待选状态，按计划步收取。
+    std::size_t m_bytes = 0;             // 仅此绑定占用的消息字节。
+  };
+
+  // 按尚未取件的首个截止点划分模拟步，恰好落在步界上的输入归入该步。
+  TimePoint inputCutoff(TimePoint received) const;
+
+  // 在输入锁内取出符合本步计划的状态，分片解锁后再校验实际控制权。
+  void takeInputs(std::vector<Delivery>& deliveries, TimePoint now,
+                  TimePoint cutoff);
+
+  // 下列状态由 Lane::Input 的锁保护，禁止接收线程访问分片实体。
+  Id m_inputEpoch = 0;                  // 允许写入控制状态的场景归属代次。
+  TimePoint m_nextInput{};              // 尚未读取的首个计划步截止时刻。
+  std::map<Id, PendingInputs> m_inputs;  // 每个已绑定实体独立占用额度。
+
   Budgets m_budgets;              // 各通道的容量、最大年龄和来源配额。
-  mutable std::mutex m_mutex;     // 保护队列、计数和投递入口的关闭状态。
-  std::array<Queue, 4> m_queues;  // 各通道独立的队列，按 Lane 下标访问。
+  static constexpr std::size_t LANES = 6;
+  mutable std::array<std::mutex, LANES> m_locks;  // 每通道单独加锁。
+  std::array<Queue, LANES> m_queues;  // 各通道独立的队列，按 Lane 下标访问。
+  std::atomic_size_t m_barriers{};  // 仍待处理的控制权或交接消息数量。
   bool m_closed = false;          // 为真时，后续 post 返回 Closed。
 };
 

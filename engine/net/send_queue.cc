@@ -2,8 +2,11 @@
 #include "engine/net/send_queue.h"
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <utility>
+
+#include "engine/core/log.h"
 
 namespace pop {
 
@@ -14,8 +17,7 @@ void SendQueue::open(std::function<void(bool)> schedule) {
   m_schedule = std::move(schedule);
 }
 
-SendStatus SendQueue::push(WireBytes payload,
-                           std::optional<std::uint64_t> replace_key,
+SendStatus SendQueue::push(WireBytes payload, SendOptions options,
                            FullQueueAction on_full) {
   std::lock_guard lock(m_mutex);
   if (!m_schedule) {
@@ -25,23 +27,56 @@ SendStatus SendQueue::push(WireBytes payload,
     return SendStatus::TooLarge;
   }
 
+  const auto replace_key = options.m_key;
   auto replace = m_items.end();
   if (replace_key) {
-    auto first = m_items.begin();
-    if (m_writing) {
-      ++first;
-    }
+    auto first = std::next(m_items.begin(), m_writing);
     replace = std::find_if(first, m_items.end(), [&](const Item& item) {
       return item.m_key == replace_key;
     });
   }
 
   const auto size = STREAM_PREFIX_BYTES + payload.size();
+  // 位姿写项不会占用收件通知的单独计数。拥塞时仍为正式回执保留空间。
+  if (options.m_received &&
+      (m_items.size() + 1 >= m_limits.m_queueEntries - m_limits.m_queueEntries / 8 ||
+       m_bytes + size > m_limits.m_queueBytes - m_limits.m_queueBytes / 8 ||
+       std::count_if(m_items.begin(), m_items.end(), [](const Item& item) {
+         return item.m_notification;
+       }) >= 4)) {
+    return SendStatus::Full;
+  }
+  // 分片在一个模拟步结束时集中回送结果。仅拼接队尾未借出的同类帧，
+  // 不等待更多回执、不越过其他消息、不改变帧边界。所有长度前缀均计费。
+  constexpr std::size_t MAX_RECEIPTS = 64;
+  constexpr std::size_t MAX_RECEIPT_BYTES = 4096;
+  const bool receipt = options.m_workerReceipt && !replace_key;
+  if (receipt && m_items.size() > m_writing &&
+      size <= m_limits.m_queueBytes - m_bytes) {
+    auto& tail = m_items.back();
+    if (tail.m_receipts && tail.m_receipts < MAX_RECEIPTS &&
+        tail.m_wire->size() + size <= MAX_RECEIPT_BYTES) {
+      const auto frame = EncodeStreamFrame(payload);
+      tail.m_wire->insert(tail.m_wire->end(), frame.begin(), frame.end());
+      ++tail.m_receipts;
+      m_bytes += size;
+      return SendStatus::Queued;
+    }
+  }
   const auto other_bytes =
       m_bytes - (replace == m_items.end() ? 0 : replace->m_wire->size());
   if ((replace == m_items.end() && m_items.size() >= m_limits.m_queueEntries) ||
       size > m_limits.m_queueBytes - other_bytes) {
-    if (!replace_key && on_full == FullQueueAction::Close) {
+    if (!replace_key && !options.m_received &&
+        on_full == FullQueueAction::Close) {
+      const auto oldest = m_items.empty() ? Clock::duration::zero()
+                                          : Clock::now() - m_items.front().m_queued;
+      LOG_ERROR(
+          "event=tls_reliable_queue_full entries={} limit={} bytes={} "
+          "incoming={} byte_limit={} writing={} oldest_us={}",
+          m_items.size(), m_limits.m_queueEntries, m_bytes, size,
+          m_limits.m_queueBytes, m_writing,
+          std::chrono::duration_cast<std::chrono::microseconds>(oldest).count());
       auto schedule = std::move(m_schedule);
       m_schedule = {};
       schedule(true);
@@ -56,12 +91,14 @@ SendStatus SendQueue::push(WireBytes payload,
     // 新状态排到已入队的可靠事件之后。
     std::rotate(replace, std::next(replace), m_items.end());
     m_items.back().m_wire = std::move(frame);
+    m_items.back().m_queued = Clock::now();
     m_bytes = other_bytes + size;
     return SendStatus::Merged;
   }
 
   const bool idle = m_items.empty();
-  m_items.push_back({replace_key, std::move(frame)});
+  m_items.push_back({replace_key, std::move(frame), receipt ? 1u : 0u,
+                     options.m_received, Clock::now()});
   m_bytes += size;
   if (idle) {
     m_schedule(false);
@@ -74,8 +111,30 @@ std::shared_ptr<const WireBytes> SendQueue::beginWrite() {
   if (!m_schedule || m_writing || m_items.empty()) {
     return {};
   }
-  m_writing = true;
-  return m_items.front().m_wire;
+  // 同类帧按原顺序交给一次 TLS 异步写，不等待新消息。相邻位姿在同一
+  // 写操作中仍保持独立的实体键和长度，借出后不可再替换。
+  constexpr std::size_t MAX_WRITE_BYTES = 16 * 1024;
+  std::size_t bytes = 0;
+  for (const auto& item : m_items) {
+    if (item.m_key.has_value() != m_items.front().m_key.has_value() ||
+        item.m_wire->size() > MAX_WRITE_BYTES - bytes)
+      break;
+    bytes += item.m_wire->size();
+    ++m_writing;
+  }
+  if (m_writing <= 1) {
+    m_writing = 1;
+    return m_items.front().m_wire;
+  }
+  auto batch = std::make_shared<WireBytes>();
+  batch->reserve(bytes);
+  for (std::size_t i = 0; i < m_writing; ++i) {
+    const auto& frame = *m_items[i].m_wire;
+    batch->insert(batch->end(), frame.begin(), frame.end());
+    m_items[i].m_wire.reset();
+  }
+  m_items.front().m_wire = batch;
+  return batch;
 }
 
 bool SendQueue::finishWrite() {
@@ -84,8 +143,10 @@ bool SendQueue::finishWrite() {
     return false;
   }
   m_bytes -= m_items.front().m_wire->size();
-  m_items.pop_front();
-  m_writing = false;
+  while (m_writing) {
+    m_items.pop_front();
+    --m_writing;
+  }
   return !m_items.empty() && static_cast<bool>(m_schedule);
 }
 
@@ -93,7 +154,7 @@ void SendQueue::close() {
   std::lock_guard lock(m_mutex);
   m_schedule = {};
   m_items.clear();
-  m_writing = false;
+  m_writing = 0;
   m_bytes = 0;
 }
 

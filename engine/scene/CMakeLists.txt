@@ -1,4 +1,4 @@
-# 编译 Scene 的战斗裁定与私有检查点，供本地 GameWorker 和恢复工具使用。
+# 编译场景战斗裁定与独立检查点。区域消息与 realtime 消息统一在 pop_runtime 中生成。
 set(checkpoint_schema "${CMAKE_CURRENT_SOURCE_DIR}/space_checkpoint.proto")
 add_custom_command(
   OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/space_checkpoint.pb.cc"

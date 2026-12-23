@@ -1,0 +1,129 @@
+// Worker 用受信绑定与场景决定请求 Platform 执行固定业务，数据库接口仅在 Platform 内可见。
+syntax = "proto3";
+package pop.session;
+
+import "realtime.proto";
+import "session_rpc.proto";
+
+// 部署内的角色事务与场景经济接口，仅由后台调用。
+service WorldStore {
+  // 由受信现场资格及原请求得到本次交易结果。
+  rpc Trade(TradeCommand) returns (pop.wire.MiningReply);
+  // 一致只读视图，不执行初始化或到期业务。
+  rpc PlayerView(CharacterPresence) returns (pop.wire.MiningReply);
+  // 查询或记录失联、重绑和离场。
+  rpc RecordPresence(PresenceCommand) returns (PresenceState);
+  // 确认离场后按原会话结算护送。
+  rpc EscortLeave(CharacterPresence) returns (EscortResult);
+  // 按原交接号提交整车和乘员的共同决定。
+  rpc Truck(TruckCommand) returns (TruckDecision);
+  // 在同一次后台轮询内按序处理出生、死亡、效果决定和恢复。
+  rpc SyncEconomy(EconomySync) returns (EconomyPage);
+}
+
+// 现场证据来自当前 Worker。由 Platform 按原单号与资产版本复核。
+message TradeCommand {
+  CharacterPresence call = 1;  // 已认证的身份、会话代次与原始操作。
+  bool eligible = 2;           // 现场是否允许操作。
+  string reason = 3;           // 首次拒绝原因。
+  string scene_facts = 4;      // 原存储过程使用的场景取证结果。
+}
+
+// 从同一次冻结取得脚底坐标、姿态和可能包含二进制的生命摘要。
+message PresenceCommand {
+  CharacterPresence call = 1;  // event 为本次查询或记录动作。
+  string instance = 2;         // 查询时允许尚未建立角色绑定。
+  float x = 3;                 // 脚底 X，米。
+  float y = 4;                 // 脚底 Y，米。
+  float z = 5;                 // 脚底 Z，米。
+  float yaw = 6;               // 身体朝向，度。
+  float pitch = 7;             // 俯仰角，度。
+  uint32 stance = 8;           // 持久姿态位。
+  bytes offline_state = 9;     // 离场生命摘要，最多 128 字节。
+}
+
+// 查询与提交共用原有会话状态语义。未知结果通过原号重查。
+message PresenceState {
+  bool ok = 1;          // 本次查询或提交成功。
+  uint64 epoch = 2;     // 角色当前会话代次。
+  bool left = 3;        // 该主动离场请求已经提交。
+  uint32 control = 4;   // 原会话控制状态。
+  uint64 space = 5;     // 实际所在或上次离开的场景。
+  int64 deadline = 6;   // 首次失联截止，Unix 毫秒。
+  float x = 7;          // 脚底 X，米。
+  float y = 8;          // 脚底 Y，米。
+  float z = 9;          // 脚底 Z，米。
+}
+
+// 只有确认完成后才能从现场移除角色。
+message EscortResult {
+  bool committed = 1;  // 本会话离场护送处理已提交。
+}
+
+// 交接号取自 call.entry.request，源场景代次取自绑定。
+message TruckCommand {
+  CharacterPresence call = 1;  // 源场景、受信绑定和原交接号。
+  pop.wire.VehiclePose car = 2; // 冻结时的整车、货舱和乘员。
+  uint64 destination_epoch = 3; // 目标场景承载代次。
+}
+
+// 只有明确拒绝才可撤销冻结。
+message TruckDecision {
+  // 持久化结果未知时沿用原号继续查询。
+  enum State {
+    UNKNOWN = 0;    // 结果未知。
+    REJECTED = 1;   // 已决定不交接。
+    COMMITTED = 2;  // 已提交整车交接。
+  }
+  State state = 1;  // 原单终态。
+}
+
+// 注册出生时 life_id 为空，确认死亡时使用首次登记的稳定标识。
+message EconomyLife {
+  uint64 entity = 1;      // 当前 NPC。
+  uint64 generation = 2;  // 实体出生代次。
+  string life_id = 3;     // 持久生命标识。
+  uint64 recipient = 4;   // 领奖角色，零表示无奖励。
+  uint64 item = 5;        // 奖励物品。
+  uint64 quantity = 6;    // 奖励数量。
+}
+
+// 已扣除道具的场景生效或取消决定。
+message EconomyProposal {
+  string operation = 1;  // 原道具操作号。
+  bool apply = 2;        // 是否已决定生效。
+  int32 health = 3;      // 确定生效后的绝对生命值。
+}
+
+// 每轮每个场景最多提交一笔生命周期和一笔效果决定，分别按原号提交。
+message EconomySync {
+  uint64 space = 1;              // 当前经济场景。
+  uint64 owner_epoch = 2;        // 场景承载代次。
+  string instance = 3;           // Worker 身份。
+  EconomyLife life = 4;          // 本次登记或结算，允许无请求。
+  EconomyProposal proposal = 5;  // 本次场景决定，允许无请求。
+  bool read_page = 6;            // 当前恢复页已消耗完毕。
+  uint64 after_sequence = 7;     // 最近已安装记录的序号，首次为零。
+}
+
+// 一条场景恢复记录。已离开的上一代仅推进水位。
+message EconomyRecord {
+  string operation = 1;   // 原道具操作号。
+  uint64 character = 2;   // 目标角色。
+  uint64 generation = 3;  // 实体代次。
+  uint64 item = 4;        // 道具编号。
+  uint64 quantity = 5;    // 操作数量。
+  uint64 sequence = 6;    // 世界提交序号，待决定时为零。
+  int32 health = 7;       // 已提交的绝对生命值。
+  bool apply = 8;         // 需要把结果应用到本次入场。
+}
+
+// 各项操作独立确认，场景仅在收到有效恢复页后推进本地游标。
+message EconomyPage {
+  string life_id = 1;                    // 已登记的生命，未确认时为空。
+  bool dead = 2;                         // 已确认死亡。
+  bool effect_committed = 3;             // 已确认本次效果决定。
+  repeated EconomyRecord decisions = 4;  // 按提交序号排列的一页决定。
+  EconomyRecord pending = 5;             // 仅追平后提供首笔待决定操作。
+  bool page_ready = 6;                   // 区分空页与读取失败。
+}

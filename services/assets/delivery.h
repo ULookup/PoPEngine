@@ -1,5 +1,4 @@
-// 启停由 GameWorker 持有的资产消息泵。所有 Broker
-// 和数据库等待位于基础设施线程。
+// 管理资产消息泵，所有 Broker 和数据库等待位于基础设施线程。
 #pragma once
 
 #include <memory>
@@ -14,5 +13,6 @@ class AssetDelivery {
 };
 
 // 读取当前 World 和角色分片的连接配置。未配置 AMQP URI 时返回空指针。
+// 空实例供 Platform 按角色库当前归属投递，非空时只处理该 Worker 持有的角色。
 std::unique_ptr<AssetDelivery> StartAssetDelivery(const std::string& instance);
 }  // namespace pop

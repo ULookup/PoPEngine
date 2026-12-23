@@ -22,7 +22,7 @@ CREATE PROCEDURE IF NOT EXISTS pop_move_player(IN op VARCHAR(12), IN args JSON)
 SQL SECURITY INVOKER
 BEGIN
   DECLARE xid,caller,holder,src,dst,owner_id VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin;
-  DECLARE candidate,revision,term,who,epoch,prior BIGINT UNSIGNED;
+  DECLARE candidate,revision,term,who,epoch,prior,moved_character BIGINT UNSIGNED;
   DECLARE expiry DATETIME(6);
   DECLARE result JSON;
   DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
@@ -62,6 +62,12 @@ BEGIN
           OR dst IS NULL OR dst='' OR dst=src OR xid IS NULL OR xid=''
           OR EXISTS(SELECT 1 FROM player_worker_drain WHERE instance_id=dst) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='player owner fenced';
+      END IF;
+      -- 与选角、入场使用相同锁序。只有实际转属才独占该角色的会话行，
+      -- 允许已持有共享会话锁的短事务在旧写权下先完成受理。
+      SELECT character_id INTO moved_character FROM player_character WHERE character_id=who FOR UPDATE;
+      IF moved_character IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='player identity missing';
       END IF;
       INSERT INTO player_transfer(transfer_id,character_id,source_instance,target_instance,old_epoch,control_term)
         VALUES(xid,who,src,dst,epoch,term);

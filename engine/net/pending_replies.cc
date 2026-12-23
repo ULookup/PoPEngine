@@ -28,6 +28,28 @@ Id PendingReplies::reserve(Id client_id, SpaceId space, const SendFrame& send,
   return request;
 }
 
+void PendingReplies::submitted(Id request) {
+  std::lock_guard lock(m_mutex);
+  auto it = m_entries.find(request);
+  if (it != m_entries.end()) it->second.m_submitted = true;
+}
+
+void PendingReplies::disconnected() {
+  std::map<Id, Entry> lost;
+  {
+    std::lock_guard lock(m_mutex);
+    for (auto it = m_entries.begin(); it != m_entries.end();) {
+      auto current = it++;
+      if (current->second.m_submitted) lost.insert(m_entries.extract(current));
+    }
+  }
+  if (lost.empty()) return;
+  m_changed.notify_one();
+  for (const auto& [request, entry] : lost) {
+    reportTimeout(entry.m_route, request);
+  }
+}
+
 std::optional<ReplyRoute> PendingReplies::take(
     Id request, SpaceId space, std::optional<Id> expected_client,
     bool final_page) {

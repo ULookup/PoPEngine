@@ -17,10 +17,14 @@ message PlayerLocation {
   uint32 port = 2;  // 目标 Worker 登记的 Player RPC 端口。
 }
 service Player {
+  // 内部 mTLS 端口复用认证，异步入口不占用同步 Player RPC 和角色执行线程。
+  rpc Realtime(CharacterPresence) returns (pop.wire.SessionResult);
   rpc Locate(Entry) returns (PlayerLocation);
   rpc Select(Entry) returns (Outcome);
   rpc Authorize(PublicCall) returns (Outcome);
   rpc Claim(PublicCall) returns (pop.business.Reply);
+  // Gateway 根据物理连接和已安装基线提交人物生命周期事件。
+  rpc Presence(CharacterPresence) returns (pop.wire.SessionResult);
   rpc Enter(Entry) returns (Outcome);
   rpc Asset(PlayerAsset) returns (pop.wire.AssetReceipt);
 }
@@ -38,6 +42,14 @@ message Ticket { bytes value = 1; }
 message Identity { uint64 account = 1; }
 
 // Gateway 从当前连接补全身份；资产命令的路由与场景输入通道独立。
+message CharacterPresence {
+  pop.wire.MiningRequest mining = 5; // 仅携带操作意图，会话取自网关。
+  Entry entry = 1;             // 已认证账号、目标角色、原请求号及场景。
+  Route binding = 2;           // 仅由网关从实际路由填入，查询允许留空。
+  uint32 event = 3;            // 0 查询，1 失联，2 恢复，3 到期，4 离场。
+  int64 deadline_unix_ms = 4;  // 首次失联后不可延长。
+}
+
 message PlayerAsset {
   uint64 account = 1;
   uint64 character = 2;

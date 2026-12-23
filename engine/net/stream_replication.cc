@@ -209,6 +209,7 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
       block.set_pose_tick(now);
     }
     if (pose) {
+      if (pose->has_foot()) *block.mutable_foot() = pose->foot();
       block.set_coarse(!slot.m_fine);
       block.set_health(pose->health());
       block.set_death_pending(pose->death_pending());

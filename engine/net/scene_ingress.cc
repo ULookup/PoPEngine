@@ -172,16 +172,21 @@ std::unique_ptr<NetworkListener> StartSceneIngress(const SceneNetwork& config,
       [&worker, instance, fixture = config.m_fixture](WireBytes bytes,
                                                       SendFrame send) {
         auto envelope = DecodeFrame(bytes);
-        if (envelope && envelope->message_type() == wire::ROUTED_ACTION) {
-          PostAction(worker, instance, *envelope, send);
-          return;
-        }
         if (envelope && envelope->message_type() == wire::OBSERVER_QUERY) {
           ServeObserverQuery(*envelope, instance, worker, send);
           return;
         }
         if (envelope && envelope->message_type() == wire::STATE_QUERY) {
           ServeStateQuery(*envelope, instance, fixture, worker, send);
+          return;
+        }
+        // 只有同一内部连接的执行回执可以拼帧。状态流和客户端收件独立。
+        send = [reply = std::move(send)](WireBytes bytes, SendOptions options) {
+          options.m_workerReceipt = true;
+          return reply(std::move(bytes), std::move(options));
+        };
+        if (envelope && envelope->message_type() == wire::ROUTED_ACTION) {
+          PostAction(worker, instance, *envelope, send);
           return;
         }
         if (envelope && envelope->message_type() != wire::INPUT_BATCH) {

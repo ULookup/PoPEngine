@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <map>
@@ -26,6 +27,7 @@
 #include "engine/scene/phase_queries.h"
 #include "engine/scene/scene_shard.h"
 #include "engine/scene/space_management.h"
+#include "godogs/combat_delivery.h"
 #include "services/admission/player_queue.h"
 
 namespace pop {
@@ -275,12 +277,14 @@ class GameWorker::Runtime {
     }
 
     for (unsigned i = 0; i < config.m_sceneShards; ++i) {
+      auto wake = std::make_shared<ShardWake>();
+      m_sceneWakes.push_back(wake);
       m_threads.push_back(StartExecutionShard(
           "SceneService", i,
           [this, i, create_simulation, standby](lua_State* vm) {
             return initializeScene(i, create_simulation, vm, standby);
           },
-          failed));
+          failed, std::move(wake)));
     }
   }
 
@@ -295,12 +299,13 @@ class GameWorker::Runtime {
     return shard.submit(std::move(request), std::move(operation), deadline);
   }
 
-  // 入场与经济命令按相同的角色分片有序执行。
+  // 角色号同时确定所属分片和分片内的执行顺序，入场与经济命令共用该顺序。
   AdmissionCode runPlayerJob(Id character, std::function<void()> job,
                              std::size_t payload_bytes, TimePoint deadline) {
     if (m_players.empty()) return AdmissionCode::Retry;
-    return m_players[character % m_players.size()]->run(
-        std::move(job), payload_bytes, deadline).m_code;
+    return m_players[character % m_players.size()]
+        ->run(character, std::move(job), payload_bytes, deadline)
+        .m_code;
   }
 
   // 按只读 Space 路由表投递，以入口的单调时刻计量队列年龄。
@@ -310,10 +315,19 @@ class GameWorker::Runtime {
     if (it == m_channels.end()) {
       return Admission::UnknownSpace;
     }
-    auto now = Clock::now();
-    return it->second->m_mailbox.post(
-        {source, now, std::move(payload), std::move(trace), std::move(reply)},
-        now);
+    const auto* control = std::get_if<std::shared_ptr<SpaceManagement>>(&payload);
+    const bool interstep = control && *control &&
+                           IsInterstepAction((*control)->m_command.m_action);
+    // 用可信绑定分配原有每来源配额，防止一批查询耗尽公共管理源 0 的额度。
+    if (interstep && (*control)->m_command.m_members.size() == 1)
+      source = (*control)->m_command.m_members.front().m_binding.m_entity;
+    const auto now = Clock::now();
+    // 记录原始创建时刻。邮箱取得通道锁后再读时钟，排队不能延长有效期。
+    const auto admitted = it->second->m_mailbox.post(
+        {source, now, std::move(payload), std::move(trace), std::move(reply)});
+    if (interstep && admitted == Admission::Accepted)
+      m_sceneWakes.at(it->second->m_config.m_shard)->notify();
+    return admitted;
   }
 
   // 在所有者释放实例时完成资源回收。
@@ -430,6 +444,7 @@ class GameWorker::Runtime {
   std::map<SpaceId, std::unique_ptr<SpaceChannel>> m_channels;
   std::unique_ptr<ComputePool> m_compute;  // 为各 Scene 分片服务的计算池。
   std::vector<std::unique_ptr<PlayerQueue>> m_players;  // 配置启用的会话分片邮箱。
+  std::vector<std::shared_ptr<ShardWake>> m_sceneWakes;  // 与场景分片一一对应。
 
   std::mutex m_failureMutex;     // 串行化多个分片对运行异常的写入。
   std::exception_ptr m_failure;  // 分片记录的异常，等待线程结束后由 stop 报告。
@@ -473,6 +488,35 @@ AdmissionCode GameWorker::runPlayerJob(Id character, std::function<void()> job,
   return m_runtime->runPlayerJob(character, std::move(job), payload_bytes, deadline);
 }
 
+namespace {
+// 技能与管理路径共享同一消息计费规则，恢复包已单独计入。
+void PrepareCommand(SpaceManagement& request, SpaceCommand command) {
+  request.m_bytes += sizeof(SpaceManagement);
+  request.m_bytes += command.m_members.capacity() * sizeof(AvatarMember);
+  request.m_bytes += command.m_operation.capacity();
+  for (const auto& member : command.m_members)
+    request.m_bytes += member.m_carry.capacity();
+  if (command.m_rules) {
+    request.m_bytes += command.m_rules->dynamicBytes();
+  }
+  request.m_command = std::move(command);
+}
+}  // namespace
+
+Admission GameWorker::postSkill(
+    SpaceId space_id, SpaceCommand command,
+    std::function<void(SpaceCommandResult)> done) {
+  if (!done || !IsInterstepAction(command.m_action) ||
+      command.m_presence != Presence::Skill || command.m_members.size() != 1 ||
+      !command.m_members.front().m_carry.empty() || command.m_rules ||
+      !command.m_checkpoint.empty())
+    return Admission::Invalid;
+  auto request = std::make_shared<SpaceManagement>();
+  PrepareCommand(*request, std::move(command));
+  request->m_skill = std::move(done);
+  return m_runtime->post(space_id, 0, std::move(request), {});
+}
+
 SpaceCommandResult GameWorker::manageSpace(SpaceId space_id,
                                            SpaceCommand command) {
   auto request = std::make_shared<SpaceManagement>();
@@ -482,21 +526,42 @@ SpaceCommandResult GameWorker::manageSpace(SpaceId space_id,
         !image->ParseFromString(command.m_checkpoint)) {
       return {.m_error = "invalid checkpoint encoding"};
     }
+    // 接管只在恢复入口追齐旧代尚未执行的世界记录，运行中的场景不参与。
+    if (!DrainCombat(Clock::now() + std::chrono::seconds(2),
+                     {.m_space = space_id}))
+      return {.m_error = "previous owner settlement pending"};
+    if (std::getenv("GODOGS_MINING")) {
+      // 原检查点可能早于最后一条已经接管的世界事件。禁止安装半份现场。
+      try {
+        auto port = std::atomic_load(&g_combatPort);
+        if (!port) return {.m_error = "combat service unavailable"};
+        auto facts = port->recoverScene(space_id, command.m_epoch);
+        if (facts.empty()) return {.m_error = "scene recovery pending"};
+        image->mutable_godogs_world()->set_recovery_json(std::move(facts));
+      } catch (const std::exception&) {
+        return {.m_error = "scene recovery unavailable"};
+      }
+    }
     request->m_bytes = image->SpaceUsedLong();
     request->m_image = std::move(image);
     std::string{}.swap(command.m_checkpoint);
   } else if (!command.m_checkpoint.empty()) {
     return {.m_error = "unexpected checkpoint"};
+  } else if (command.m_action == SpaceAction::Activate &&
+             command.m_epoch == 1 && std::getenv("GODOGS_MINING")) {
+    // 新场没有恢复包，也必须在第一步前取得世界投影。重复激活不会覆盖活跃现场。
+    try {
+      auto port = std::atomic_load(&g_combatPort);
+      if (!port) return {.m_error = "combat service unavailable"};
+      request->m_initialWorld = port->recoverScene(space_id, command.m_epoch);
+      if (request->m_initialWorld.empty())
+        return {.m_error = "initial world not ready"};
+      request->m_bytes += request->m_initialWorld.capacity();
+    } catch (const std::exception&) {
+      return {.m_error = "initial world unavailable"};
+    }
   }
-  request->m_bytes += sizeof(SpaceManagement);
-  request->m_bytes += command.m_members.capacity() * sizeof(AvatarMember);
-  request->m_bytes += command.m_operation.capacity();
-  for (const auto& member : command.m_members)
-    request->m_bytes += member.m_carry.capacity();
-  if (command.m_rules) {
-    request->m_bytes += command.m_rules->dynamicBytes();
-  }
-  request->m_command = std::move(command);
+  PrepareCommand(*request, std::move(command));
   auto done = request->m_reply.get_future();
   const auto admission = m_runtime->post(space_id, 0, request, {});
   if (admission != Admission::Accepted) {
@@ -506,6 +571,20 @@ SpaceCommandResult GameWorker::manageSpace(SpaceId space_id,
     return {.m_error = "unknown"};
   }
   auto result = done.get();
+  // 快照依赖事实可靠接收。切换资产写权仍须等相关资产真正提交。
+  const auto action = request->m_command.m_action;
+  const auto until = Clock::now() + std::chrono::seconds(2);
+  if (result.m_ok && action == SpaceAction::Checkpoint) {
+    auto port = std::atomic_load(&g_combatPort);
+    if ((port && !port->recorded(space_id, result.m_epoch,
+                                 request->m_combatThrough, until)) ||
+        (!port && request->m_combatThrough))
+      return {.m_error = "combat receipt still pending"};
+  }
+  if (result.m_ok &&
+      (action == SpaceAction::Freeze || action == SpaceAction::DepartAvatar) &&
+      !DrainCombat(until, {.m_space = space_id}))
+    return {.m_error = "economic events still pending"};
   if (result.m_ok && request->m_image &&
       (request->m_command.m_action == SpaceAction::Checkpoint ||
        request->m_command.m_action == SpaceAction::Freeze)) {

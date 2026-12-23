@@ -1,10 +1,10 @@
-// Platform 处理已授权的公共业务，Player 执行角色会话与资产事务。
+// Player 串行协调授权，Platform 处理公共业务、角色会话和资产事务。
 #include "engine/session/public_services.h"
 
 #include <future>
 
+#include "engine/session/character_store.h"
 #include "services/admission/admission.h"
-#include "services/assets/assets.h"
 #include "services/community/community.h"
 #include "services/game_worker.h"
 #include "services/market/market.h"
@@ -137,7 +137,8 @@ grpc::Status PublicPlayer::select(grpc::ServerContext* context,
     who.m_playerInstance = instance;
     const auto epoch = SelectPlayer(who);
     if (epoch && assets &&
-        !ActivateAssetOwner(who.m_account, who.m_character, epoch, instance)) {
+        !PlatformActivateAssetOwner(who.m_account, who.m_character, epoch,
+                                    instance)) {
       value->set_code(session::Outcome::RETRY);
       return;
     }
@@ -163,19 +164,14 @@ grpc::Status PublicPlayer::authorize(grpc::ServerContext* context,
               assets = m_assetsEnabled, claiming = claim != nullptr]() mutable {
     who.m_playerInstance = instance;
     value->set_code(business::Reply::REJECTED);
-    const Id current_epoch = epoch ? CurrentPlayerEpoch(who, epoch) : 0;
-    if (!current_epoch) return;
+    if (!epoch) return;
     if (claiming) {
       if (command.command() != season::SeasonRequest::CLAIM_MAIL || !assets)
         return;
-      const auto owner = ActivateAssetOwner(who.m_account, who.m_character,
-                                            current_epoch, instance);
-      if (!owner) return;
-      *value->mutable_season() =
-          SeasonClaim(command, who.m_account, who.m_character, current_epoch,
-                      instance, owner);
+      *value = PlatformClaimMail(who, epoch, command);
+      return;
     }
-    value->set_code(business::Reply::DONE);
+    if (CurrentPlayerEpoch(who, epoch)) value->set_code(business::Reply::DONE);
   };
   const auto code =
       m_worker.runPlayerJob(input.identity().character(), std::move(job),

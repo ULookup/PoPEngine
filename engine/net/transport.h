@@ -43,8 +43,24 @@ enum class SendStatus {
   TooLarge  // 该传输无法承载此帧。
 };
 
-// 返回本连接的投递结果。空键用于可靠帧，同键的待发状态可以合并。
-using SendFrame = std::function<SendStatus(WireBytes, std::optional<Id>)>;
+// 进程内的发送提示，不写入协议。可靠回执保持顺序，可替换快照附原号通知。
+struct SendOptions {
+  // 已有只按键合并的状态入口保留调用方式。
+  SendOptions() = default;
+  SendOptions(Id key) : m_key(key) {}
+  SendOptions(std::optional<Id> key) : m_key(key) {}
+  // 只关心替换键的调用方可取得该键。
+  operator std::optional<Id>() const { return m_key; }
+
+  std::optional<Id> m_key;       // 可替换状态的键，其他帧不使用。
+  bool m_realtime = false;       // 需要及时送达的现场反馈。
+  bool m_received = false;       // 只在有发送余量时提交的网关收件通知。
+  bool m_workerReceipt = false;  // 仅 Worker 回网关的可靠执行回执允许相邻拼帧。
+  WireBytes m_retired;           // 可靠快照被替换后仍须回送的原号通知。
+};
+
+// 返回本连接的投递结果。
+using SendFrame = std::function<SendStatus(WireBytes, SendOptions)>;
 // 收到完整帧后交付数据和本连接的回送入口。
 using ReceiveFrame = std::function<void(WireBytes, SendFrame)>;
 
@@ -65,7 +81,7 @@ struct TlsFiles {
 // 网络预算由配置给定；队列容量按每条连接计量。
 struct NetLimits {
   std::size_t m_maxConnections = 64;  // 同时服务的最大连接数。
-  std::size_t m_queueEntries = 64;    // 每连接最多待发送的应用帧数。
+  std::size_t m_queueEntries = 64;    // 每连接最多待发送的写项数，含在途项。
   std::size_t m_queueBytes = 262144;  // 每连接发送队列可占用的字节数。
   Milliseconds m_timeout{3000};       // I/O 超时和上层请求等待预算。
 };

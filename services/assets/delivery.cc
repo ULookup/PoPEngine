@@ -1,5 +1,5 @@
-// 在专用基础设施线程连接世界与角色分片，Outbox 获发布确认后交接，Inbox
-// 完成后回执。
+// Platform 在专用线程投递资产事件，按角色库的当前归属推进待办。
+// Outbox 获发布确认后交接，Inbox 完成后回执。
 #include "services/assets/delivery.h"
 
 #include <yaml-cpp/yaml.h>
@@ -96,7 +96,7 @@ class Delivery final : public AssetDelivery {
     return std::string(domain) + "." + std::to_string(shard);
   }
 
-  // 每个 Worker 只订阅当前数据库桶，队列名带 World 防止跨部署串流。
+  // 每个执行器只订阅当前数据库桶，队列名带 World 防止跨部署串流。
   std::string queue(std::string_view domain) const {
     return m_settings.m_exchange + "." + route(domain, m_settings.m_shard);
   }
@@ -170,11 +170,30 @@ class Delivery final : public AssetDelivery {
     return true;
   }
 
-  // 错实例取到消息时先把原文存至角色库，当前 owner 独立执行；确认后释放投递。
+  // 空实例表示 Platform 按本桶生效的归属轮转。游标只控制调度顺序，
+  // 事务仍锁定角色守卫并复核持有者和代次，迁移期间不在此处授予写权。
+  bool applyPending() {
+    if (m_instance.empty()) {
+      m_lastOwner = AssetScalar(
+          AssetDomain::Player,
+          "SELECT COALESCE(MIN(CASE WHEN g.owner_instance_id > CAST(? AS "
+          "BINARY) "
+          "THEN g.owner_instance_id END), MIN(g.owner_instance_id), '') "
+          "FROM asset_delivery_pending p JOIN player_owner_guard g "
+          "ON g.character_id=p.character_id WHERE g.active "
+          "AND g.owner_instance_id<>'' AND p.state='READY' "
+          "AND p.due_at<=CURRENT_TIMESTAMP(6)",
+          {m_lastOwner});
+      if (m_lastOwner.empty()) return false;
+    }
+    const auto& owner = m_instance.empty() ? m_lastOwner : m_instance;
+    return AssetScalar(AssetDomain::Player, "CALL pop_asset_apply_one(?)",
+                       {owner}) == "1";
+  }
+
+  // 即使本轮没有可执行的角色，仍检查其他执行器已提交或隔离的待办。
   bool finish() {
-    bool progress =
-        AssetScalar(AssetDomain::Player, "CALL pop_asset_apply_one(?)",
-                    {m_instance}) == "1";
+    bool progress = applyPending();
     for (auto it = m_held.begin(); it != m_held.end();) {
       const auto state = AssetScalar(
           AssetDomain::Player,
@@ -230,7 +249,8 @@ class Delivery final : public AssetDelivery {
   }
 
   Settings m_settings;             // 经启动校验的路由与连接配置。
-  std::string m_instance;          // Role 进程启动身份，与角色行守卫一同校验。
+  std::string m_instance;          // 非空时限定原工具登记的 Worker 身份。
+  std::string m_lastOwner;  // Platform 最近调度的持有者，下一轮从其后开始。
   std::set<std::string> m_routes;  // 此信道已经确认的交换机与分片绑定。
   std::unique_ptr<EventChannel> m_channel;  // 仅基础设施线程访问。
   std::map<std::uint64_t, std::string>
@@ -250,7 +270,7 @@ std::unique_ptr<AssetDelivery> StartAssetDelivery(const std::string& instance) {
       std::string_view(world).find_first_not_of(
           "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") !=
           std::string_view::npos ||
-      !shards || shard >= shards || instance.empty())
+      !shards || shard >= shards)
     throw std::invalid_argument("invalid asset delivery routing");
   return std::make_unique<Delivery>(
       Settings{uri, std::string("pop.assets.") + world, shard, shards},

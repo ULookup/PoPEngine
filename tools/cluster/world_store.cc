@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "storage/database_access.h"
 #include "storage/world_query.h"
 #include "tools/cluster/activation_guard.h"
 #include "tools/cluster/store.h"
@@ -21,6 +22,7 @@ std::string ClusterEnv(const char* name, const char* fallback) {
 }
 
 std::unique_ptr<MYSQL, decltype(&mysql_close)> OpenWorldConnection() {
+  DatabaseAccess::Require();
   std::unique_ptr<MYSQL, decltype(&mysql_close)> db(mysql_init(nullptr),
                                                     mysql_close);
   constexpr unsigned IO_TIMEOUT_SECONDS = 7;

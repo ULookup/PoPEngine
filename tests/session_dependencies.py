@@ -15,11 +15,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @contextmanager
-def session_dependencies(build, root):
-    """复用阶段五的独占世界，登录和角色记录分别放在本次创建的数据库中。"""
-    with isolated_world(build / "cluster_store"):
+def session_dependencies(build, root, *, world_override=None, cache_override=None):
+    """创建独占世界和缓存，可分别指定本次实例的 Compose 覆盖文件。"""
+    with isolated_world(build / "cluster_store", world_override=world_override):
         project = os.environ["POP_WORLD"]
         world = ["docker", "compose", "-p", project, "-f", str(ROOT / "deploy/compose.yaml")]
+        if world_override is not None:
+            world.extend(["-f", str(world_override)])
         secret = secrets.token_hex(24)
         (root / "redis.conf").write_text(
             "bind 0.0.0.0\ncluster-enabled yes\ncluster-node-timeout 3000\n"
@@ -45,6 +47,8 @@ def session_dependencies(build, root):
                 check=True, capture_output=True, text=True, timeout=8,
             ).stdout.rstrip("\n")
 
+        if cache_override is not None:
+            cache.extend(["-f", str(cache_override)])
         env = dict(POP_DATA_SECRET=secret, POP_LOCAL_DIR=str(root))
         for domain in ("AUTH", "PLAYER"):
             for key in ("HOST", "PORT", "USER", "PASSWORD"):

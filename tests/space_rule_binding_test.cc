@@ -133,10 +133,11 @@ void CheckDynamicAdmission(const Config& config) {
   Check(stale_route == Admission::UnknownSpace && target.observe(space, first),
         "obsolete route replaced the restored session binding");
   const auto rebound = Attach(target, space, next, 2, other);
-  const auto old_input = Submit(target, space, first, 2, 'x', 2);
+  const auto old_input = target.postInput(
+      space, ControlInput{first, 2, {std::byte{'x'}}, Clock::now() + 1s, 2});
   const auto fresh_input = Submit(target, space, next, 1, '0', 2);
   Check(rebound == RequestStatus::Completed && !target.observe(space, first) &&
-            old_input == InputResult::Stale &&
+            old_input == Admission::Stale &&
             fresh_input == InputResult::Applied &&
             Self(target, space, next).m_x == spawn.m_x,
         "reconnect lost position or failed to isolate old controls");

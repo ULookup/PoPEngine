@@ -98,13 +98,15 @@ class RealtimeGateway final : public NetworkListener {
     }
     if (frame.message_type() == wire::PLAYER_ACTION) {
       wire::PlayerAction action;
-      if (!action.ParseFromString(frame.payload()) || !ValidAction(action) ||
+      if (!action.ParseFromString(frame.payload()) || !frame.receipt_id() ||
+          !ValidAction(action) ||
           channel == QuicChannel::Datagram || !avatar || revoked ||
           !avatar->m_observer->controlReady()) {
         ReplyToAction(reply, 0, action.request_id(), 0, 0,
                       revoked ? wire::STALE : wire::REJECTED);
         return;
       }
+      NotifyReceived(reply, frame);
       // 网关可以收紧客户端截止时间。当前已过期的重试也交给 Scene 查原结果。
       action.DiscardUnknownFields();
       if (!action.expires_at_unix_ms() ||
@@ -117,13 +119,14 @@ class RealtimeGateway final : public NetworkListener {
     }
     if (frame.message_type() == wire::PLAYER_INPUT) {
       wire::PlayerInput input;
-      if (!input.ParseFromString(frame.payload()) ||
+      if (!input.ParseFromString(frame.payload()) || !frame.receipt_id() ||
           !ValidInput(input.input_seq(), input.state(), channel) || !avatar ||
-          (!revoked && !avatar->m_observer->controlReady())) {
+          revoked || !avatar->m_observer->controlReady()) {
         ReplyToInput(reply, 0, input.input_seq(), 0, 0,
                      revoked ? wire::STALE : wire::REJECTED);
         return;
       }
+      NotifyReceived(reply, frame);
       avatar->m_link->input(avatar->m_route, input.input_seq(),
                             std::move(*input.mutable_state()), expires,
                             BoundReply(peer, avatar, std::move(reply), true));
@@ -220,6 +223,8 @@ class RealtimeGateway final : public NetworkListener {
     }
     switch (frame->message_type()) {
       case wire::PUBLIC_COMMAND:
+        if (FootEnabled()) break;
+        [[fallthrough]];
       case wire::CHAT_COMMAND:
         if (m_business) {
           m_business->submit(*frame, connection.m_peer,
@@ -229,8 +234,12 @@ class RealtimeGateway final : public NetworkListener {
         }
         break;
       case wire::PURCHASE:
-      case wire::PURCHASE_QUERY:
       case wire::ITEM_USE:
+        if (FootEnabled()) break;
+        [[fallthrough]];
+      case wire::PURCHASE_QUERY:
+      case wire::COMBAT_INTENT:
+      case wire::MINING_COMMAND:
       case wire::ITEM_USE_QUERY:
         if (m_assets) {
           m_assets->submit(*frame, connection.m_peer,
@@ -238,6 +247,10 @@ class RealtimeGateway final : public NetworkListener {
           return;
         }
         break;
+      case wire::LEAVE_WORLD:
+      case wire::QUERY_LEAVE:
+        if (!FootEnabled()) break;
+        [[fallthrough]];
       case wire::SELECT_CHARACTER:
       case wire::BIND_CONNECTION:
       case wire::ENTER_WORLD:

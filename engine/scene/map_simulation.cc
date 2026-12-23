@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <stdexcept>
 #include <type_traits>
@@ -14,6 +15,9 @@
 #include "engine/scene/combat_space.h"
 #include "engine/script/space_rules.h"
 #include "space_checkpoint.pb.h"
+#include "godogs/courtyard.h"
+#include "godogs/vehicle_scene.h"
+#include "realtime.pb.h"
 
 namespace pop {
 namespace {
@@ -110,6 +114,10 @@ struct PublishedActor {
   bool m_deathPending = false;  // NPC 的死亡仍在等待世界提交。
   Id m_actionFloor = 0;         // 纯移动场转发上次战斗场已关闭的动作水位。
 
+  FootState m_foot{};       // 徒步控制与台面操作的同一步状态。
+  yard::Motion m_motion{};  // 私有输入，重绑即清空。
+  bool m_combatReady = true;  // 战斗地图上只有已安装生命的角色才对外可见。
+
   // 相同的发布内容可沿用上一步的只读帧。
   bool operator==(const PublishedActor&) const = default;
 };
@@ -143,6 +151,15 @@ class MapFrame final : public ObservationFrame {
     const auto it = m_actors.find(binding.m_entity);
     if (it == m_actors.end() || it->second.m_binding != binding) return {};
     ObserverView view{tick, {}};
+    if (!it->second.m_combatReady && it->second.m_foot.m_control != 2) {
+      view.m_busy = true;
+      return view;
+    }
+    if (const auto events = m_events.find(binding.m_entity);
+        events != m_events.end()) {
+      const auto& history = *events->second;
+      view.m_combatEvents.assign(history.begin(), history.end());
+    }
     const auto start = Clock::now();
     const auto center = it->second.m_position;
     const auto candidates =
@@ -167,6 +184,7 @@ class MapFrame final : public ObservationFrame {
           const auto squared = dx * dx + dz * dz;
           if (squared > radius_squared) return;
           const bool self = actor.m_binding == binding;
+          if (!self && !actor.m_combatReady) return;
           rows[i] = {id,
                      actor.m_binding.m_generation,
                      pos.m_x,
@@ -178,7 +196,9 @@ class MapFrame final : public ObservationFrame {
                      squared <= near_squared,
                      actor.m_actionId,
                      squared > distant * distant,
-                     actor.m_deathPending};
+                     actor.m_deathPending,
+                     actor.m_foot};
+          if (!self) rows[i].m_foot.m_deadline = 0;
         },
         stats);
     std::erase_if(rows, [](const auto& row) { return !row.m_entity; });
@@ -204,8 +224,48 @@ class MapFrame final : public ObservationFrame {
     return view;
   }
 
+  // 业务展示只需要标识。复用 observe 所在帧的 Grid、可信中心和 XZ 观察半径，
+  // 不在场景线程等待网络复制的并行任务。非空格和候选实体各至多访问一次。
+  std::vector<Id> visibleActors(EntityBinding observer) const {
+    const auto& actor = m_actors.at(observer.m_entity);
+    if (actor.m_binding != observer)
+      throw std::invalid_argument("stale observer");
+    auto visible = m_grid.nearby(actor.m_position, m_radius, 2 * m_actors.size());
+    if (!visible) throw std::logic_error("incomplete visibility query");
+    std::erase_if(*visible, [&](Id id) {
+      return id != observer.m_entity && !m_actors.at(id).m_combatReady;
+    });
+    return std::move(*visible);
+  }
+
+  // 同一绑定按接收顺序编号。写入时只分离这一名观察者的历史，已发布的
+  // 帧保持只读。网关按成功排进可靠流的水位追取，历史用尽时序号显示缺口。
+  void combatEvent(Id recipient, const wire::CombatEvent& event) {
+    const auto actor = m_actors.find(recipient);
+    if (actor == m_actors.end() || !actor->second.m_combatReady) return;
+    auto& history = m_events[recipient];
+    if (!history)
+      history = std::make_shared<History>();
+    else if (!history.unique())
+      history = std::make_shared<History>(*history);
+    auto entry = std::make_shared<wire::CombatEvent>(event);
+    entry->set_space_id(m_space);
+    entry->set_event_seq(history->empty() ? 1 :
+                         history->back()->event_seq() + 1);
+    if (entry->has_result()) entry->mutable_result()->clear_scene_facts();
+    history->push_back(std::move(entry));
+    if (history->size() > MAX_EVENTS) history->pop_front();
+  }
+
+  // 移动提交复核复用这一帧的索引，包含本步已经提交的角色。
+  const SpatialGrid& grid() const { return m_grid; }
+  float viewRadius() const { return m_radius; }
+
   // 更新绑定和位姿，同一笔写入一起更新本地 Grid。
   void place(PublishedActor actor) {
+    const auto prior = m_actors.find(actor.m_binding.m_entity);
+    if (prior != m_actors.end() && prior->second.m_binding != actor.m_binding)
+      m_events.erase(actor.m_binding.m_entity);
     m_grid.upsert(actor.m_binding.m_entity, actor.m_position);
     m_actors.insert_or_assign(actor.m_binding.m_entity, actor);
   }
@@ -216,6 +276,7 @@ class MapFrame final : public ObservationFrame {
     m_actors.erase(entity);
     m_threats.erase(entity);
     m_overflow.erase(entity);
+    m_events.erase(entity);
   }
 
   std::map<Id, std::vector<ThreatNotice>>
@@ -224,6 +285,10 @@ class MapFrame final : public ObservationFrame {
   std::map<Id, PublishedActor> m_actors;  // 当前场内实体的完整发布状态。
 
  private:
+  // 每份不可变可见帧共享已生成的消息，按接收者限制最近记录条数。
+  using History = std::deque<std::shared_ptr<const wire::CombatEvent>>;
+  static constexpr std::size_t MAX_EVENTS = 128;
+  std::map<Id, std::shared_ptr<History>> m_events;  // 本绑定近期事件。
   SpatialGrid m_grid;  // 和实体表来自同一次 Scene 提交。
   float m_radius;      // 观察者在 XZ 平面的可见半径（米）。
   float m_near;        // 精细更新半径（米）。
@@ -255,6 +320,14 @@ class MapSimulation final : public SpaceSimulation {
     }
     if (m_rules->combatDefaults().m_health > 0) {
       m_combat = std::make_unique<CombatSpace>(*m_map, m_spaceId, m_pool);
+    }
+    if (FootEnabled() && resourceVersion() == 2) {
+      const auto* path = std::getenv("GODOGS_ROAD_MAP");
+      if (!path) throw std::invalid_argument("missing road map");
+      if (std::getenv("GODOGS_MINING") && !m_combat)
+        throw std::invalid_argument("game scene requires a combat ruleset");
+      m_road = std::make_unique<haul::VehicleScene>(
+          space_id, path, resourceVersion(), space_id == 101 && !std::getenv("GODOGS_MINING"));
     }
     m_itemHealth = config.m_itemHealth;
     for (const auto& spawn : config.m_spawns) {
@@ -293,11 +366,194 @@ class MapSimulation final : public SpaceSimulation {
   }
 
   // 显式入场和配置出生点使用同一地图的导航约束，失败时保留原有位姿。
-  bool bindAt(EntityBinding binding, Position position) override {
-    if (m_map->findPath(position, position).empty()) {
+  bool bindAt(EntityBinding binding, Position position,
+              const FootState& stance) override {
+    if ((FootEnabled() && (m_road || !m_combat)) ? !m_map->contains(position) :
+        m_map->findPath(position, position).empty()) {
       return false;
     }
-    return bindActor(binding, position, binding.m_entity);
+    return bindActor(binding, position, binding.m_entity, stance);
+  }
+
+  // 开放控制前先在相同执行域解除保护并纠正被占用的位置。
+  std::pair<Position, FootState> presence(
+      EntityBinding binding, Presence event, std::int64_t deadline) override {
+    auto actor = m_frame->m_actors.at(binding.m_entity);
+    if (actor.m_binding != binding || !FootEnabled())
+      throw std::invalid_argument("stale foot binding");
+    auto& foot = actor.m_foot;
+    const auto now = std::chrono::duration_cast<Milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto safe_position = [&] {
+      if (m_road)
+        return m_road->standing(m_frame->m_actors, binding.m_entity,
+                                actor.m_position);
+      const float radius = m_combat
+          ? m_rules->combatDefaults().m_bodyRadiusMeters : yard::RADIUS;
+      return yard::Standing(m_frame->m_actors, binding.m_entity,
+                            actor.m_position, 2 * radius);
+    };
+    if (event == Presence::Resume && foot.m_control == 0)
+      return {actor.m_position, foot};
+    if (event == Presence::Lost) {
+      if (foot.m_control == 4 || !deadline)
+        throw std::invalid_argument("invalid disconnect");
+      if (foot.m_control == 2) actor.m_position = safe_position();
+      foot.m_control = 1;
+      if (!foot.m_deadline) foot.m_deadline = deadline;
+    } else if (event == Presence::Resume) {
+      if (foot.m_control != 2 || now >= foot.m_deadline)
+        throw std::invalid_argument("expired resume");
+      actor.m_position = safe_position();
+      foot.m_control = 0;
+      foot.m_deadline = 0;
+    } else if (event == Presence::Remove) {
+      if (foot.m_control != 4) throw std::invalid_argument("not leaving");
+      return {actor.m_position, foot};
+    } else if (event == Presence::Leave || event == Presence::Expire) {
+      if (event == Presence::Expire &&
+          (!foot.m_deadline || now < foot.m_deadline))
+        throw std::invalid_argument("not expired");
+      if (m_road && !m_road->leaveWorld(actor, m_frame->m_actors))
+        throw std::invalid_argument("vehicle transfer in progress");
+      foot.m_control = 4;
+    } else {
+      throw std::invalid_argument("invalid presence event");
+    }
+    if (m_road) {
+      m_road->interrupt(binding.m_entity);
+      const auto seat = m_road->seat(binding.m_entity);
+      if (!seat) actor.m_position.m_y = m_road->ground(actor.m_position.m_z);
+      if (seat == 1) m_road->revokeDriver(binding.m_entity);
+    } else {
+      actor.m_position.m_y = yard::Ground(actor.m_position.m_x,
+                                         actor.m_position.m_z);
+    }
+    actor.m_motion = {};
+    foot.m_flags &= 4;  // 只保留蹲姿，绝不恢复旧移动或跳跃。
+    yard::Cancel(foot);
+    if (m_combat)
+      m_combat->setPresence(binding, foot.m_control, actor.m_position);
+    writableFrame().place(actor);
+    if (m_road) m_road->publish(writableFrame());
+    return {actor.m_position, foot};
+  }
+
+  // 拒绝保护、失联与离场中所有新排队的场景操作。
+  bool controllable(Id id) const override {
+    if (m_road && m_road->frozen(id)) return false;
+    if (!FootEnabled()) return true;
+    const auto& actor = m_frame->m_actors.at(id);
+    return actor.m_combatReady && actor.m_foot.m_control == 0;
+  }
+
+  // 交接在同一个场景分片的控制窗口中完成，所有操作后同步刷新观察帧。
+  void activateWorld(const std::string& data, bool reconciled) override {
+    if (m_road && std::getenv("GODOGS_MINING"))
+      m_road->activateWorld(data, m_frame->m_actors, reconciled);
+  }
+
+  std::string vehicleSnapshot() const override {
+    return m_road ? m_road->snapshot() : std::string{};
+  }
+
+  std::string offlineState(Id id) const override {
+    return m_road ? m_road->exportState(id) : std::string{};
+  }
+
+  void importPassenger(Id id, const std::string& state) override {
+    if (!state.empty() && m_road) m_road->importState(id, state);
+  }
+
+  // 由所在分片串行确认作业时间和装卸位置，SQL 只在 Player 线程运行。
+  std::string skill(EntityBinding who, const std::string& intent,
+                    const std::string& result, Id account, Id epoch) override {
+    wire::MiningRequest request;
+    if (!request.ParseFromString(intent) || !IsSkillOp(request.op()) ||
+        !result.empty() || !account || !epoch)
+      throw std::invalid_argument("invalid skill command");
+    return applyCommand(who, request, result, account, epoch);
+  }
+
+  // 经济、交互与可被替换的观察请求不进入技能调度。
+  std::string mining(EntityBinding who, const std::string& intent,
+                     const std::string& result, Id account, Id epoch) override {
+    if (!m_road || !std::getenv("GODOGS_MINING"))
+      throw std::invalid_argument("mining disabled");
+    // 内部只读结果仅向当前绑定拼装显示数据，不借用 writableFrame 的写副本。
+    if (result.starts_with("view") || result == "cached") {
+      wire::MiningRequest view;
+      if (!m_allowEconomicDecisions || !view.ParseFromString(intent) ||
+          !view.request_id() || view.op())
+        throw std::invalid_argument("invalid mining preview");
+      return result == "cached" ? m_road->cached(who, *m_frame, view)
+                                : m_road->preview(who, *m_frame, view, result);
+    }
+    wire::MiningRequest request;
+    if (!request.ParseFromString(intent) || IsSkillOp(request.op()))
+      throw std::invalid_argument("invalid world command");
+    return applyCommand(who, request, result, account, epoch);
+  }
+
+  // 两种可靠操作共用角色绑定、持久结果安装与位姿同步。冻结后只接受取消和已提交结果。
+  std::string applyCommand(EntityBinding who, const wire::MiningRequest& request,
+                           const std::string& result, Id account, Id epoch) {
+    if (!m_road || !std::getenv("GODOGS_MINING") || !request.request_id())
+      throw std::invalid_argument("invalid game command");
+    const bool withdrawal = request.op() == 12 ||
+        (IsSkillOp(request.op()) && request.intent_kind() == 3) ||
+        (request.op() == 31 && (request.intent_kind() == 2 || !request.qty()));
+    if (result.empty() && !m_allowEconomicDecisions && !withdrawal) {
+      wire::MiningReply refused;
+      refused.set_request_id(request.request_id());
+      refused.set_op(request.op());
+      refused.set_parent_id(request.parent_id());
+      refused.set_reason("场景保存进度落后，未开始新动作。请在保存恢复后重试。");
+      return refused.SerializeAsString();
+    }
+    if (!m_combat) throw std::logic_error("game combat not installed");
+    auto& frame = writableFrame();
+    auto reply = m_road->applyCommand(who, frame, request, result, *m_combat, *m_rules,
+                                      account, epoch);
+    // 跟步和复活可落在固定步之间，须在下一次取证前同步同一角色的索引。
+    m_road->syncCombat(*m_combat, frame.m_actors.at(who.m_entity));
+    frame.m_actors.at(who.m_entity).m_combatReady =
+        m_road->combatReady(who.m_entity);
+    return reply;
+  }
+
+  // 在目标场按完整长宽排除已有阻挡。
+  bool acceptsVehicle(const std::string& raw) override {
+    return m_road && m_road->accepts(raw, m_frame->m_actors);
+  }
+
+  // 锁定整车清单以及当前姿态。
+  std::string freezeVehicle(Id transfer, SpaceId destination) override {
+    if (!m_road) throw std::invalid_argument("missing road");
+    const auto image = m_road->freeze(transfer, destination, m_frame->m_actors);
+    m_road->publish(writableFrame());
+    return image;
+  }
+
+  // 仅在持久决定明确退回时继续源场模拟。
+  void abortVehicle(Id transfer) override {
+    if (!m_road) throw std::invalid_argument("missing road");
+    m_road->finish(transfer, false);
+    m_road->publish(writableFrame());
+  }
+
+  // 在目标场装配完成后撤走源场实体。
+  void removeVehicle(Id transfer) override {
+    if (!m_road) throw std::invalid_argument("missing road");
+    m_road->finish(transfer, true);
+    m_road->publish(writableFrame());
+  }
+
+  // 成员全部到场后共同安装车辆和座位。
+  void installVehicle(const std::string& image) override {
+    if (!m_road) throw std::invalid_argument("missing road");
+    m_road->install(image, m_frame->m_actors, true);
+    m_road->publish(writableFrame());
   }
 
   // 目标先校验资源、预置实体占用和游戏授权的入场位置。
@@ -308,6 +564,8 @@ class MapSimulation final : public SpaceSimulation {
 
   // 只移除迁出者的状态，其他角色与其计算任务继续推进。
   std::string depart(EntityBinding binding, Tick tick) override {
+    if (m_road && m_road->seat(binding.m_entity))
+      throw std::invalid_argument("seated avatar requires vehicle transfer");
     if (m_spawns.contains(binding.m_entity) ||
         m_frame->m_actors.at(binding.m_entity).m_binding != binding)
       throw std::invalid_argument("invalid departing member");
@@ -316,9 +574,19 @@ class MapSimulation final : public SpaceSimulation {
     identity.set_generation(binding.m_generation);
     identity.set_high_request(
         m_frame->m_actors.at(binding.m_entity).m_actionFloor);
+    const auto extra = m_road ? m_road->exportState(binding.m_entity) : std::string{};
+    if (extra.size() > 2048)
+      throw std::invalid_argument("avatar combat carry exceeds budget");
     auto image =
         m_combat ? m_combat->depart(binding, tick, m_rules->combatDefaults())
                  : identity.SerializeAsString();
+    if (!extra.empty()) {
+      checkpoint::AvatarCarry carry;
+      if (!carry.ParseFromString(image))
+        throw std::logic_error("invalid avatar state");
+      carry.set_godogs_state(extra);
+      image = carry.SerializeAsString();
+    }
     clearAvatar(binding.m_entity);
     return image;
   }
@@ -326,6 +594,7 @@ class MapSimulation final : public SpaceSimulation {
   // 世界成员已迁走，恢复旧检查点时清理其在该场的全部临时索引。
   void removeAvatar(Id entity) override {
     if (m_combat) m_combat->removeAvatar(entity);
+    if (m_road) m_road->vacate(entity);
     clearAvatar(entity);
   }
 
@@ -334,6 +603,13 @@ class MapSimulation final : public SpaceSimulation {
                     const std::string& image) override {
     if (m_combat) {
       m_combat->importAvatar(binding, tick, image);
+      if (m_road) {
+        checkpoint::AvatarCarry carry;
+        if (!carry.ParseFromString(image))
+          throw std::invalid_argument("invalid avatar state");
+        if (!carry.godogs_state().empty())
+          m_road->importState(binding.m_entity, carry.godogs_state());
+      }
       auto actor = m_frame->m_actors.at(binding.m_entity);
       const auto& state = m_combat->actors().at(binding.m_entity);
       actor.m_health = state.m_health;
@@ -368,12 +644,23 @@ class MapSimulation final : public SpaceSimulation {
     image.set_ruleset_id(m_rules->rulesetId());
     image.set_config_id(m_rules->configId());
     image.set_rule_state(m_rules->state());
+    if (m_road) {
+      m_road->saveFleet(image);
+      m_road->saveHunt(image);
+    }
     for (auto& entity : *image.mutable_entities()) {
       const auto& actor = m_frame->m_actors.at(entity.entity_id());
+      if (m_road)
+        entity.set_godogs_state(m_road->exportState(entity.entity_id()));
       entity.set_x(actor.m_position.m_x);
       entity.set_y(actor.m_position.m_y);
       entity.set_z(actor.m_position.m_z);
       entity.set_applied_input_seq(actor.m_inputSeq);
+      entity.set_presence(actor.m_foot.m_control);
+      entity.set_presence_deadline_ms(actor.m_foot.m_deadline);
+      entity.set_body_yaw(actor.m_foot.m_yaw);
+      entity.set_view_pitch(actor.m_foot.m_pitch);
+      entity.set_crouched((actor.m_foot.m_flags & 4) != 0);
       if (!m_combat) entity.set_movement_action_floor(actor.m_actionFloor);
     }
     if (m_combat) {
@@ -414,6 +701,14 @@ class MapSimulation final : public SpaceSimulation {
           {entity.entity_id(), entity.generation(), entity.session_epoch()},
           position};
       actor.m_actionFloor = entity.movement_action_floor();
+      actor.m_foot.m_control = entity.presence();
+      actor.m_foot.m_deadline = entity.presence_deadline_ms();
+      actor.m_foot.m_yaw = entity.body_yaw();
+      actor.m_foot.m_pitch = entity.view_pitch();
+      actor.m_foot.m_flags = entity.crouched() ? 4 : 0;
+      if (next_combat && FootEnabled())
+        next_combat->setPresence(actor.m_binding, actor.m_foot.m_control,
+                                 actor.m_position);
       actor.m_inputSeq = entity.has_applied_input_seq()
                              ? entity.applied_input_seq()
                              : entity.input_seq();
@@ -426,11 +721,30 @@ class MapSimulation final : public SpaceSimulation {
       }
       next->place(actor);
     }
+    std::unique_ptr<haul::VehicleScene> road;
+    if (m_road) {
+      road = std::make_unique<haul::VehicleScene>(
+          m_spaceId, std::getenv("GODOGS_ROAD_MAP"), resourceVersion(), false);
+      road->restoreHunt(image);
+      if (!image.vehicle_snapshot().empty())
+        road->install(image.vehicle_snapshot(), next->m_actors, false);
+      for (const auto& car : image.other_vehicles())
+        road->install(car, next->m_actors, false, true);
+      for (const auto& entity : image.entities()) {
+        if (!entity.godogs_state().empty())
+          road->importState(entity.entity_id(), entity.godogs_state());
+        if (std::getenv("GODOGS_MINING"))
+          next->m_actors.at(entity.entity_id()).m_combatReady =
+              road->combatReady(entity.entity_id());
+      }
+      road->publish(*next);
+    }
     selected->restoreState(image.rule_state());
     if (next_rules) {
       m_rules = std::move(next_rules);
     }
     m_frame = std::move(next);
+    m_road = std::move(road);
     m_combat = std::move(next_combat);
     m_paths.clear();
     m_destinations.clear();
@@ -458,6 +772,10 @@ class MapSimulation final : public SpaceSimulation {
 
   // 样例方向是单字节；寻路意图为 n 和两个无符号的地图坐标（米）。
   bool acceptsInput(std::span<const std::byte> state) const override {
+    if (FootEnabled() && (m_road || !m_combat)) {
+      wire::FootInput input;
+      return yard::Decode(state, input, resourceVersion());
+    }
     if (state.size() == 3 && state[0] == std::byte{'n'}) {
       return m_map->contains(NavTarget(state));
     }
@@ -469,14 +787,75 @@ class MapSimulation final : public SpaceSimulation {
            action == 'Z';
   }
 
+  // 可信绑定、连续序号由分片核验，此处只判定当前车辆许可。
+  bool acceptsControl(const ControlInput& input) const override {
+    if (!m_road) return acceptsInput(input.m_state);
+    wire::FootInput decoded;
+    return yard::Decode(input.m_state, decoded, resourceVersion()) &&
+           m_road->permits(input.m_binding.m_entity, decoded);
+  }
+
   // 停止输入与零位移都发布相应水位，网络端可丢弃这一序号及以前的预测。
   void stopInput(EntityBinding binding, Id seq) override {
     publishInput(binding.m_entity, seq);
   }
 
+  // 普通地图和早期兼容场景继续使用进程内步进。
+  bool beginRegions(Id epoch, Tick tick, TimePoint now) override {
+    m_regional = m_road && m_road->beginRegions(epoch, tick, now);
+    return m_regional;
+  }
+
+  void regionInput(EntityBinding who, const ControlInput* input) override {
+    m_road->regionInput(m_frame->m_actors.at(who.m_entity), input,
+                        m_rules->stepMeters());
+  }
+
+  void dispatchRegions() override {
+    m_road->dispatchRegions(m_frame->m_actors);
+  }
+  bool collectRegions(bool urgent) override {
+    return m_road->collectRegions(urgent);
+  }
+
+  // 全部区域合并后只发布一次。跨区可见性、命中、兽群和车辆使用同一提交帧。
+  void publishRegions(Tick, TimePoint) override {
+    m_road->applyVehicle();
+    auto& frame = writableFrame();
+    m_road->publish(frame);
+  }
+
+  TimePoint nextCombatTime() const override {
+    return m_road && m_combat ? m_road->nextCombatTime() : TimePoint::max();
+  }
+
+  void setSceneTime(TimePoint instant, Tick tick) override {
+    if (m_road) m_road->setSceneTime(instant, tick);
+  }
+
+  // 同一份位姿交给玩家和怪物。通用按步更新不能在步间唤醒时重复执行。
+  void advanceCombat(TimePoint instant, Tick tick, bool movement) override {
+    if (!m_road || !m_combat) return;
+    m_road->advanceCombat(writableFrame(), *m_combat, *m_rules,
+                          m_allowEconomicDecisions, movement);
+    if (movement)
+      m_combat->step(tick, instant, {}, {}, *m_rules, m_allowEconomicDecisions);
+  }
+
   // 在所属分片采样位姿、固定输入和规则版本，任务仅获得值副本及地图引用。
   EntityStep advance(EntityBinding binding, Tick tick,
                      const ControlInput* input) override {
+    if (FootEnabled() && (m_road || !m_combat)) {
+      auto actor = m_frame->m_actors.at(binding.m_entity);
+      if (m_road)
+        m_road->advance(actor, m_frame->m_actors, input, m_rules->stepMeters(),
+                        m_frame->grid());
+      else
+        yard::Advance(actor, m_frame->m_actors, input, m_rules->stepMeters());
+      if (actor == m_frame->m_actors.at(binding.m_entity)) return {};
+      writableFrame().place(actor);
+      return {true, {}};
+    }
     if (!input) {
       return {};
     }
@@ -541,8 +920,22 @@ class MapSimulation final : public SpaceSimulation {
     m_metrics.m_observerMicros = m_observerMetrics->m_time.exchange(0);
     m_metrics.m_workerBatches = m_observerMetrics->m_batches.exchange(0);
     m_metrics.m_waitMicros = m_observerMetrics->m_wait.exchange(0);
-    if (!m_combat) {
-      return SpaceSimulation::finishStep(tick, now, actions);
+    if (m_road || !m_combat) {
+      if (!FootEnabled())
+        return SpaceSimulation::finishStep(tick, now, actions);
+      std::vector<CombatReceipt> receipts;
+      for (const auto& action : actions) {
+        auto actor = m_frame->m_actors.at(action.m_binding.m_entity);
+        receipts.push_back(m_road
+            ? m_road->action(actor, m_frame->m_actors, action, tick, now)
+            : yard::Action(actor, action, tick, now));
+        writableFrame().place(actor);
+      }
+      if (m_road) {
+        m_road->step(m_frame->m_actors);
+        if (!m_regional) publishRegions(tick, now);
+      }
+      return receipts;
     }
     auto results = m_combat->step(tick, now, m_destinations, actions, *m_rules,
                                   m_allowEconomicDecisions);
@@ -557,6 +950,7 @@ class MapSimulation final : public SpaceSimulation {
           seq == m_inputSeqs.end() ? prior.m_inputSeq : seq->second,
           actor.m_lastAction,
           actor.m_killer != 0};
+      state.m_foot = prior.m_foot;
       if (prior != state) {
         writableFrame().place(state);
       }
@@ -601,6 +995,7 @@ class MapSimulation final : public SpaceSimulation {
  private:
   // 移除运动任务和地图可见性；已发布的旧帧继续只读。
   void clearAvatar(Id entity) {
+    if (m_road) m_road->discardActor(entity);
     writableFrame().erase(entity);
     m_paths.erase(entity);
     m_destinations.erase(entity);
@@ -608,17 +1003,40 @@ class MapSimulation final : public SpaceSimulation {
   }
 
   // 一起安装可控身份、临时战斗状态和观察帧，同代重连从原位姿继续。
-  bool bindActor(EntityBinding binding, Position position, Id character = 0) {
+  bool bindActor(EntityBinding binding, Position position, Id character = 0,
+                 const FootState& stance = {}) {
     PublishedActor actor{binding, position};
+    if (FootEnabled()) {
+      actor.m_foot.m_mapVersion = resourceVersion();
+      const auto previous = m_frame->m_actors.find(binding.m_entity);
+      if (previous != m_frame->m_actors.end()) {
+        actor.m_foot = previous->second.m_foot;
+        if (actor.m_foot.m_control != 1) return false;
+        actor.m_foot.m_control = 2;
+      } else {
+        actor.m_foot.m_yaw = stance.m_yaw;
+        actor.m_foot.m_pitch = stance.m_pitch;
+        actor.m_foot.m_flags = stance.m_flags & 4;
+        try {
+          actor.m_position = m_road
+              ? m_road->standing(m_frame->m_actors, binding.m_entity, position)
+              : yard::Standing(m_frame->m_actors, binding.m_entity, position);
+        } catch (const std::runtime_error&) {
+          return false;
+        }
+      }
+    }
     if (const auto previous = m_frame->m_actors.find(binding.m_entity);
         previous != m_frame->m_actors.end() &&
         previous->second.m_binding.m_generation == binding.m_generation)
       actor.m_actionFloor = previous->second.m_actionFloor;
     if (m_combat) {
-      if (!m_combat->bind(binding, position, m_rules->combatDefaults(),
+      if (!m_combat->bind(binding, actor.m_position, m_rules->combatDefaults(),
                           character)) {
         return false;
       }
+      if (FootEnabled())
+        m_combat->setPresence(binding, actor.m_foot.m_control, actor.m_position);
       const auto& state = m_combat->actors().at(binding.m_entity);
       actor.m_position = state.m_position;
       actor.m_health = state.m_health;
@@ -626,6 +1044,12 @@ class MapSimulation final : public SpaceSimulation {
       actor.m_actionId = state.m_lastAction;
       actor.m_deathPending = state.m_killer != 0;
     }
+    if (const auto old = m_frame->m_actors.find(binding.m_entity);
+        m_road && old != m_frame->m_actors.end() &&
+        old->second.m_binding.m_generation != binding.m_generation)
+      m_road->discardActor(binding.m_entity);
+    if (m_road && std::getenv("GODOGS_MINING"))
+      actor.m_combatReady = m_road->combatReady(binding.m_entity);
     writableFrame().place(actor);
     return true;
   }
@@ -686,6 +1110,8 @@ class MapSimulation final : public SpaceSimulation {
   std::map<Id, LifeReward> m_rewards;     // 恢复战斗模型时重新安装的游戏奖励。
   std::map<Id, int> m_itemHealth;         // 此地图认可的消耗品效果。
   std::unique_ptr<CombatSpace> m_combat;  // 配有战斗规则时持有整场权威状态。
+  bool m_regional = false;  // 区域帧由 SceneShard 在第二阶段结束时发布。
+  std::unique_ptr<haul::VehicleScene> m_road;  // M2 道路及可选动态车辆。
   std::map<Id, Position> m_destinations;  // 同一 Tick 待联合裁定的移动意图。
   std::map<Id, Id> m_inputSeqs;           // 对应本步连续输入的处理水位。
   std::map<Id, MovementResult> m_paths;   // 已校验、等待本步消费的寻路结果。

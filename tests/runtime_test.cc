@@ -94,6 +94,11 @@ class Motion final : public SpaceSimulation {
   // 真实线程用例以此回调通知等待方已经在 Scene 中提交。
   std::function<void(double)> m_onCommit;
 
+  // 模拟只接受合法方向，无效载荷不能顶掉同一步合法方向。
+  bool acceptsInput(std::span<const std::byte> state) const override {
+    return state.size() == 1 && state.front() <= std::byte{2};
+  }
+
   // 将完整控制状态解释为单轴方向，仅在实际移动时请求派生距离。
   EntityStep advance(EntityBinding binding, Tick,
                      const ControlInput* input) override {
@@ -143,12 +148,20 @@ void TwoSpaces() {
   Check(a.snapshot().m_entities == 0 && a.snapshot().m_dispatched == 0,
         "empty A created an entity or a task");
 
-  scene.addSpace(b, start + 50ms);
   EntityBinding left{10, 1, 1};
   EntityBinding right{11, 2, 1};
   auto now = start + 51ms;
   auto left_bound = Bind(a, left, now);
   auto right_bound = Bind(a, right, now);
+  Check(a.m_mailbox.post(Input(left, 7, now, 200ms), now) == Admission::Stale,
+        "pending binding already accepted control");
+  scene.advance(start + 100ms);
+  Check(left_bound.get() == RequestStatus::Completed &&
+            right_bound.get() == RequestStatus::Completed,
+        "bind did not complete");
+  start += TICK_STEP;
+  scene.addSpace(b, start + 50ms);
+  now = start + 51ms;
   auto left_input = Input(left, 7, now, 200ms);
   Tick receipt_tick = 0;
   Tick published_tick = 0;
@@ -163,13 +176,10 @@ void TwoSpaces() {
   b.m_mailbox.post(Input(left, 7, now, 200ms), now);
 
   scene.advance(start + 100ms);
-  Check(left_bound.get() == RequestStatus::Completed &&
-            right_bound.get() == RequestStatus::Completed,
-        "bind did not complete");
   auto first = a.snapshot();
-  Check(receipt_tick == 2 && published_tick == receipt_tick,
+  Check(receipt_tick == 3 && published_tick == receipt_tick,
         "input receipt preceded publication of its authoritative tick");
-  Check(first.m_tick == 2 && first.m_entities == 2 && first.m_inputs == 2 &&
+  Check(first.m_tick == 3 && first.m_entities == 2 && first.m_inputs == 2 &&
             state.m_positions.at(10) == 0.05 &&
             state.m_positions.at(11) == -0.05,
         "two entities with sequence 7 did not move independently");
@@ -190,14 +200,14 @@ void TwoSpaces() {
   }
 
   Check(scene.advance(start + 250ms) == start + 250ms, "lost catch-up debt");
-  Check(a.snapshot().m_tick == 4 && b.snapshot().m_tick == 3,
+  Check(a.snapshot().m_tick == 5 && b.snapshot().m_tick == 3,
         "catch-up exceeded two ticks");
   Check(a.snapshot().m_resultCommits == 2 && state.m_distances.at(10) == 0.05 &&
             state.m_distances.at(11) == 0.05,
         "one entity displaced the other pending result");
 
   scene.advance(start + 250ms);
-  Check(a.snapshot().m_tick == 5 && b.snapshot().m_tick == 4 &&
+  Check(a.snapshot().m_tick == 6 && b.snapshot().m_tick == 4 &&
             state.m_positions.at(10) == 0.2 && state.m_positions.at(11) == -0.2,
         "catch-up lost a fixed step");
 
@@ -210,16 +220,98 @@ void TwoSpaces() {
   EntityBinding rebound{10, 1, 2};
   auto installed = Bind(a, rebound, now);
   auto stale = Bind(a, left, now);
-  a.m_mailbox.post(Input(left, 8, now, 100ms), now);
-  a.m_mailbox.post(Input(rebound, 1, now, 100ms), now);
+  int cancelled = 0;
+  auto old = Input(left, 8, now, 100ms);
+  old.m_inputReply = [&](InputResult status, Tick) {
+    if (status == InputResult::Stale) ++cancelled;
+  };
+  Check(a.m_mailbox.post(std::move(old), now) == Admission::Accepted,
+        "current session lost control before rebind");
   a.m_mailbox.post(Input(right, 7, now, 100ms), now);
 
   scene.advance(start + 350ms);
+  now = start + 351ms;
+  Check(cancelled == 1 && a.snapshot().m_inputs == 2 &&
+            a.m_mailbox.post(Input(left, 9, now, 100ms), now) ==
+                Admission::Stale,
+        "stale input survived rebind or lost its receipt");
+  a.m_mailbox.post(Input(rebound, 1, now, 100ms), now);
+  scene.advance(start + 400ms);
   Check(installed.get() == RequestStatus::Completed &&
             stale.get() == RequestStatus::StaleBinding &&
             a.snapshot().m_inputs == 3 && state.m_positions.at(10) == 0.25 &&
             state.m_positions.at(11) == -0.2,
         "rebind accepted old control, reset a peer or lost the new sequence");
+}
+
+// 多个绑定同时移动。后一模拟步的输入已到达时，前一步仍应按原计划采样。
+void IndependentMotion() {
+  auto budgets = Limits();
+  budgets[static_cast<int>(Lane::Input)] = {2, 4096, 250ms, 1};
+  SpaceChannel channel({17, 0}, budgets);
+  SceneShard scene(Dispatch);
+  auto motion = std::make_unique<Motion>();
+  auto& state = *motion;
+  TimePoint now{};
+  scene.addSpace(channel, now, std::move(motion));
+  for (Id id = 1; id <= 3; ++id) Bind(channel, {id, 1, 1}, now);
+  now += TICK_STEP;
+  scene.advance(now);
+  auto& box = channel.m_mailbox;
+  std::vector<CombatReceipt> replies;
+  const auto record = [&](InputResult status, Tick tick) {
+    replies.push_back({status, tick});
+  };
+  // 三个角色同时发包，超过离散动作队列的两条上限。首人的输入还需
+  // 跨越一次重复绑定，并与独立动作共用同一个模拟步。
+  const EntityBinding first{1, 1, 1};
+  Bind(channel, first, now);
+  for (Id id = 1; id <= 3; ++id) {
+    auto input = Input({id, 1, 1}, 1, now, 250ms);
+    if (id == 1) input.m_inputReply = record;
+    Check(box.post(std::move(input), now) == Admission::Accepted,
+          "other actors consumed this binding's input capacity");
+  }
+  CombatAction action{};
+  action.m_binding = first;
+  action.m_ownerEpoch = action.m_requestId = action.m_actionId = 1;
+  action.m_validUntil = now + 250ms;
+  int actions = 0;
+  const auto action_result = [&](InputResult status, Tick tick) {
+    if (status == InputResult::Invalid && tick == 2) ++actions;
+  };
+  Check(box.post({1, now, action, {}, action_result}, now) ==
+            Admission::Accepted,
+        "continuous inputs exhausted the discrete action budget");
+  const auto after = now + TICK_STEP + 1us;
+  auto later = Input(first, 2, now, 250ms);
+  later.m_inputReply = record;
+  Check(box.post(std::move(later), after) == Admission::Accepted,
+        "post-lock arrival replaced an input from a different step");
+  scene.advance(after);
+  Check(channel.snapshot().m_inputs == 3 && replies.size() == 1 &&
+            replies[0].m_tick == 2 &&
+            replies[0].m_result == InputResult::Applied && actions == 1,
+        "current movement or action was lost at the step boundary");
+  now += TICK_STEP * 2;
+  scene.advance(now);
+  Check(replies.size() == 2 && replies[1].m_tick == 3 &&
+            replies[1].m_result == InputResult::Applied,
+        "next-step input was lost or applied twice");
+
+  auto stop = Input(first, 3, now, 250ms, {}, std::byte{0});
+  stop.m_inputReply = record;
+  auto bad = Input(first, 4, now, 250ms, {}, std::byte{3});
+  bad.m_inputReply = record;
+  Check(box.post(std::move(stop), now) == Admission::Accepted &&
+            box.post(std::move(bad), now) == Admission::Accepted,
+        "same-step control candidates did not reach the scene");
+  const auto position = state.m_positions.at(1);
+  scene.advance(now + TICK_STEP);
+  Check(replies.size() == 4 && replies[2].m_result == InputResult::Invalid &&
+            replies[3].m_result == InputResult::Applied &&
+            state.m_positions.at(1) == position,
+        "invalid later state displaced the release input");
 }
 
 // 验证匹配结果只提交一次，版本或阶段错误及提交窗口结束后的回投无效。
@@ -234,6 +326,8 @@ void WorkResults() {
     scene.addSpace(channel, start, std::move(motion));
     EntityBinding binding{41, 3, 2};
     Bind(channel, binding, start);
+    start += TICK_STEP;
+    scene.advance(start);
     channel.m_mailbox.post(Input(binding, 1, start, 75ms, {}, std::byte{2}),
                            start);
 
@@ -387,6 +481,7 @@ void MailboxLimits() {
   budgets[static_cast<int>(Lane::Control)] = {3, 4096, 50ms, 1};
   SpaceChannel channel({101, 0}, budgets);
   auto& box = channel.m_mailbox;
+  box.setInputBindings(1, now + TICK_STEP, {&binding, 1});
 
   Check(box.post(std::move(small), now) == Admission::Accepted,
         "first input rejected");
@@ -402,8 +497,8 @@ void MailboxLimits() {
         "oversize replacement bypassed byte budget");
   Check(box.post(Input(binding, 1, now, 100ms), now) == Admission::Stale,
         "old sequence replaced new");
-  Check(box.post(Input({2, 1, 1}, 3, now, 100ms), now) == Admission::Full,
-        "different entity merged");
+  Check(box.post(Input({2, 1, 1}, 3, now, 100ms), now) == Admission::Stale,
+        "unbound entity claimed input storage");
 
   auto oversized = Input(binding, 4, now, 100ms);
   std::get<ControlInput>(oversized.m_payload).m_state.reserve(max_bytes);
@@ -467,6 +562,7 @@ int main(int argc, char** argv) {
     std::string scenario(argv[1]);
     if (scenario == "TwoSpaces") {
       pop::TwoSpaces();
+      pop::IndependentMotion();
     } else if (scenario == "WorkResults") {
       pop::WorkResults();
     } else if (scenario == "WorkerIngress") {

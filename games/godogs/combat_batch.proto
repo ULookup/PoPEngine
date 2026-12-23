@@ -1,0 +1,26 @@
+// GameWorker 的本地日志与 Platform 共用。一次关联结算只有一个恢复单位。
+syntax = "proto3";
+package pop.journal;
+import "realtime.proto";
+
+// Scene 已经决定的伤害、消耗和结果。恢复时禁止重新运行技能。
+message Decision {
+  uint64 space = 1;       // 权威空间。
+  uint64 epoch = 2;       // 场景承载代次。
+  uint64 account = 3;     // 可信会话账号。
+  uint64 character = 4;   // 角色号。
+  uint64 session = 5;     // 受理当时的会话代次。
+  wire.MiningRequest intent = 6;  // 原指令及其业务号。
+  string facts = 7;       // Scene 生成的裁定及其前态。
+  string reason = 8;      // 决定原因。
+  bool accepted = 9;      // 该事件是否生效。
+  // 同刻共享生命、装备、怪物或合同的其余决定。只允许一层。
+  repeated Decision peers = 10;
+}
+
+// 文件通过同目录原子改名发布。字段不得改号。
+message Batch {
+  uint32 version = 1;          // 日志模式版本。
+  string instance = 2;         // 写入实例的原身份。
+  repeated Decision rows = 3;  // 从小到大的提交顺序。
+}

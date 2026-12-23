@@ -1,13 +1,33 @@
 // 为 Gateway 后台线程提供受控 Auth、Player 会话调用及其完成语义。
 #pragma once
 
+#include <functional>
+#include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 
 #include "engine/net/settings.h"
+#include "godogs/foot_state.h"
 #include "services/assets/assets.h"
 
 namespace pop {
+namespace wire {
+class SessionResult;
+}
+
+// 网关仅根据可信路由建立事件，客户端不能自行触发断线保护。
+struct PresenceCall {
+  Presence m_event = Presence::Query;  // 认证、断开或基线事件。
+  Id m_account = 0;                    // 消费票据获得的账号。
+  Id m_character = 0;                  // 角色身份。
+  SpaceId m_space = 0;                 // 所属场景。
+  Id m_request = 0;                    // 离场或查询请求号。
+  SceneRoute m_route{};                // 非查询事件必须有真实路由。
+  std::int64_t m_deadline = 0;         // 首次断线绝对截止。
+  std::string m_mining{};             // 可靠业务消息，外部不含角色路由。
+};
+
 namespace business {
 class Request;
 class Reply;
@@ -28,11 +48,25 @@ struct TicketResult {
   Id m_account = 0;                                 // 通过认证的账号。
 };
 
+// 仅在成功入场后随实体绑定安装。连接、路由和授权代次由网关提供。
+class RealtimeEndpoint {
+ public:
+  // 释放最后一个使用该目标的会话引用。
+  virtual ~RealtimeEndpoint() = default;
+  // 演练只观察实际技能通道当前状态。未知时不推断可用性，绝不据此改变调度。
+  virtual std::optional<bool> skillReady() const { return std::nullopt; }
+  // 发起非阻塞技能或观察 RPC，回调持有原物理连接的弱引用。
+  virtual void send(const PresenceCall& call, TimePoint until,
+                    std::function<void()> decided,
+                    std::function<void(wire::SessionResult)> done) = 0;
+};
+
 // Player 在 Scene 完成实体绑定并发布该步后返回可信路由。
 struct EnterResult {
   SessionStatus m_status = SessionStatus::Unknown;  // 接入流程完成状态。
   SceneRoute m_route{};                             // 已发布的实体与承载。
   Tick m_tick = 0;                                  // Scene 发布绑定的 Tick。
+  std::shared_ptr<RealtimeEndpoint> m_realtime{};  // 本次入场的战斗端点。
 };
 
 // Gateway 持有此内部客户端；所有可能阻塞的 RPC 均在独立有界队列外执行。
@@ -61,6 +95,9 @@ class GatewaySessionService {
   virtual EnterResult enter(Id account, Id request_id, Id character,
                             SpaceId space, std::string_view connection,
                             bool reconnect, Id match_id) = 0;
+
+  // 跨进程会话命令，仅在后台线程执行。
+  virtual void presence(const PresenceCall&, wire::SessionResult&) {}
 
   // 通过角色分片的受控入口提交或查询一笔资产操作。
   virtual AssetResult asset(const AssetRequest& request, bool item_use,

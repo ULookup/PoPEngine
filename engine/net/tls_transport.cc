@@ -152,6 +152,13 @@ class Session : public std::enable_shared_from_this<Session> {
         return;
       }
 
+      // 这些长连接只承载实时协议。握手完成后立即允许发出短操作和回执，
+      // 已排好的帧仍由写队列合批，不再额外等待上一段 TCP 的确认。
+      Error option_error;
+      self->m_stream.next_layer().set_option(Tcp::no_delay(true), option_error);
+      if (option_error) {
+        LOG_ERROR("event=realtime_nodelay_failed code={}", option_error.value());
+      }
       self->m_readTimer.expires_at(TimePoint::max());
       auto executor = self->m_stream.get_executor();
       self->m_queue->open(
@@ -242,10 +249,10 @@ class Session : public std::enable_shared_from_this<Session> {
       }
       self->m_readTimer.expires_at(TimePoint::max());
       std::weak_ptr<SendQueue> weak = self->m_queue;
-      auto reply = [weak](WireBytes payload, std::optional<Id> key) {
+      auto reply = [weak](WireBytes payload, SendOptions options) {
         auto queue = weak.lock();
-        return queue ? queue->push(std::move(payload), key)
-                     : SendStatus::Closed;
+        if (!queue) return SendStatus::Closed;
+        return queue->push(std::move(payload), std::move(options));
       };
       try {
         self->m_receive(std::move(self->m_body), std::move(reply));
@@ -261,9 +268,7 @@ class Session : public std::enable_shared_from_this<Session> {
   // 首次入队和上一次写完成时在 I/O 线程调用，同一连接至多有一次在途写。
   void writeNext() {
     auto frame = m_queue->beginWrite();
-    if (!frame) {
-      return;
-    }
+    if (!frame) return;
     arm(m_writeTimer);
     asio::async_write(
         m_stream, asio::buffer(*frame),
@@ -388,14 +393,15 @@ class Client final : public TlsClient {
  public:
   // 在后台建立第一条连接。send 始终只向已验证身份的会话投递。
   Client(Endpoint endpoint, const TlsFiles& files, NetLimits limits,
-         ReceiveFrame receive)
+         ReceiveFrame receive, std::function<void()> disconnected)
       : m_context(MakeContext(files, false)),
         m_resolver(m_loop.context()),
         m_timer(m_loop.context()),
         m_endpoint(std::move(endpoint)),
         m_peer(files.m_peerName),
         m_limits(limits),
-        m_receive(std::move(receive)) {
+        m_receive(std::move(receive)),
+        m_disconnected(std::move(disconnected)) {
     resolve();
     m_loop.start();
   }
@@ -459,8 +465,10 @@ class Client final : public TlsClient {
                 m_backoff = INITIAL_BACKOFF;
               },
               [this](Session*) {
-                std::atomic_store(&m_outbound, std::shared_ptr<SendQueue>{});
+                auto old = std::atomic_exchange(&m_outbound,
+                                                std::shared_ptr<SendQueue>{});
                 m_session.reset();
+                if (old && m_disconnected) m_disconnected();
                 retry();
               });
           m_session = session;
@@ -497,6 +505,7 @@ class Client final : public TlsClient {
   std::string m_peer;          // TLS 校验的服务身份，也是 DNS 连接的 SNI。
   NetLimits m_limits;          // 握手和读写预算。
   ReceiveFrame m_receive;      // 完整回包的处理入口。
+  std::function<void()> m_disconnected;  // 旧连接已关闭，不会再收到对应回包。
 
   std::shared_ptr<Session> m_session;  // 正在拨号或已经握手的连接。
   // 跨线程发布已握手会话的发送入口，断开时撤回。
@@ -520,12 +529,13 @@ std::unique_ptr<NetworkListener> StartTlsListener(Endpoint endpoint,
 
 std::unique_ptr<TlsClient> StartTlsClient(Endpoint endpoint, TlsFiles files,
                                           NetLimits limits,
-                                          ReceiveFrame receive) {
+                                          ReceiveFrame receive,
+                                          std::function<void()> disconnected) {
   if (files.m_peerName.empty()) {
     files.m_peerName = endpoint.m_host;
   }
   return std::make_unique<Client>(std::move(endpoint), files, limits,
-                                  std::move(receive));
+                                  std::move(receive), std::move(disconnected));
 }
 
 }  // namespace pop

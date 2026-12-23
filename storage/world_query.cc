@@ -3,6 +3,7 @@
 #include "storage/world_query.h"
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -11,6 +12,12 @@ namespace pop {
 
 std::string ExecuteWorldScalar(MYSQL& db, std::string_view sql,
                                std::initializer_list<std::string_view> params) {
+  return ExecuteWorldScalar(db, sql, params, 65536);
+}
+
+std::string ExecuteWorldScalar(
+    MYSQL& db, std::string_view sql,
+    std::initializer_list<std::string_view> params, std::size_t max_bytes) {
   std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> stmt(
       mysql_stmt_init(&db), mysql_stmt_close);
   if (!stmt || mysql_stmt_prepare(stmt.get(), sql.data(), sql.size())) {
@@ -36,7 +43,7 @@ std::string ExecuteWorldScalar(MYSQL& db, std::string_view sql,
     throw std::runtime_error("world command result unknown; MySQL error " +
                              std::to_string(mysql_stmt_errno(stmt.get())));
   }
-  std::array<char, 16384> value{};
+  std::array<char, 65536> value{};
   unsigned long length = 0;
   bool is_null = false;
   MYSQL_BIND result{};
@@ -46,10 +53,25 @@ std::string ExecuteWorldScalar(MYSQL& db, std::string_view sql,
   result.length = &length;
   result.is_null = &is_null;
   if (mysql_stmt_field_count(stmt.get()) != 1 ||
-      mysql_stmt_bind_result(stmt.get(), &result) ||
-      mysql_stmt_fetch(stmt.get()) != 0) {
+      mysql_stmt_bind_result(stmt.get(), &result)) {
     throw std::runtime_error("world result unavailable; query original ID");
   }
+  const int fetched = mysql_stmt_fetch(stmt.get());
+  if (length > max_bytes)
+    throw std::length_error("world result exceeds configured limit");
+  if (fetched == MYSQL_DATA_TRUNCATED && length > value.size()) {
+    // 同一预处理语句仍持有当前结果行，无需重跑恢复事务或分页拼接不同快照。
+    std::string full(length, '\0');
+    result.buffer = full.data();
+    result.buffer_length = length;
+    if (mysql_stmt_fetch_column(stmt.get(), &result, 0, 0) || is_null ||
+        length != full.size()) {
+      throw std::runtime_error("world recovery result incomplete");
+    }
+    return full;
+  }
+  if (fetched || length > value.size())
+    throw std::runtime_error("world result unavailable; query original ID");
   return is_null ? "null" : std::string(value.data(), length);
 }
 

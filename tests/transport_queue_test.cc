@@ -59,6 +59,34 @@ void StreamBoundaries() {
   Check(rejected && frames.size() == 2, "accepted stream frame over 64 KiB");
 }
 
+// 同一步的回执有独立长度前缀。写出前可拼帧，写出后不能再修改或透支字节。
+void WorkerReceipts() {
+  NetLimits limits{};
+  limits.m_queueEntries = 2;
+  limits.m_queueBytes = 65 * 5;
+  SendQueue queue(limits);
+  queue.open([](bool) {});
+  SendOptions receipt;
+  receipt.m_workerReceipt = true;
+  for (unsigned char i = 0; i < 64; ++i) {
+    Check(queue.push({i}, receipt) == SendStatus::Queued, "lost receipt");
+  }
+  const auto first = queue.beginWrite();
+  Check(first && first->size() == 64 * 5, "invalid receipt batch size");
+  Check(queue.push({64}, receipt) == SendStatus::Queued, "lost later receipt");
+  Check(queue.push({65}, receipt, FullQueueAction::Reject) == SendStatus::Full,
+        "receipt exceeded byte budget");
+  StreamFrameReader reader;
+  int count = 0;
+  reader.read(*first, [&](WireBytes frame) {
+    Check(frame.size() == 1 && frame.front() == count++, "receipt order changed");
+  });
+  Check(count == 64 && queue.finishWrite(), "in-flight batch changed");
+  const auto last = queue.beginWrite();
+  Check(last && *last == WireBytes{0, 0, 0, 1, 64} && !queue.finishWrite(),
+        "lost next batch or failed to drain");
+}
+
 // 由测试显式完成在途写，确定性地控制慢连接何时释放预算。
 void SlowWriter() {
   NetLimits limits{};
@@ -104,6 +132,18 @@ void SlowWriter() {
         "refusing an internal batch disconnected the active channel");
   Check(slow.finishWrite() == false && slow.push({8}, {}) == SendStatus::Queued,
         "refusing a batch prevented further traffic after drain");
+
+  // 同一轮的多个实体位置共用一次写入。借出后到达的同键更新单独发送。
+  SendQueue poses(limits);
+  poses.open([](bool) {});
+  Check(poses.push({1}, 31) == SendStatus::Queued &&
+            poses.push({2}, 32) == SendStatus::Queued,
+        "replica updates not queued");
+  const auto both = poses.beginWrite();
+  Check(both && *both == WireBytes{0, 0, 0, 1, 1, 0, 0, 0, 1, 2} &&
+            poses.push({3}, 31) == SendStatus::Queued && poses.finishWrite() &&
+            poses.beginWrite()->back() == 3 && !poses.finishWrite(),
+        "replica batch overwrote in-flight updates");
 
   const auto full = slow.push(WireBytes(11), {});
   Check(full == SendStatus::Full && disconnected,
@@ -199,6 +239,7 @@ void Reconnect(const TlsFiles& server, const TlsFiles& peer) {
 int main(int argc, char** argv) {
   try {
     if (argc == 1) {
+      pop::WorkerReceipts();
       pop::SlowWriter();
       pop::StreamBoundaries();
     } else if (argc == 6) {

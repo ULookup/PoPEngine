@@ -1,17 +1,17 @@
-// 在世界分片执行出生、死亡和道具决定。数据库等待期间 Scene 只交换有界值副本。
+// Worker 在后台向 Platform 提交出生、死亡和道具决定，Scene 只交换有界值副本。
 #include "engine/session/economy.h"
 
-#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "engine/core/log.h"
-#include "services/assets/settlement.h"
+#include "engine/session/world_store.h"
 
 namespace pop {
 namespace {
@@ -21,13 +21,13 @@ class WorldSlot final : public SceneEconomy {
  public:
   // 初始只读，直到权威执行域公布承载代次。
   WorldSlot(SpaceId space, std::string instance)
-      : m_authority{space, 0, std::move(instance)} {}
+      : m_space(space), m_instance(std::move(instance)) {}
 
   // 冻结和接管均清除旧结果，即使恢复时复用了相同数字的游标。
   void activate(Id epoch) override {
     std::lock_guard lock(m_mutex);
-    if (m_authority.m_ownerEpoch == epoch) return;
-    m_authority.m_ownerEpoch = epoch;
+    if (m_ownerEpoch == epoch) return;
+    m_ownerEpoch = epoch;
     ++m_revision;
     m_lives.clear();
     m_decisions.clear();
@@ -74,13 +74,15 @@ class WorldSlot final : public SceneEconomy {
               int after_health) override {
     std::lock_guard lock(m_mutex);
     // 恢复包中先建立的屏障优先于主库本页其他 PENDING，事务再次校验原激活。
-    if (!m_proposal && !effect.m_operation.empty() && m_authority.m_ownerEpoch)
+    if (!m_proposal && !effect.m_operation.empty() && m_ownerEpoch)
       m_proposal = Proposal{effect.m_operation, apply, after_health};
   }
 
-  // 仅由共享数据库线程调用。取快照后释放锁，迟到结果只写回同一代邮箱。
+  // 仅由共享后台执行器调用。取快照后释放锁，迟到结果只写回同一代邮箱。
   void refresh() {
-    WorldAuthority authority;
+    session::EconomySync request;
+    request.set_space(m_space);
+    request.set_instance(m_instance);
     Id revision;
     Id entity = 0;
     Life entry;
@@ -88,8 +90,8 @@ class WorldSlot final : public SceneEconomy {
     std::optional<Id> cursor;
     {
       std::lock_guard lock(m_mutex);
-      if (!m_authority.m_ownerEpoch) return;
-      authority = m_authority;
+      if (!m_ownerEpoch) return;
+      request.set_owner_epoch(m_ownerEpoch);
       revision = m_revision;
       auto it = m_lives.upper_bound(m_lastEntity);
       for (std::size_t i = 0; i < m_lives.size(); ++i) {
@@ -106,64 +108,67 @@ class WorldSlot final : public SceneEconomy {
       if (m_decisions.empty()) cursor = m_cursor;
     }
 
+    if (!entity && !proposal && !cursor) return;
     if (entity) {
-      const auto result =
-          entry.m_lifeId.empty()
-              ? RegisterAssetLife(authority, entity, entry.m_generation)
-              : CommitAssetDeath(
-                    authority, entry.m_lifeId, entity, entry.m_generation,
-                    entry.m_reward.m_recipient,
-                    entry.m_reward.m_recipient ? entry.m_reward.m_item : 0,
-                    entry.m_reward.m_recipient ? entry.m_reward.m_quantity : 0);
-      std::lock_guard lock(m_mutex);
-      const auto it = m_lives.find(entity);
-      if (revision == m_revision && it != m_lives.end() &&
-          it->second.m_generation == entry.m_generation &&
-          result.m_code == AssetCode::Committed) {
-        it->second.m_state =
-            result.m_state == "DEAD" ? LifeState::Dead : LifeState::Alive;
-        it->second.m_lifeId =
-            result.m_lifeId.empty() ? result.m_operation : result.m_lifeId;
+      auto* life = request.mutable_life();
+      life->set_entity(entity);
+      life->set_generation(entry.m_generation);
+      life->set_life_id(entry.m_lifeId);
+      if (!entry.m_lifeId.empty() && entry.m_reward.m_recipient) {
+        life->set_recipient(entry.m_reward.m_recipient);
+        life->set_item(entry.m_reward.m_item);
+        life->set_quantity(entry.m_reward.m_quantity);
       }
     }
     if (proposal) {
-      const auto result =
-          DecideAssetEffect(authority, proposal->m_operation, proposal->m_apply,
-                            proposal->m_health);
-      if (result.m_code == AssetCode::Committed) {
-        std::lock_guard lock(m_mutex);
-        if (revision == m_revision) {
-          m_proposal.reset();
-          m_pending.reset();
-        }
+      auto* decision = request.mutable_proposal();
+      decision->set_operation(proposal->m_operation);
+      decision->set_apply(proposal->m_apply);
+      decision->set_health(proposal->m_health);
+    }
+    if (cursor) {
+      request.set_read_page(true);
+      request.set_after_sequence(*cursor);
+    }
+    const auto result = PlatformSyncEconomy(request);
+    std::lock_guard lock(m_mutex);
+    if (revision != m_revision) return;
+    if (entity && !result.life_id().empty()) {
+      const auto it = m_lives.find(entity);
+      if (it != m_lives.end() &&
+          it->second.m_generation == entry.m_generation) {
+        it->second.m_state = result.dead() ? LifeState::Dead : LifeState::Alive;
+        it->second.m_lifeId = result.life_id();
       }
     }
-    if (!cursor) return;
-    auto rows = ReadAssetDecisions(authority, *cursor);
-    auto pending = rows.empty() ? PendingAssetEffects(authority)
-                                : std::vector<SettlementResult>{};
-    std::lock_guard lock(m_mutex);
-    if (revision != m_revision || cursor != m_cursor || !m_decisions.empty())
-      return;
-    for (const auto& row : rows) m_decisions.push_back(Effect(row));
-    if (rows.empty()) {
+    if (proposal && result.effect_committed()) {
+      m_proposal.reset();
+      m_pending.reset();
+    }
+    if (!cursor || cursor != m_cursor || !m_decisions.empty()) return;
+    if (!result.page_ready())
+      throw std::runtime_error("world decisions unavailable");
+    for (const auto& row : result.decisions())
+      m_decisions.push_back(Effect(row));
+    if (result.decisions_size() == 0) {
       m_caughtUp = true;
       if (!m_proposal)
-        m_pending = pending.empty() ? std::nullopt
-                                    : std::optional(Effect(pending.front()));
+        m_pending = result.has_pending()
+                        ? std::optional(Effect(result.pending()))
+                        : std::nullopt;
     } else {
       m_pending.reset();
     }
   }
 
-  // 仅由数据库线程调用，按故障起止记录一次；连接凭据不写入日志。
+  // 仅由后台执行器调用，按故障起止记录一次。
   void recordAvailability(bool available) {
     if (available == !m_unavailable) return;
     m_unavailable = !available;
     if (available) {
-      LOG_INFO("event=world_settlement_resumed space={}", m_authority.m_space);
+      LOG_INFO("event=world_settlement_resumed space={}", m_space);
     } else {
-      LOG_ERROR("event=world_settlement_retry space={}", m_authority.m_space);
+      LOG_ERROR("event=world_settlement_retry space={}", m_space);
     }
   }
 
@@ -183,31 +188,33 @@ class WorldSlot final : public SceneEconomy {
     int m_health;             // 生效后绝对生命值。
   };
   // 世界死亡和取消记录也带序号，只推进接收水位。
-  static SceneItemEffect Effect(const SettlementResult& row) {
-    return {row.m_operation,
-            row.m_character,
-            row.m_generation,
-            row.m_item,
-            row.m_quantity,
-            row.m_sequence,
-            row.m_health,
-            row.m_state == "APPLY_COMMITTED" && !row.m_priorVisit};
+  static SceneItemEffect Effect(const session::EconomyRecord& row) {
+    return {.m_operation = row.operation(),
+            .m_character = row.character(),
+            .m_generation = row.generation(),
+            .m_item = row.item(),
+            .m_quantity = row.quantity(),
+            .m_sequence = row.sequence(),
+            .m_afterHealth = row.health(),
+            .m_apply = row.apply()};
   }
 
   mutable std::mutex m_mutex;                // 仅在交换内存状态时持有。
-  WorldAuthority m_authority;                // 已激活的世界权威。
+  const SpaceId m_space;                     // 所属场景。
+  const std::string m_instance;              // 承载 Worker 的启动身份。
+  Id m_ownerEpoch = 0;                       // 已激活的场景承载代次。
   Id m_revision = 0;                         // 每次启停递增，隔离迟到完成。
   std::map<Id, Life> m_lives;                // 每个经济 NPC 的当前生命周期。
   Id m_lastEntity = 0;                       // 后台轮转游标。
   std::optional<Id> m_cursor;                // 权威已安装的世界记录序号。
-  std::deque<SceneItemEffect> m_decisions;   // 数据库分页读取的有序记录。
+  std::deque<SceneItemEffect> m_decisions;   // Platform 分页返回的有序记录。
   std::optional<SceneItemEffect> m_pending;  // 下一笔待 Scene 处理的扣除。
   std::optional<Proposal> m_proposal;        // 目标屏障中固定的决定。
   bool m_caughtUp = false;                   // 本代首次从主写端追平恢复水位。
-  bool m_unavailable = false;                // 数据库线程观测到的上次故障状态。
+  bool m_unavailable = false;                // 后台执行器观测的上次故障状态。
 };
 
-// 同一进程内的经济地图共享线程。各次查询有数据库 I/O 截止时间。
+// 同一进程内的经济地图共享后台线程，各次 RPC 有独立截止时间。
 class WorldExecutor {
  public:
   // 工厂由 Worker 持有；回收线程以后各场才最终释放。
@@ -219,7 +226,7 @@ class WorldExecutor {
   }
 
  private:
-  // 故障场留下原操作，在下轮查询主写库；其余场继续推进。
+  // 故障场留下原操作，在下轮向 Platform 查询；其余场继续推进。
   void run(std::stop_token stop) {
     std::unique_lock lock(m_mutex);
     while (!stop.stop_requested()) {

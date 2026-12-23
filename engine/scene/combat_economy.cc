@@ -99,7 +99,9 @@ bool CombatSpace::advanceEconomy(bool allow_decisions) {
     // 提议，重试必须用相同的绝对值，即使此后已有命中等待发布。
     if (!allow_decisions && !m_itemBarrier) break;
     const auto rule = m_itemHealth.find(effect->m_item);
-    if (!m_itemBarrier && same && it->second.m_health > 0 &&
+    // 未进入世界决定的主动消耗在保护中不启动，已确认的结果按原号安装。
+    if (!m_itemBarrier && same && !it->second.m_control &&
+        it->second.m_health > 0 &&
         it->second.m_character == effect->m_character &&
         rule != m_itemHealth.end() && effect->m_quantity > 0) {
       const int health = it->second.m_health;

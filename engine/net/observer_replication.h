@@ -39,6 +39,9 @@ class ObserverReplication {
   // 新连接主动订阅后，其后续反馈只更新水位和关注目标。
   bool streaming() const { return m_streaming.load(); }
 
+  // 只有已排入本绑定可靠流的事件才推进取件位置。
+  Id combatAfter() const { return m_combatAfter.load(); }
+
   // 根据已发布的可见集合生成可靠创建、移除和可替换的位姿增量。
   void publish(const ReplicationRequest& request,
                const wire::ObserverView& view, const SendFrame& send,
@@ -65,6 +68,9 @@ class ObserverReplication {
   // 应用此前回复的确认；请求重建时使对应基线失效。
   void acceptFeedback(const ReplicationRequest& request);
 
+  // 事件独立于姿态替换和降频策略，任一事件无法入队时下一次从此处续取。
+  void publishCombat(const wire::ObserverView& view, const SendFrame& send);
+
   // 对已授权 AOI 和来袭公告分档，生成有限数量的可靠生命周期与位姿帧。
   void publishStream(const wire::ObserverView& view, const SendFrame& send,
                      const NetLimits& limits);
@@ -72,6 +78,7 @@ class ObserverReplication {
   const EntityBinding m_owner;             // 本连接取得的实体代次和会话代次。
   std::atomic_bool m_controlReady{false};  // 网络线程读取，复制线程发布。
   std::atomic_bool m_streaming{false};     // 首次安装持续复制后置位。
+  std::atomic<Id> m_combatAfter{};         // 本连接已入可靠队列的连续事件位置。
   std::mutex m_mutex;                      // 串行化可靠反馈与场景采样的提交。
   Id m_controlId = 0;                      // 最近安装的持续复制控制请求号。
   Id m_focus = 0;                          // 客户端当前关注的目标身份。

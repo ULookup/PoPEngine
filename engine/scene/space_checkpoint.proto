@@ -16,6 +16,12 @@ message EntityImage {
   optional float z = 10;
   optional uint64 applied_input_seq = 11;  // 最近已反映在权威位姿上的输入。
   uint64 movement_action_floor = 14;  // 经过纯移动地图时保留的上次战斗动作水位。
+  uint32 presence = 15;  // 0 可控，1 留场，2 正在恢复，4 正在离场。
+  int64 presence_deadline_ms = 16;  // 首次失联绝对截止，Unix 毫秒。
+  float body_yaw = 17;  // 身体朝向，度。
+  float view_pitch = 18;  // 观察俯仰角，度。
+  bool crouched = 19;  // 只保留站蹲姿态。
+  bytes godogs_state = 20;  // 游戏层的生命代次、血量和累计治疗。
   CombatActorImage combat = 12;  // Schema 2 的战斗属性及防重记录。
 }
 
@@ -87,6 +93,56 @@ message ItemBarrierImage {
   int32 cancel_health = 6;   // 提议取消后的排队结果。
 }
 
+// 一个护送名额的签约参数和运行状态。坐标和判定半径均为厘米。
+message GodogsEscort {
+  uint64 id = 1;             // 合同号。
+  uint64 boss = 2;           // 雇主角色。
+  uint64 guard = 3;          // 护卫角色，空位为零。
+  int32 seat = 4;            // 合同内名额编号。
+  int32 site = 5;            // 目的地编号。
+  int32 fee = 6;             // 单人预存报酬。
+  int32 start_x = 7;         // 集合点横坐标。
+  int32 start_z = 8;         // 集合点纵坐标。
+  int32 goal_x = 9;          // 终点横坐标。
+  int32 goal_z = 10;         // 终点纵坐标。
+  int32 far_cm = 11;         // 超出后进入追赶。
+  int32 near_cm = 12;        // 回到范围内恢复随行。
+  int32 circle_cm = 13;      // 集合与抵达半径。
+  int32 grace_ms = 14;       // 满额追赶时间，毫秒。
+  int32 restore_ms = 15;     // 连续随行恢复宽限所需毫秒。
+  int32 term_ms = 16;        // 合同有效时长，毫秒。
+  int32 stage = 17;          // 延续现有名额状态码。
+  uint64 deadline = 18;      // 集合或履约截止，Unix 毫秒。
+  uint64 last_ms = 19;       // 上次采样，Unix 毫秒。
+  int32 grace = 20;          // 剩余追赶毫秒。
+  int32 stable = 21;         // 连续随行毫秒。
+  int32 paused = 22;         // 该名额是否暂停。
+  int32 deferred = 23;       // 交锋结束后解约。
+  int32 eligible = 24;       // 提交解约当时是否获得报酬。
+}
+
+// 最新一期委托。奖励由合同号唯一标识，现场完成与资产到账分别表示。
+message GodogsBounty {
+  uint64 id = 1;          // 委托号。
+  uint64 hunter = 2;      // 接单人。
+  uint64 actor_life = 3;  // 接单时的玩家生命代次。
+  uint64 life = 4;        // 触发或回巢后的精英代次。
+  int32 stage = 5;        // 接取、触发、参与、完成或失效。
+  uint64 deadline = 6;    // 有效期截止，Unix 毫秒。
+  uint64 next_ms = 7;     // 下次开放时刻，Unix 毫秒。
+  int32 prize = 8;        // 约定赏金。
+  string note = 9;        // 个人任务说明。
+}
+
+// 旧检查点只含存活生命，首次业务装载时兼容。新检查点也保留下一次生成时刻。
+message GodogsWorld {
+  repeated GodogsEscort escort = 1;  // 活跃名额。
+  GodogsBounty bounty = 2;           // 本场最新委托。
+  repeated bytes beasts = 3;         // 每只野兽的 Beast 私有生命数据。
+  uint64 last_event_ms = 4;          // 本场最后一个世界事件的 Unix 毫秒。
+  bytes recovery_json = 5;           // 仅接管时由后台附加，现场安装后不重复保存。
+}
+
 message SpaceImage {
   uint32 schema = 1;
   uint64 space_id = 2;
@@ -104,6 +160,10 @@ message SpaceImage {
   repeated CombatEffectImage combat_effects = 14;
   uint64 applied_effect_seq = 15; // 已安装的持久效果记录序号。
   ItemBarrierImage item_barrier = 16; // 目标生命屏障。
+  bytes vehicle_snapshot = 17;  // M2 的单车、空仓、驾驶版本和四个座位。
+  repeated GodogsState godogs_beasts = 18;  // 只保存仍然存活的兽群个体及本轮生命。
+  repeated bytes other_vehicles = 20;  // 其他独立车身，主车继续使用字段 17。
+  GodogsWorld godogs_world = 19;  // 主场景负责的合同、委托、兽群生命与事件水位。
 }
 
 // 游戏规则选择需要跨图携带的临时值。时间均相对于源冻结 Tick。
@@ -115,4 +175,14 @@ message AvatarCarry {
   optional int32 resource = 5;
   map<uint64, uint64> cooldown_ticks = 6;
   uint64 dodge_ticks = 7;
+  bytes godogs_state = 8;  // 仅在同一代次的换图交接中携带。
+}
+
+// 私有存档只包含接管生命必需的数值。动作、体力、反制和其他限时状态不随角色落库。
+message GodogsState {
+  uint64 character = 1;
+  uint64 life = 2;
+  int32 hp = 3;
+  uint64 healed_total = 4;
+  uint64 saved_ms = 5;
 }

@@ -2,7 +2,6 @@
 #include "engine/cluster/worker_admin.h"
 
 #include <grpcpp/grpcpp.h>
-#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <chrono>
@@ -15,10 +14,9 @@
 #include "engine/core/log.h"
 #include "engine/net/grpc_tls.h"
 #include "engine/scene/map_config.h"
+#include "engine/session/character_world.h"
 #include "space_checkpoint.pb.h"
-#include "storage/world_query.h"
 #include "tools/cluster/activation_guard.h"
-#include "tools/cluster/world_store.h"
 #include "worker_admin.grpc.pb.h"
 
 namespace pop {
@@ -27,87 +25,41 @@ namespace {
 // 对象上传和 SQL 提交在协调侧执行，Worker 仅接受有界的单场恢复包。
 constexpr int MAX_ADMIN_BYTES = 4 * 1024 * 1024;
 
-// MySQL 的 UNHEX 在管理线程解出受限的恢复包，世界库保存的原交接号固定。
-std::string ReadCarry(MYSQL& db, const std::string& operation) {
-  auto bytes = ExecuteWorldScalar(db,
-                                  "SELECT UNHEX(carry->>'$.image') FROM "
-                                  "avatar_transfer WHERE transfer_id=?",
-                                  {operation});
-  checkpoint::AvatarCarry image;
-  if (bytes.size() > 4096 || !image.ParseFromString(bytes) ||
-      !image.character())
-    throw std::runtime_error("invalid durable avatar image");
-  return bytes;
-}
-
-// 接管已提交、Control 尚未开放准入。按角色主键分页，在管理线程回读持久成员。
-std::vector<AvatarMember> ReadSpaceMembers(SpaceId space, std::size_t budget) {
-  auto db = OpenWorldConnection();
+// 无会话集群保留原本的本地控制校验。有会话的 Worker 必须通过 Platform，
+// 请求失败不降级直连主库。管理线程按原控制队列预算汇总恢复包。
+std::vector<AvatarMember> ReadAuthority(const cluster::Command& cmd,
+                                        SpaceAction action,
+                                        std::size_t budget = 0,
+                                        bool reconcile = false) {
+  AuthorityRead query{.m_action = action,
+                      .m_space = cmd.space(),
+                      .m_instance = cmd.instance(),
+                      .m_epoch = cmd.epoch(),
+                      .m_operation = cmd.operation(),
+                      .m_members = reconcile};
+  auto read = &character_world::Read;
+#ifdef POP_BUILD_SESSIONS
+  if (PlatformEnabled()) read = &PlatformAuthority;
+#endif
   std::vector<AvatarMember> members;
-  Id cursor = 0;
   for (;;) {
-    const auto page = YAML::Load(ExecuteWorldScalar(
-        *db,
-        "SELECT JSON_ARRAYAGG(JSON_ARRAY(character_id,session_epoch,"
-        "spawn_x,spawn_y,spawn_z,avatar_owner_epoch,last_avatar_transfer)) "
-        "FROM (SELECT character_id,session_epoch,spawn_x,spawn_y,spawn_z,"
-        "avatar_owner_epoch,last_avatar_transfer FROM admission_seat WHERE "
-        "space_id=? AND has_avatar AND character_id>? ORDER BY character_id "
-        "LIMIT 32) p",
-        {std::to_string(space), std::to_string(cursor)}));
-    if (page.IsNull()) return members;
-    for (const auto& row : page) {
-      const Id id = row[0].as<Id>();
-      AvatarMember member{.m_binding = {.m_entity = id,
-                                        .m_generation = 1,
-                                        .m_sessionEpoch = row[1].as<Id>()},
-                          .m_position = {.m_x = row[2].as<float>(),
-                                         .m_y = row[3].as<float>(),
-                                         .m_z = row[4].as<float>()},
-                          .m_avatarEpoch = row[5].as<Id>()};
-      if (!row[6].IsNull())
-        member.m_carry = ReadCarry(*db, row[6].as<std::string>());
+    auto page = read(query);
+    if (!reconcile) return page;
+    if (page.size() > AUTHORITY_PAGE_SIZE)
+      throw std::runtime_error("invalid member page");
+    const Id previous = query.m_after;
+    for (auto& member : page) {
+      if (member.m_binding.m_entity <= previous)
+        throw std::runtime_error("invalid member cursor");
       const auto bytes = sizeof(member) + member.m_carry.capacity();
       if (bytes > budget)
         throw std::runtime_error("member recovery exceeds control budget");
       budget -= bytes;
+      query.m_after = std::max(query.m_after, member.m_binding.m_entity);
       members.push_back(std::move(member));
-      cursor = std::max(cursor, id);
     }
-    if (page.size() < 32) return members;
+    if (page.size() < AUTHORITY_PAGE_SIZE) return members;
   }
-}
-
-// 在 Worker 独立查验交接阶段和当前承载。命令参数无法替换角色、出生点和快照。
-AvatarMember TransferMember(const cluster::Command& cmd) {
-  const bool source = cmd.action() == cluster::Command::DEPART_AVATAR ||
-                      cmd.action() == cluster::Command::FINISH_DEPARTURE;
-  const bool committed = cmd.action() == cluster::Command::ARRIVE_AVATAR ||
-                         cmd.action() == cluster::Command::FINISH_DEPARTURE;
-  auto db = OpenWorldConnection();
-  const auto row = YAML::Load(ExecuteWorldScalar(
-      *db,
-      "SELECT (SELECT JSON_ARRAY(t.character_id,t.session_epoch,t.old_epoch,"
-      "t.spawn_x,t.spawn_y,t.spawn_z) FROM avatar_transfer t JOIN space_guard "
-      "g "
-      "ON g.space_id=IF(?='1',t.source_space,t.target_space) WHERE "
-      "t.transfer_id=? "
-      "AND g.space_id=? AND g.worker_instance_id=? AND g.owner_epoch=? AND "
-      "t.state=?)",
-      {source ? "1" : "0", cmd.operation(), std::to_string(cmd.space()),
-       cmd.instance(), std::to_string(cmd.epoch()),
-       committed ? "COMMITTED" : (source ? "COPYING" : "PREPARING")}));
-  if (!row.IsSequence()) throw std::runtime_error("avatar transfer fenced");
-  AvatarMember member{.m_binding = {.m_entity = row[0].as<Id>(),
-                                    .m_generation = 1,
-                                    .m_sessionEpoch = row[1].as<Id>()},
-                      .m_position = {.m_x = row[3].as<float>(),
-                                     .m_y = row[4].as<float>(),
-                                     .m_z = row[5].as<float>()},
-                      .m_avatarEpoch = row[2].as<Id>() + (source ? 0 : 1)};
-  if (cmd.action() == cluster::Command::ARRIVE_AVATAR)
-    member.m_carry = ReadCarry(*db, cmd.operation());
-  return member;
 }
 
 // 将内部 RPC 映射到 Scene 能按 Tick 安全点提交的动作。
@@ -261,7 +213,7 @@ class Admin final : public NetworkListener,
         return {grpc::StatusCode::FAILED_PRECONDITION, "target draining"};
       if (m_draining && cmd->action() == cluster::Command::RESTORE) {
         // 排空阻止新预装，已经提交给本实例的归属仍可完成接管。
-        CheckActivation(cmd->space(), m_instance, cmd->epoch());
+        ReadAuthority(*cmd, SpaceAction::Activate);
       }
       SpaceCommand request{SceneAction(cmd->action()), cmd->epoch()};
       std::unique_lock<std::mutex> avatar_lock;
@@ -270,7 +222,9 @@ class Admin final : public NetworkListener,
           cmd->action() == cluster::Command::ARRIVE_AVATAR ||
           cmd->action() == cluster::Command::FINISH_DEPARTURE) {
         request.m_operation = cmd->operation();
-        request.m_members.push_back(TransferMember(*cmd));
+        request.m_members = ReadAuthority(*cmd, request.m_action);
+        if (request.m_members.size() != 1)
+          throw std::runtime_error("missing avatar transfer member");
         avatar_lock =
             LockAvatarBinding(request.m_members.front().m_binding.m_entity);
       }
@@ -299,19 +253,17 @@ class Admin final : public NetworkListener,
         }
       }
       if (cmd->action() == cluster::Command::ACTIVATE) {
-        // 目标用本机主写库连接核验归属。控制线程等待，不占用普通 Tick。
-        CheckActivation(cmd->space(), m_instance, cmd->epoch());
-        if (cmd->epoch() > 1 && !m_worker.ownerEpoch(cmd->space()) &&
-            m_config.m_sessions && m_config.m_sessions->m_attachListen) {
-          const auto lane = static_cast<std::size_t>(Lane::Control);
-          request.m_reconcileMembers = true;
-          request.m_members =
-              ReadSpaceMembers(cmd->space(), m_config.m_budgets[lane].m_bytes);
-        }
-      } else if (cmd->action() == cluster::Command::FREEZE) {
-        CheckFreeze(cmd->space(), m_instance, cmd->epoch(), cmd->operation());
-      } else if (cmd->action() == cluster::Command::RESUME) {
-        CheckResume(cmd->space(), m_instance, cmd->epoch(), cmd->operation());
+        // 管理线程等待当前授权，普通 Tick 不参与数据库或网络调用。
+        const auto lane = static_cast<std::size_t>(Lane::Control);
+        request.m_reconcileMembers =
+            cmd->epoch() > 1 && !m_worker.ownerEpoch(cmd->space()) &&
+            m_config.m_sessions && m_config.m_sessions->m_attachListen;
+        request.m_members = ReadAuthority(*cmd, request.m_action,
+                                          m_config.m_budgets[lane].m_bytes,
+                                          request.m_reconcileMembers);
+      } else if (cmd->action() == cluster::Command::FREEZE ||
+                 cmd->action() == cluster::Command::RESUME) {
+        ReadAuthority(*cmd, request.m_action);
       }
       if (context->IsCancelled()) return grpc::Status::CANCELLED;
       auto result = m_worker.manageSpace(cmd->space(), std::move(request));

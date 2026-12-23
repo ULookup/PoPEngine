@@ -29,6 +29,9 @@ WireBytes EncodeFrame(wire::MessageType type, std::string payload);
 // 拒绝空帧、超长帧、未知协议或载荷长度不符；消息类型由各入口校验。
 std::optional<wire::Envelope> DecodeFrame(const WireBytes& bytes);
 
+// 对通过网关基础检查的操作立即尝试发送收件通知，失败不改变后续处理。
+void NotifyReceived(const SendFrame& send, const wire::Envelope& command) noexcept;
+
 // 填充输入关联字段并向原连接提交可靠回执。
 void ReplyToInput(const SendFrame& send, Id request, Id sequence, SpaceId space,
                   Tick tick, wire::InputStatus status);

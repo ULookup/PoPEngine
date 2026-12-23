@@ -80,6 +80,23 @@ std::optional<wire::Envelope> DecodeFrame(const WireBytes& bytes) {
   return envelope;
 }
 
+void NotifyReceived(const SendFrame& send,
+                    const wire::Envelope& command) noexcept {
+  try {
+    wire::CommandReceived receipt;
+    receipt.set_receipt_id(command.receipt_id());
+    receipt.set_command_type(command.message_type());
+    SendOptions options;
+    options.m_received = true;
+    send(EncodeFrame(wire::COMMAND_RECEIVED, receipt.SerializeAsString()),
+         std::move(options));
+  } catch (...) {
+    // 不重放操作，也不能把收件通知的发送故障解释成游戏逻辑拒绝。
+    LOG_ERROR("event=command_received_send_failed receipt_id={}",
+              command.receipt_id());
+  }
+}
+
 void ReplyToInput(const SendFrame& send, Id request, Id sequence, SpaceId space,
                   Tick tick, wire::InputStatus status) {
   wire::InputReceipt receipt;

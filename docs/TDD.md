@@ -109,11 +109,22 @@ ODB 编译器作为构建工具生成映射代码，生成结果与服务代码�
 | 进程 | 服务模块 | 运行边界 |
 | --- | --- | --- |
 | Gateway | GatewayService | 公网连接与实时消息路由 |
-| GameWorker | PlayerService、SceneService | 独立 Player 执行分片与 Scene 执行分片 |
-| Platform | AuthService、SocialService、ChatService、MailService、MarketService、MatchService、LeaderboardService | 业务模块各自拥有邮箱、数据入口和并发预算 |
+| GameWorker | PlayerService、SceneService | 常规实例分别调度 Player 与 Scene 分片，启用会话时持久业务交给 Platform。区域专用实例只执行内部运动计算 |
+| Platform | AuthService、SocialService、ChatService、MailService、MarketService、MatchService、LeaderboardService | 承接角色和世界事务，战斗结算独立监听。按配置启动资产、市场和赛季后台投递 |
 | Control | WorldCoordinator | Directory、WorldScheduler、TransferCoordinator、FencingAdapter、管理入口 |
 
 Session 属于 PlayerService。Combat、Buff、AI、AOI、Replication 属于 SceneService。Outbox Relay、Inbox Consumer 和 Repository 属于复用基础设施模块，不新增业务服务边界。
+
+### 会话服持久业务配置
+
+启用 `sessions` 的 GameWorker 必须配置下表两个拨号端点，由提供持久业务的 Platform 配置对应监听。每个端点填写 `host`、`port` 和 `tls` 下的 `ca`、`certificate`、`key`、`peer_name`。两条链路使用独立的 mTLS 连接、监听端口与服务线程预算。
+
+| 配置项 | Platform 内部接口 | 职责 |
+| --- | --- | --- |
+| `sessions.persistence` | [CharacterStore](../engine/session/character_store.proto)、[AssetStore](../engine/session/asset_store.proto)、[WorldStore](../engine/session/world_store.proto) | 选角、会话、准入与交接核验、资产、私有视图、场景交易、通用持久效果 |
+| `sessions.settlement` | [CombatStore](../engine/session/combat_store.proto) | Godogs 战斗决定提交、启动重放与历史原单查询 |
+
+Platform 可与认证共同部署，或配置 `sessions.storage_only: true` 专门承接持久业务，后者省略 `sessions.listen`。先启动持久业务端，Worker 经 `AssetStore.Describe` 查询资产投递能力后才启动分片。启用通用持久道具的地图还要求集群归属和资产投递均可用。Worker 不配置业务库凭据，RPC 失败时不会回退直连。Control 保留准入、交接及所有权事务。未启用 `sessions` 的独立集群仍在本地管理路径核验世界库。[配置解析](../engine/core/config.cc) · [启动顺序](../apps/process.cc) · [管理核验](../engine/cluster/worker_admin.cc)
 
 ### 代码结构
 
@@ -121,11 +132,12 @@ Session 属于 PlayerService。Combat、Buff、AI、AOI、Replication 属于 Sce
 | --- | --- |
 | apps/gateway | Gateway 进程入口与装配 |
 | apps/game_worker | Player 与 Scene 执行分片装配 |
-| apps/platform | 认证与公共业务服务装配 |
+| apps/platform | 认证、公共业务和持久业务装配 |
 | apps/control | 世界控制与管理装配 |
 | engine/core | ID、时间、错误、资源句柄和公共值类型 |
 | engine/net | MsQuic 适配、Boost.Asio/OpenSSL 的 TCP/TLS 会话和帧编码、Boost.Beast 内网 HTTP 接口 |
 | engine/runtime | 邮箱、执行分片、计时、任务池与生命周期 |
+| engine/session | 会话接口、Worker 异步调用及 Platform 内部持久业务处理器 |
 | engine/script | Lua VM、宿主 API、发布注册表与脚本状态 |
 | engine/scene | Space 权威、实体与 Grid 索引、导航、碰撞、AOI 与复制 |
 | services | 十一个服务的领域模块及应用接口 |
@@ -150,7 +162,9 @@ GCC 用于 Linux 服务发布构建。vcpkg 清单管理 C++ 依赖，ODB 工具
 
 同一 Space 内，移动、战斗、Buff、AI、AOI 和复制共享本地场景数据。每个实体可以随位置变化更新所属 Grid。普通跨格与同场交互通过内存索引和场景函数完成。跨 Space 仅支持显式换图，战斗查询和施法目标局限于发起者当前 Space。
 
-计算池按批读取指定 SpaceId、Tick、阶段和版本的不可变输入，生成线程本地的接触候选、弹道或范围查询结果、复制候选与编码块。各阶段由 Scene 分片核对版本和完整性，再以确定的顺序合并。重叠接触岛及多效果修改同一实体时按规则规定的次序提交。工作线程仅产出值结果。数据库、导航重计算及资源读取通过各自专用执行池执行，异步完成时重新校验对象身份、代次和输入版本。
+计算池按批读取指定 SpaceId、Tick、阶段和版本的不可变输入，生成线程本地的接触候选、弹道或范围查询结果、复制候选与编码块。各阶段由 Scene 分片核对版本和完整性，再以确定的顺序合并。重叠接触岛及多效果修改同一实体时按规则规定的次序提交。工作线程仅产出值结果。异步完成时重新校验对象身份、代次和输入版本。
+
+每个 [PlayerQueue](../services/admission/player_queue.cc) 的后台线程数取 4 和本分片控制通道条数上限中的较小值。同一角色按入队顺序执行。上一次任务派发后，分片要等结果回投才会派发该角色的下一项任务。其他角色可使用空闲线程。排队、执行和等待回投共用条数及字节预算。容量用尽或执行前过期时返回重试。调用方超时后，已派发任务仍占用该角色的执行名额，结果未知时按原请求号查询。Player 和 Scene 逻辑线程均不等待持久业务 RPC。
 
 ### 邮箱与预算
 
@@ -187,6 +201,7 @@ GCC 用于 Linux 服务发布构建。vcpkg 清单管理 C++ 依赖，ODB 工具
 | 客户端至 Gateway | QUIC | 游戏主连接 |
 | 客户端至 Gateway | TCP、TLS | QUIC 连接失败后的兼容连接 |
 | Gateway 至 Scene | Boost.Asio/OpenSSL、TCP、mTLS、Protobuf | 按 Space 和连接批量传输入、权威事件和复制块 |
+| Scene 至区域计算节点及 Control | gRPC C++、Protobuf、mTLS | 区域运动计算与分配建议分别使用独立队列，见[区域协议](../engine/scene/region.proto) |
 | Space 换图与 Worker 交接控制 | gRPC C++、Protobuf、mTLS | 预约、源冻结、目标准备、权威提交、结果查询与激活 |
 | 业务与控制服务 | gRPC C++、Protobuf、mTLS | 角色、公共业务、目录与管理接口 |
 | 大块资源和迁移状态 | 独立限速传输通道、对象存储 | 资源、迁移快照和检查点 |
@@ -204,7 +219,11 @@ Gateway 与 Scene 的 Asio 长连接分别承载输入及关键事件、普通�
 | 资产与公共业务 | 可靠流 | 稳定 `operation_id`、持久结果与结果查询 |
 | 聊天 | 独立可靠流 | 频道权限、消息标识和独立流量预算 |
 
-QUIC 连接在握手阶段协商 DATAGRAM 能力，缺少该能力的连接进入 TCP 兼容路径。TCP 路径采用相同应用消息语义；连续状态在进入套接字发送缓冲前执行合并。兼容路径单独采集丢包和队头阻塞下的时延指标。
+QUIC 连接在握手阶段协商 DATAGRAM 能力。TCP/TLS 和 QUIC 是当前支持的两种传输，使用同一版协议。传输层可以将连续可靠帧合为一次写入，每帧仍保留独立边界、顺序和字节计量。Worker 回送的相邻执行结果可在借出前拼成一个写项，上限为 64 帧和 4096 字节。所有写项及在途写共享同连接原有的写项数和字节限制。
+
+Godogs 的 PLAYER_INPUT、PLAYER_ACTION、MINING_COMMAND、PUBLIC_COMMAND、PURCHASE、ITEM_USE 必须在 Envelope 携带非零 receipt_id。每条物理连接分别编号。通过入口校验后，Gateway 立即异步发出 COMMAND_RECEIVED，回显本次编号和命令类型。收件通知允许丢失，不能作为执行、重试或结算依据。客户端用同机单调时钟测量从交给传输到解析收件通知的往返耗时。重发命令使用新的收件编号，原业务幂等键保持不变。
+
+移动输入由 GameWorker 按当前控制绑定独立计量条数和字节。只有场景创建或更新绑定才分配存储。以取得队列锁的单调时刻确定模拟步，截止点后到达的输入留给下一步。相同绑定、同一步、同状态且有效期不缩短的更新可在投递阶段替换旧序号。不同状态留给场景按序号从大到小校验，每步最多采用一个合法状态。离散动作继续按接收顺序排队，拥有独立的有界额度。权限变化、等待超时和入口满载仍会阻止执行。只有场景发布对应状态后的 APPLIED 才能证明某条输入已执行。
 
 QUIC DATAGRAM 的大小受路径报文预算约束。单个应用状态报文控制在配置的安全载荷内，大型完整快照经过可靠流分块发送。接收端按快照标识组装完整状态，完成校验后原子安装基线。
 
@@ -304,6 +323,18 @@ SpaceId 唯一标识已创建的地图或战场实例。WorldScheduler 按整场
 玩家越过 Grid 边界时仍使用同一 SpaceId 和实体身份。Scene 更新位置，把实体从旧索引移入新索引并刷新感兴趣范围。这个步骤保持 Avatar 和 Space 承载代次，仅需访问当前 Space 的内存。
 
 场内实体由所属 Space 唯一写入。每个玩家、投射物和目标都能跨任意本地网格继续参与同一 Tick 的碰撞、受击和施法。显示复制和并行计算使用只读状态快照，计算线程将结果交给当前分片提交。
+
+### Godogs 道路地图的区域计算
+
+启用 `regions` 后，[RegionStep](../games/godogs/region_step.cc) 根据步前位置和 X、Z 分界将角色分到固定区域。车根决定整车和乘员所在区域。位置越界从下一步生效，Space、实体绑定和驾驶许可不变。未启用时沿用场景内模拟。
+
+1. Scene 采样有效输入、跳跃状态、负重与技能移动限制，把可能影响本区的邻区角色、车体和预约占地一起发给执行节点。[区域模拟](../games/godogs/region_simulation.cc) 复用原有徒步规则和道路数据，邻区角色只参与阻挡。
+2. Scene 核对来源进程、场景代次、步号、区域、分配版本、资源版本和阶段，再按实体顺序检查绑定、输入序号、位移和落点。出现跨区占位冲突时，Scene 用本步输入重算该角色的运动。
+3. 需要推进车辆时，Scene 用已更新的徒步位置和核准的驾驶意图单独发起第二阶段。连续提交的物理步可复用 Jolt 车身。跨区或缓存失效时从已提交的姿态、线速度、角速度、轮速和动力状态恢复，重新求解悬挂与接触。Scene 仅采用物理结果，保留驾驶许可、座位和车仓，最后统一发布快照与输入回执。
+
+RegionStep 对徒步和车辆阶段各设 15 毫秒的结果等待预算。[SceneShard](../engine/scene/scene_shard.cc) 为未完成的 Space 保留本步输入和回执，约 0.5 毫秒后重查。该场暂不处理步间请求，同分片其他场可继续推进。目标场有未完成步时，整车跨场交接按原号重试。区域队列满、结果无效或到期仍未就绪时由 Scene 本地补算。等待时间与补算成本都会计入本步耗时。
+
+[区域执行器](../engine/session/region_rpc.cc) 为本机和每个远端节点分别使用有界发送队列。每个目的节点有两条独立队列。不同节点和同一节点的不同区域都可并发，同一区域的物理状态由独立的锁保护。启用自动分配后，每 40 步汇总各区域工作量，每个角色的徒步步进计 1，每次车辆步进计 8。该计数只估算运动工作量。[Control](../engine/session/region_balance.h) 每次最多建议改派一个已有区域，预估最高节点负载须至少降低 10 个计数且降幅达到 20%。Scene 在后续步开始时按版本采纳建议。单个拥挤区域不会自动拆分，战斗裁定和整场提交仍由原 Scene 执行。
 
 ### 同场技能、阻挡与弹道
 
@@ -409,7 +440,7 @@ Lua 发布包包含模块、配置、运行态 Schema、依赖接口清单和资
 | Market | 订单、参与方、预留结果、全局交易决定和结算进度 | Market Repository |
 | Redis 读视图 | 排行、展示资料、辅助索引、路由缓存 | 持久事件驱动更新与重建 |
 
-Market 记录托管和预留状态，个人钱包的写入始终经过 Player 的资产入口。Mail 的展示状态根据已提交领取结果更新，邮件展示缓存不参与附件是否已经领取的最终判断。
+Market 记录托管和预留状态。Platform 按 Player 资产域的写权和版本校验钱包变更。Mail 的展示状态根据已提交领取结果更新，邮件展示缓存不参与附件是否已经领取的最终判断。
 
 每个逻辑数据分片采用 MySQL InnoDB Cluster 单主写入拓扑，由 MySQL Router 提供分片内连接路由。应用分片路由负责把稳定业务身份映射到相应集群。分片内复制和应用层数据分片分别管理。
 
@@ -417,7 +448,7 @@ Market 记录托管和预留状态，个人钱包的写入始终经过 Player �
 
 持久化层采用 ODB、C++ Repository、有界数据库执行池和按数据库分片划分的连接池。普通对象映射使用 ODB；精确条件更新、复杂查询和批处理使用参数化 SQL。两种访问方式共享显式传递的事务上下文和实际数据库连接。
 
-一次业务事务作为一个完整执行任务进入数据库执行池。事务内的 Repository 调用不自行提交。数据库任务完成提交或回滚并释放连接后，将值类型结果投递到对象所属执行分片。数据库工作线程不访问 Lua VM、PlayerActor 或 Scene 的可变内存。
+会话服的角色和世界业务由 Platform 在内部 RPC 处理线程执行。事务提交或回滚并释放连接后，Platform 返回业务结果。Worker 按原请求和代次将结果交还所属执行域。数据库工作线程不访问 Lua VM、PlayerActor 或 Scene 的可变内存。
 
 数据库任务具有稳定操作 ID、截止时间和明确的操作类型。队列同时限制任务数与任务字节数。过载在入队前返回受控拒绝。已经进入提交阶段的超时任务进入结果查询流程，取消等待不等于取消事务。
 
@@ -530,11 +561,11 @@ UNKNOWN 是调用结果，不作为交接终态。源与目标通过 transfer_id
 
 ## 10. 资产与经济业务
 
-资产命令在 PlayerActor 中串行进入资产操作队列。一个角色同一时刻只有一个正在提交的资产事务，其他冲突命令等待该操作终态。异步等待期间，该线程继续执行其他 Actor。
+角色资产命令经 Player 分片排队，后台执行器向 Platform 提交。涉及同一资产的冲突操作按原守卫和事务顺序处理。已受理的请求超时后仍须核实终态。
 
 ### 单角色资产
 
-购买、领取和奖励入账采用稳定业务幂等键。一个本地事务完成 owner 守卫校验、业务前置条件校验、资产变更、领取或结算标记、资产流水、操作结果和 Outbox 写入。事务成功后，PlayerActor 根据数据库返回的已提交版本更新工作内存。
+购买、领取和奖励入账采用稳定业务幂等键。Platform 在一个本地事务内完成 owner 守卫校验、业务前置条件校验、资产变更、领取或结算标记、资产流水、操作结果和 Outbox 写入。事务成功后，PlayerActor 根据已提交版本更新工作内存。
 
 业务幂等键体现真实业务实体，例如 `claim_id`、`purchase_id`、`settlement_id`。消息 ID 标识一次事件记录。重复生成消息 ID 不改变业务幂等键，同一业务操作不会因消息重新包装而再次生效。
 
@@ -546,7 +577,7 @@ UNKNOWN 是调用结果，不作为交接终态。源与目标通过 transfer_id
 
 ### 邮件附件授权
 
-MailService 将不可变附件定义、接收角色、有效期和 grant_id 写入邮件投递事务，并通过 Outbox 将领取授权同步到角色分片。Player 在角色分片保存 recipient_grant，确认授权已安装后邮件进入可领取状态。
+MailService 将不可变附件定义、接收角色、有效期和 grant_id 写入邮件投递事务，并通过 Outbox 将领取授权同步到角色分片。Platform 的角色业务在该分片保存 recipient_grant，确认授权已安装后邮件进入可领取状态。
 
 领取事务校验授权接收者、有效期和未领取状态，并同时写入 mail_claim、资产变化、流水、操作结果与 Outbox。Mail 的展示状态由领取事实更新。这样，角色分片内的一次事务同时控制授权消费和资产入账。
 
@@ -591,13 +622,21 @@ stateDiagram-v2
 
 游戏规则可通过 `ctx.reward_to(entity_id, generation)` 选择当前已绑定的受益角色。场景把角色身份随原效果和待结算的致死事实保存进检查点。未选择受益角色的死亡仍然提交，世界分片仅在有受益角色时生成奖励事件。
 
-场景恢复时先装载检查点，再读取检查点之后已提交的死亡与结算记录，并按 `life_id` 对齐。已完成结算的目标保持终态，正式重生的 NPC 使用新的持久出生实例。Player 依据结算 ID 幂等入账，重复事件不重复发奖。
+场景恢复时先装载检查点，再经 Platform 读取检查点之后已提交的死亡与结算记录，并按 `life_id` 对齐。已完成结算的目标保持终态，正式重生的 NPC 使用新的持久出生实例。Platform 的角色资产消费者依据结算 ID 幂等入账。
 
 该设计把持久保证限定在明确的结算完成点。普通位置变化、受击、移动和连续战斗计算不逐 Tick 写入数据库。
 
 ### 实时消耗品
 
-实时消耗品采用持久扣除后激活的流程。Player 在本地事务中扣除物品并写入 `item_use_operation` 与 Outbox，使用同一个 `operation_id` 驱动 Scene 的效果处理。Scene 收到该已提交激活事实后，校验指定角色、场景生命周期和动作有效条件。
+通用实时消耗品采用持久扣除后激活的流程。Player 经 Platform 在角色分片扣除物品并写入 `item_use_operation` 与 Outbox，使用同一个 `operation_id` 驱动 Scene 的效果处理。Scene 收到该已提交激活事实后，校验指定角色、场景生命周期和动作有效条件。
+
+[场景经济邮箱](../engine/session/economy.cc) 在锁外调用 `WorldStore.SyncEconomy`。同一次请求中的生命登记或死亡、效果决定和恢复页分别确认。读页失败保留原游标。场景代次已变化时丢弃迟到结果。
+
+Godogs 的角色在场景安装角色及装备、生命与原单后才可移动、出手和受击。网关提交真实意图，GameWorker 的场景分片在固定移动步之间另行唤醒到期动作，固定段无需客户端确认。按预定毫秒排序，同毫秒的玩家、野兽接触读取同一份接触前状态，竞争同一份反制、体力和剩余生命。先分配伤害，再处理中断、死亡与治疗。普通掉血沿用现场状态与检查点，未承诺可恢复的最大回退时间。
+
+需要持久化的裁定生效前预留[战斗日志](../games/godogs/combat_delivery.cc)槽位。每个 Worker 为关键决定和独立成长各留 2048 个槽位，写线程按发布顺序同步日志。相互依赖的成员合成一个决定，保留各段原单，日志按组处理。独立决定可以分别交付。后台通过 `CombatStore.Accept` 交给 Platform，结果不明保留日志并按原决定查证或重送。可靠收件和资产事务完成分别表示 `RECORDED` 和 `COMMITTED`。前者允许回收对应日志，不表示赏金已经到账。
+
+Platform 按涉及的资源领取决定。同组先核对并扣除全部消耗，再处理死亡、遗物和委托，任一成员失败则本次整组事务回滚。重启通过本地日志、持久收件成员索引及已提交原单恢复。场景按原号查询，进度与终态区分，未收到回复不能据此再次出手。详见[收件、原单和恢复](../games/godogs/storage/README.md)。
 
 世界分片的 effect_decision 保存 PENDING、APPLY_COMMITTED 和 CANCEL_COMMITTED，两个决定终态互斥。APPLIED 表示 Scene 对已提交效果的应用进度。角色分片的 item_use_operation 保存道具扣除与补偿进度。
 
@@ -605,7 +644,7 @@ Scene 在效果关联的实体状态上建立短暂业务屏障。效果决定�
 
 `APPLY_COMMITTED` 保存可恢复的结果状态、实体生命周期和状态序列。Scene 的检查点记录已包含的效果序列，恢复时应用检查点之后的已提交结果记录，并按操作 ID 去重。恢复过程写入结果字段，不重复执行加血等增量脚本。`APPLIED` 反馈丢失时查询原效果操作返回已提交结果。
 
-场景消失、角色已进入不兼容生命周期或激活条件失败时，由已经完成旧 owner 隔离的当前权威提交 `CANCEL_COMMITTED`。Player 收到该确定取消事实后，以原操作 ID 派生的补偿 ID 恢复道具并写入流水。效果提交状态未知时不退款。`APPLY_COMMITTED` 与 `CANCEL_COMMITTED` 在效果权威分片内互斥提交。
+场景消失、角色已进入不兼容生命周期或激活条件失败时，由已经完成旧 owner 隔离的当前权威提交 `CANCEL_COMMITTED`。Platform 的角色资产消费者收到该确定取消事实后，以原操作 ID 派生的补偿 ID 恢复道具并写入流水。效果提交状态未知时不退款。`APPLY_COMMITTED` 与 `CANCEL_COMMITTED` 在效果权威分片内互斥提交。
 
 角色补偿事务锁定角色守卫和原 item_use_operation，校验已提交取消事实后，原子完成道具恢复、补偿流水、操作终态和 Outbox 写入。
 
@@ -746,7 +785,7 @@ GM 命令通过正式领域入口执行，携带操作者、目标、业务标�
 
 数据库写连接配置事务提交日志落盘与 binlog 同步，关键提交采用跨成员应用确认策略。数据库恢复保持已确认代次单调递增，恢复流程不通过旧备份直接覆盖运行中的权威记录。强制重建集群在停止业务写入、完成数据核定后执行。
 
-Redis 故障触发读视图回源和限流，恢复后重建视图。MQ 故障保留 Outbox 并增加积压告警。Gateway 故障通过 Session 新绑定代次和全量同步基线恢复。Worker 故障先完成旧写权隔离，再加载持久状态和未决业务。
+Redis 故障触发读视图回源和限流，恢复后重建视图。MQ 故障保留 Outbox 并增加积压告警。Gateway 故障通过 Session 新绑定代次和全量同步基线恢复。权威 Worker 故障先完成旧写权隔离，再加载持久状态和未决业务。区域计算节点故障由原 Scene 补算本步运动，无需变更 Space 所有权。
 
 Lua 热更新不修改已有持久业务 ID、资产事务语义和进行中交易决定。数据库结构迁移由发布流水线执行，兼容字段先扩展，数据转换完成后收缩。运行态迁移、脚本替换和数据库迁移使用分别记录的操作状态。
 

@@ -1,12 +1,18 @@
 // 定义 Scene 已提交的观察视图。网络线程在锁外按可信绑定读取不可变帧。
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include "engine/core/types.h"
+#include "godogs/foot_state.h"
 
 namespace pop {
+
+namespace wire {
+class CombatEvent;
+}
 
 // 本阶段单次可见采样和每条观察连接都以实体为块限制工作量。
 inline constexpr int MAX_OBSERVER_BLOCKS = 256;
@@ -27,6 +33,7 @@ struct VisibleEntity {
   Id m_actionId = 0;      // 最近受理的游戏动作编号，供远景显示动作摘要。
   bool m_distant = false;       // 处于本场观察半径外侧的低频远景带。
   bool m_deathPending = false;  // 致死已经判定，最终死亡与奖励尚待提交。
+  FootState m_foot{};  // 公开姿态由同一 Tick 的可见集提供。
 };
 
 // 该观察者可能受影响的一次动作。身份随施法者生命周期及其请求号保持稳定。
@@ -49,6 +56,8 @@ struct ObserverView {
   bool m_busy = false;  // 首步尚未发布或查询超预算时，观察者须保留原状态。
   std::vector<ThreatNotice> m_threats{};  // 本人仍可收到的近期预警。
   bool m_threatOverflow = false;          // 本步预警超过单次发送预算。
+  // 仅此观察者、此绑定可读取。事件在 Scene 提交后不可修改。
+  std::vector<std::shared_ptr<const wire::CombatEvent>> m_combatEvents{};
 };
 
 // 发布后的空间索引与实体状态，读者可持有至本次查询结束。

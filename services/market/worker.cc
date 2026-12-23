@@ -1,5 +1,5 @@
-// 在 Platform 恢复交易决定，在 GameWorker 执行本桶角色事务，每个进程独占其 AMQP
-// 信道。
+// Platform 的交易协调器和角色事务执行器各自持有 AMQP 信道。
+// 同桶买卖双方分别按当前归属登记，交割仍由存储过程在同一事务内完成。
 #include <yaml-cpp/yaml.h>
 
 #include <charconv>
@@ -7,10 +7,14 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 #include "engine/core/log.h"
 #include "services/assets/repository.h"
@@ -40,7 +44,7 @@ unsigned Number(const char* key, unsigned fallback) {
 // 单个 World 内市场的队列与资产事件订阅相互独立。
 class Worker final : public MarketWorker {
  public:
-  // 参数在启动前完成校验，身份来自当前 GameWorker 的启动实例。
+  // 参数在启动前完成校验，固定实例仅用于兼容按 Worker 限定归属的执行器。
   Worker(std::string uri, std::string world, std::string instance,
          unsigned shard, unsigned shards, AssetDomain domain)
       : m_uri(std::move(uri)),
@@ -148,11 +152,29 @@ class Worker final : public MarketWorker {
     return true;
   }
 
-  // 本实例在持久写权下执行一个阶段，确认已在角色事务中完成的投递。
+  // 同桶交割可能等待另一方登记当前代次。即使上次没有推进，也从下一个
+  // 活跃持有者继续，避免反复选中已登记的一方。两份写权由原过程锁定复核。
+  bool processPending() {
+    if (m_instance.empty()) {
+      m_lastOwner = AssetScalar(
+          AssetDomain::Player,
+          "SELECT COALESCE(MIN(CASE WHEN g.owner_instance_id > CAST(? AS "
+          "BINARY) "
+          "THEN g.owner_instance_id END), MIN(g.owner_instance_id), '') "
+          "FROM market_pending p JOIN player_owner_guard g "
+          "ON g.character_id=p.actor WHERE NOT p.done AND g.active "
+          "AND g.owner_instance_id<>''",
+          {m_lastOwner});
+      if (m_lastOwner.empty()) return false;
+    }
+    const auto& owner = m_instance.empty() ? m_lastOwner : m_instance;
+    return AssetScalar(AssetDomain::Player, "CALL pop_market_process(?,?)",
+                       {owner, std::to_string(m_shards)}) == "1";
+  }
+
+  // 即使待办已被其他执行器完成，也要核对本信道尚未确认的原单。
   bool apply() {
-    bool progress =
-        AssetScalar(AssetDomain::Player, "CALL pop_market_process(?,?)",
-                    {m_instance, std::to_string(m_shards)}) == "1";
+    bool progress = processPending();
     for (auto it = m_held.begin(); it != m_held.end();) {
       if (AssetScalar(AssetDomain::Player,
                       "SELECT done FROM market_pending WHERE event_id=?",
@@ -195,12 +217,13 @@ class Worker final : public MarketWorker {
     }
   }
 
-  std::string m_uri;       // Broker 地址，凭据仅用于建立连接。
-  std::string m_exchange;  // 当前 World 的可靠市场交换机。
-  std::string m_instance;  // 当前进程的持久写权校验身份。
-  unsigned m_shard;        // 数据库角色桶编号。
-  unsigned m_shards;       // 角色桶总数。
-  AssetDomain m_domain;    // Platform 拥有交易域，各 Worker 只向角色域写入。
+  std::string m_uri;        // Broker 地址，凭据仅用于建立连接。
+  std::string m_exchange;   // 当前 World 的可靠市场交换机。
+  std::string m_instance;   // 非空时限定原工具登记的 Worker 身份。
+  std::string m_lastOwner;  // Platform 上次调度的持有者，仅用于轮转。
+  unsigned m_shard;         // 数据库角色桶编号。
+  unsigned m_shards;        // 角色桶总数。
+  AssetDomain m_domain;     // 交易域协调决定，角色域执行本桶的角色事务。
   std::set<std::string> m_declared;             // 本信道已建立的路由。
   std::map<std::uint64_t, std::string> m_held;  // 已暂存待本地事务完成的投递。
   std::unique_ptr<EventChannel> m_channel;      // 仅基础设施线程访问。
@@ -222,8 +245,7 @@ std::unique_ptr<MarketWorker> Start(AssetDomain domain,
       std::string_view(world).find_first_not_of(
           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") !=
           std::string_view::npos ||
-      !shards || shard >= shards ||
-      (domain == AssetDomain::Player && instance.empty()))
+      !shards || shard >= shards)
     throw std::invalid_argument("invalid market deployment");
   return std::make_unique<Worker>(uri, world, instance, shard, shards, domain);
 }
