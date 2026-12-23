@@ -2,6 +2,8 @@
 
 本文说明游戏在 PoPEngine 四类进程中的接入位置。Unity 使用同一份实时协议。开发机上的原生构建入口是仓库根目录下的 `bash games/godogs/build.sh`，输出在 `build/godogs`。由 Windows 工程的 `Play-Godogs.cmd` 负责按实例装配地图、资源、账号和数据库。
 
+[战斗性能项目](CombatPerformance.md)记录多人交战、区域交接的测量口径和可靠消息发送的改动。
+
 | 进程 | Godogs 使用的能力 |
 | --- | --- |
 | Platform | 登录取票、角色持久状态、装备与背包、市场和护送、战斗经济结算及原单查询 |

@@ -4,6 +4,7 @@
 #include <msquic.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <list>
 #include <mutex>
@@ -20,13 +21,16 @@ namespace {
 struct Packet {
   std::optional<Id> m_key;  // 位姿替换键，独立收件通知和可靠回执均不使用。
   WireBytes m_bytes;        // 自有的线格式字节，可靠帧包含长度前缀。
-  QUIC_BUFFER m_buffer{};   // 指向上述字节，直到发送回调才释放。
+  QUIC_BUFFER m_buffer{};   // 数据报借用上述字节，直到发送回调才释放。
 };
 
 // 每条可靠流保持单个在途写入，数据报使用单独的窗口。
 struct SendLane {
-  std::list<Packet> m_queue;  // 队首先提交给 MsQuic，地址在回调前保持稳定。
-  bool m_sending = false;     // 当前队首的发送缓冲已由传输层借用。
+  std::list<Packet> m_queue;  // 在途节点仍计入原队列的字节和条数预算。
+  // MsQuic 借用描述符和节点内的帧，二者均保持到这次 SEND_COMPLETE。
+  static constexpr std::size_t MAX_BATCH_FRAMES = 16;
+  std::array<QUIC_BUFFER, MAX_BATCH_FRAMES> m_buffers{};
+  std::uint32_t m_inFlightFrames = 0;  // 唯一在途请求占用的连续队首节点数。
 };
 
 // 表示一条公网连接；回送入口只持有弱引用，关闭后无法误投给重连会话。
@@ -441,41 +445,54 @@ class Peer : public std::enable_shared_from_this<Peer> {
       pumpDatagrams();
   }
 
-  // 持锁提交单条可靠流的队首，缓冲区借出至 SEND_COMPLETE。
+  // 不等待凑批。仅合并同一流已有的积压，单次借出字节不超过原最大帧。
   SendStatus pump(SendLane& lane) {
     if (m_closed) return SendStatus::Closed;
-    if (lane.m_sending || lane.m_queue.empty()) return SendStatus::Queued;
+    if (lane.m_inFlightFrames || lane.m_queue.empty()) return SendStatus::Queued;
     auto& packet = lane.m_queue.front();
+    std::size_t remaining = MAX_REALTIME_FRAME_BYTES + STREAM_PREFIX_BYTES;
+    std::uint32_t count = 0;
+    for (auto& item : lane.m_queue) {
+      // 可替换的快照仍只在轮到队首时借出。未提交前保持原位可替换。
+      if (count && (&item == m_refresh || item.m_bytes.size() > remaining))
+        break;
+      lane.m_buffers[count++] = {static_cast<std::uint32_t>(item.m_bytes.size()),
+                                 item.m_bytes.data()};
+      if (count == lane.m_buffers.size() || &item == m_refresh ||
+          item.m_bytes.size() >= remaining)
+        break;
+      remaining -= item.m_bytes.size();
+    }
     if (m_refresh == &packet) {
       // 从现在起传输层拥有完整快照，无法再替换。
       m_refresh = nullptr;
       m_bytes -= m_retired.size();
       m_retired = {};
     }
-    packet.m_buffer = {static_cast<std::uint32_t>(packet.m_bytes.size()),
-                       packet.m_bytes.data()};
     const bool chat = &lane == &m_chatReplies;
     if (QUIC_FAILED(m_api->StreamSend(chat ? m_chatStream : m_stream,
-                                     &packet.m_buffer, 1, QUIC_SEND_FLAG_NONE,
-                                     &packet))) {
+                                     lane.m_buffers.data(), count,
+                                     QUIC_SEND_FLAG_NONE, &packet))) {
       if (chat) closeChat();
       else abortConnection();
       return SendStatus::Closed;
     }
-    lane.m_sending = true;
+    lane.m_inFlightFrames = count;
     return SendStatus::Queued;
   }
 
-  // 回收已完成包的预算，在同一把锁内启动下一项。
+  // 无论完成或取消，一次回调只归还对应请求的全部队首节点。
   void complete(SendLane& lane, void* context, bool cancelled = false) {
     std::lock_guard lock(m_mutex);
-    if (!lane.m_sending || context != &lane.m_queue.front()) {
+    if (!lane.m_inFlightFrames || context != &lane.m_queue.front()) {
       return;
     }
     auto& charged = &lane == &m_chatReplies ? m_chatBytes : m_bytes;
-    charged -= lane.m_queue.front().m_bytes.size();
-    lane.m_queue.pop_front();
-    lane.m_sending = false;
+    while (lane.m_inFlightFrames) {
+      charged -= lane.m_queue.front().m_bytes.size();
+      lane.m_queue.pop_front();
+      --lane.m_inFlightFrames;
+    }
     if (&lane == &m_chatReplies && (cancelled || m_chatClosing)) {
       closeChat();
     } else if (cancelled || !m_stream) {
