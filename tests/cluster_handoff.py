@@ -248,6 +248,8 @@ def exercise(root, build, compiler):
             observer.poll()
             observer.move(b"x")
             observer.move(b"0")
+            # 交接后重送原始帧，保留其完整方向、输入序号和命令时刻。
+            previous_input = observer.last_input
             observer.poll()
             position = observer.receiver.positions[83]
         checkpoint = command("checkpoint", SPACE)
@@ -272,10 +274,11 @@ def exercise(root, build, compiler):
             blocks = observer.poll()
             require(blocks[83]["kind"] == "BLOCK_BASELINE" and
                     observer.receiver.positions[83] == position, "cutover lost the final pose")
-            stream.sendall(framed(protocol.sample(2, token)))
+            stream.sendall(framed(previous_input))
             expect(read_receipt(stream, protocol), 2, "STALE")
             observer.sequence = 2
             observer.move(b"0")
+            previous_input = observer.last_input
 
         require(command("drain", first)["draining"], "worker did not enter drain")
         command("move", SPACE + 1, second, "evacuate")
@@ -309,7 +312,7 @@ def exercise(root, build, compiler):
             observer = Observer(stream, token, protocol)
             require(observer.poll()[83]["kind"] == "BLOCK_BASELINE",
                     "fault recovery did not rebuild observer baseline")
-            stream.sendall(framed(protocol.sample(3, token)))
+            stream.sendall(framed(previous_input))
             expect(read_receipt(stream, protocol), 3, "STALE")
             observer.sequence = 3
             observer.move(b"0")

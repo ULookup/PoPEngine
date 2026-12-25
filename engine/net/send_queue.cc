@@ -19,7 +19,7 @@ void SendQueue::open(std::function<void(bool)> schedule) {
 
 SendStatus SendQueue::push(WireBytes payload, SendOptions options,
                            FullQueueAction on_full) {
-  std::lock_guard lock(m_mutex);
+  std::unique_lock lock(m_mutex);
   if (!m_schedule) {
     return SendStatus::Closed;
   }
@@ -27,7 +27,20 @@ SendStatus SendQueue::push(WireBytes payload, SendOptions options,
     return SendStatus::TooLarge;
   }
 
+  // 只有独立复制线程会指定截止点。输入、场景、I/O 回调和公网可靠消息
+  // 仍然即时返回。等写完成再入队，避免丢掉一页后网关长时间等待回复。
+  if (options.m_waitUntil != TimePoint{} && !options.m_key) {
+    const auto bytes = STREAM_PREFIX_BYTES + payload.size();
+    if (bytes > m_limits.m_queueBytes) return SendStatus::TooLarge;
+    if (!m_available.wait_until(lock, options.m_waitUntil, [&] {
+          return !m_schedule || (m_items.size() < m_limits.m_queueEntries &&
+                                  bytes <= m_limits.m_queueBytes - m_bytes);
+        })) return SendStatus::Full;
+    if (!m_schedule) return SendStatus::Closed;
+  }
+  const auto extra = options.m_streamFrames ? options.m_streamFrames - 1 : 0;
   const auto replace_key = options.m_key;
+  if (options.m_streamFrames && replace_key) return SendStatus::TooLarge;
   auto replace = m_items.end();
   if (replace_key) {
     auto first = std::next(m_items.begin(), m_writing);
@@ -36,10 +49,16 @@ SendStatus SendQueue::push(WireBytes payload, SendOptions options,
     });
   }
 
-  const auto size = STREAM_PREFIX_BYTES + payload.size();
+  const auto size = (options.m_streamFrames ? 0 : STREAM_PREFIX_BYTES) + payload.size();
+  // 预拼事件仍逐条计费，与收件通知使用同一条数和字节预留边界。
+  if (options.m_streamFrames && (!m_items.empty() || extra) &&
+      (m_items.size() + m_extra + extra >=
+           m_limits.m_queueEntries - m_limits.m_queueEntries / 8 ||
+       size + m_bytes > m_limits.m_queueBytes - m_limits.m_queueBytes / 8))
+    return SendStatus::Full;
   // 位姿写项不会占用收件通知的单独计数。拥塞时仍为正式回执保留空间。
   if (options.m_received &&
-      (m_items.size() + 1 >= m_limits.m_queueEntries - m_limits.m_queueEntries / 8 ||
+      (m_items.size() + m_extra + 1 >= m_limits.m_queueEntries - m_limits.m_queueEntries / 8 ||
        m_bytes + size > m_limits.m_queueBytes - m_limits.m_queueBytes / 8 ||
        std::count_if(m_items.begin(), m_items.end(), [](const Item& item) {
          return item.m_notification;
@@ -65,9 +84,9 @@ SendStatus SendQueue::push(WireBytes payload, SendOptions options,
   }
   const auto other_bytes =
       m_bytes - (replace == m_items.end() ? 0 : replace->m_wire->size());
-  if ((replace == m_items.end() && m_items.size() >= m_limits.m_queueEntries) ||
+  if ((replace == m_items.end() && m_items.size() + m_extra + extra >= m_limits.m_queueEntries) ||
       size > m_limits.m_queueBytes - other_bytes) {
-    if (!replace_key && !options.m_received &&
+    if (!replace_key && !options.m_received && !options.m_rejectFull &&
         on_full == FullQueueAction::Close) {
       const auto oldest = m_items.empty() ? Clock::duration::zero()
                                           : Clock::now() - m_items.front().m_queued;
@@ -79,13 +98,15 @@ SendStatus SendQueue::push(WireBytes payload, SendOptions options,
           std::chrono::duration_cast<std::chrono::microseconds>(oldest).count());
       auto schedule = std::move(m_schedule);
       m_schedule = {};
+      m_available.notify_all();
       schedule(true);
     }
     return SendStatus::Full;
   }
 
   // 按实际长度分配，调用方预留的大容量不会进入队列预算之外。
-  auto frame = std::make_shared<WireBytes>(EncodeStreamFrame(payload));
+  auto frame = std::make_shared<WireBytes>(
+      options.m_streamFrames ? std::move(payload) : EncodeStreamFrame(payload));
 
   if (replace != m_items.end()) {
     // 新状态排到已入队的可靠事件之后。
@@ -98,7 +119,8 @@ SendStatus SendQueue::push(WireBytes payload, SendOptions options,
 
   const bool idle = m_items.empty();
   m_items.push_back({replace_key, std::move(frame), receipt ? 1u : 0u,
-                     options.m_received, Clock::now()});
+                     options.m_received, extra, Clock::now()});
+  m_extra += extra;
   m_bytes += size;
   if (idle) {
     m_schedule(false);
@@ -144,9 +166,11 @@ bool SendQueue::finishWrite() {
   }
   m_bytes -= m_items.front().m_wire->size();
   while (m_writing) {
+    m_extra -= m_items.front().m_extra;
     m_items.pop_front();
     --m_writing;
   }
+  m_available.notify_all();
   return !m_items.empty() && static_cast<bool>(m_schedule);
 }
 
@@ -155,7 +179,9 @@ void SendQueue::close() {
   m_schedule = {};
   m_items.clear();
   m_writing = 0;
+  m_extra = 0;
   m_bytes = 0;
+  m_available.notify_all();
 }
 
 }  // namespace pop

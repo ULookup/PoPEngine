@@ -4,15 +4,20 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <utility>
 
+#include "engine/net/observer_replication.h"
 #include "engine/net/wire_frame.h"
 
 namespace pop {
 namespace {
+
+// 网关没有场景邮箱配置。每个可信控制绑定的独立额度与开发场景 per_source 一致。
+constexpr std::size_t GATEWAY_SKILLS_PER_BINDING = 4;
 
 // 公网只允许表达真正的按下、松开和取消。明确拒绝夹带的 finish 等
 // 额外字段，不让旧的逐段完成包转为又一次起手。
@@ -26,6 +31,7 @@ bool ReadCombatIntent(const std::string& bytes, wire::MiningRequest& intent) {
       !(input.request_id() & 1) || input.request_id() <= 1 ||
       input.request_id() >= std::numeric_limits<std::int64_t>::max() ||
       !input.life_id() || !input.intent_seq() ||
+      !input.command_tick() || input.command_ms() >= TICK_STEP.count() ||
       !std::isfinite(input.hit_x()) || !std::isfinite(input.hit_y()) ||
       !std::isfinite(input.aim_pitch()))
     return false;
@@ -43,6 +49,19 @@ wire::SessionResult NotDispatched(const char* where, const char* reason) {
   result.mutable_mining()->set_reject_at(where);
   result.mutable_mining()->set_reason(reason);
   return result;
+}
+
+// 只有已认证本人能收到这些原因。重建期间收到的战斗操作不会延后至复活时执行。
+wire::SessionResult BaselineRefusal(ObserverReplication::ControlState state) {
+  using State = ObserverReplication::ControlState;
+  if (state == State::DeathBaseline)
+    return NotDispatched("gateway.baseline_death",
+        "角色生命已归零，正在同步死亡状态。网关未转发本次操作，复活并恢复控制后请重新操作。");
+  if (state == State::DeathPending)
+    return NotDispatched("gateway.baseline_death_pending",
+        "角色死亡判定正在结算。网关未转发本次操作，请等结算完成且角色存活并恢复控制后再操作。");
+  return NotDispatched("gateway.baseline",
+      "本人位置尚未确认。网关未转发本次操作，恢复控制后请重新操作。");
 }
 
 // 反制、闪避与库存请求可以并存。原号空回执结束客户端等待，不携带过期状态。
@@ -100,19 +119,26 @@ SendStatus SendMining(const SendFrame& send, const PresenceCall& call,
 
 }  // namespace
 
-GatewayAssets::Dispatch::Dispatch(NetLimits limits, bool snapshots,
+GatewayAssets::Dispatch::Dispatch(NetLimits limits, Channel channel,
                                   const char* trace)
     : m_trace(trace),
       m_limits(limits),
-      m_snapshots(snapshots),
-      m_thread([this](std::stop_token stop) { run(stop); }) {
+      m_snapshots(channel == Channel::Snapshot) {
+  if (channel == Channel::Skill)
+    m_skillBudget.emplace(limits.m_queueEntries, limits.m_queueBytes,
+                          limits.m_maxConnections);
   if (m_trace) m_samples.reserve(32768);
+  m_thread = std::jthread([this](std::stop_token stop) { run(stop); });
 }
 
 GatewayAssets::Dispatch::~Dispatch() {
   m_thread.request_stop();
   m_thread.join();
   std::unique_lock lock(m_mutex);
+  // 停机后未发出的命令不再启动 RPC。已发出的仍由各自的完成回调归还。
+  if (m_skillBudget) {
+    for (auto& command : m_pending) m_skillBudget->release(command.m_permit);
+  }
   m_wake.wait(lock, [&] { return !m_outstanding; });
   if (!m_trace) return;
   std::ofstream file(m_trace, std::ios::app);
@@ -138,10 +164,25 @@ void GatewayAssets::Dispatch::submit(Command command) {
         return;
       }
     }
-    const auto occupied = m_pending.size() + m_active.size();
-    if (command.m_realtime && occupied < m_limits.m_queueEntries &&
-        occupied < m_limits.m_queueBytes / (sizeof(Command) + 176)) {
-      m_pending.push_back(std::move(command));
+    bool admitted = false;
+    if (command.m_realtime) {
+      if (m_skillBudget) {
+        command.m_permit = m_skillBudget->acquire(
+            command.binding(), GATEWAY_SKILLS_PER_BINDING, GAMEPLAY_COMMAND_BYTES);
+        admitted = static_cast<bool>(command.m_permit);
+      } else {
+        const auto occupied = m_pending.size() + m_active.size();
+        admitted = occupied < m_limits.m_queueEntries &&
+                   occupied < m_limits.m_queueBytes / GAMEPLAY_COMMAND_BYTES;
+      }
+    }
+    if (admitted) {
+      try {
+        m_pending.push_back(std::move(command));
+      } catch (...) {
+        if (m_skillBudget) m_skillBudget->release(command.m_permit);
+        throw;
+      }
       m_wake.notify_all();
       return;
     }
@@ -203,12 +244,7 @@ void GatewayAssets::Dispatch::decided(const Command& command) {
   std::lock_guard lock(m_mutex);
   const auto it = m_active.find(command.binding());
   if (it == m_active.end() || it->second != &command) return;
-  // 已入同一场景邮箱的命令可提前让出同角色派发资格。等待终态的命令
-  // 仍要计费，达到额外在途上限时保留原有计费位置直到 RPC 完成。
-  const auto waiting = m_outstanding - m_active.size();
-  if (waiting >= m_limits.m_queueEntries ||
-      waiting >= m_limits.m_queueBytes / (sizeof(Command) + 176))
-    return;
+  // 场景已经按序收下这条命令。只让出派发资格，原额度保留到 RPC 完成。
   m_active.erase(it);
   m_wake.notify_all();
 }
@@ -239,7 +275,7 @@ void GatewayAssets::Dispatch::respond(const Command& command,
                        command.m_attempt, intent.parent_id()});
 }
 
-void GatewayAssets::Dispatch::complete(const Command& command,
+void GatewayAssets::Dispatch::complete(Command& command,
                                        wire::SessionResult result) {
   try {
     respond(command, std::move(result));
@@ -249,6 +285,7 @@ void GatewayAssets::Dispatch::complete(const Command& command,
   std::lock_guard lock(m_mutex);
   const auto it = m_active.find(command.binding());
   if (it != m_active.end() && it->second == &command) m_active.erase(it);
+  if (m_skillBudget) m_skillBudget->release(command.m_permit);
   --m_outstanding;
   m_wake.notify_all();
 }
@@ -258,10 +295,10 @@ GatewayAssets::GatewayAssets(NetLimits limits,
     : m_limits(limits), m_service(std::move(service)) {
   const bool enabled = FootEnabled() && std::getenv("GODOGS_MINING");
   if (enabled) {
-    m_skills = std::make_unique<Dispatch>(limits, false,
-                                          std::getenv("GODOGS_GATEWAY_TIMES"));
-    m_views = std::make_unique<Dispatch>(limits, true);
-    m_queries = std::make_unique<Dispatch>(limits, false);
+    m_skills = std::make_unique<Dispatch>(
+        limits, Dispatch::Channel::Skill, std::getenv("GODOGS_GATEWAY_TIMES"));
+    m_views = std::make_unique<Dispatch>(limits, Dispatch::Channel::Snapshot);
+    m_queries = std::make_unique<Dispatch>(limits, Dispatch::Channel::Query);
   }
   const std::size_t count = enabled ? BUSINESS_SEATS : 1;
   for (std::size_t i = 0; i < count; ++i)
@@ -282,7 +319,8 @@ void GatewayAssets::submit(const wire::Envelope& frame,
     const bool combat = kind == wire::COMBAT_INTENT;
     wire::MiningRequest intent;
     if (!FootEnabled() || !std::getenv("GODOGS_MINING") || !peer ||
-        !reliable || !frame.receipt_id() || frame.payload().size() > 176)
+        !reliable || !frame.receipt_id() ||
+        frame.payload().size() > MAX_GAMEPLAY_PAYLOAD_BYTES)
       return;
     if (combat) {
       if (!ReadCombatIntent(frame.payload(), intent)) {
@@ -299,6 +337,9 @@ void GatewayAssets::submit(const wire::Envelope& frame,
                !intent.request_id() || IsSkillOp(intent.op()) ||
                intent.intent_kind() || intent.intent_seq() ||
                intent.parent_id() || intent.movement_seq() ||
+               (intent.op() == 12 ? !intent.command_tick() ||
+                                        intent.command_ms() >= TICK_STEP.count()
+                                  : intent.command_tick() || intent.command_ms()) ||
                intent.op() < 0 || intent.op() == 20 || intent.op() == 29 ||
                intent.op() == 49 || intent.op() > 51 ||
                (intent.op() > 20 && !std::getenv("GODOGS_MARKET")) ||
@@ -320,12 +361,12 @@ void GatewayAssets::submit(const wire::Envelope& frame,
       call.m_space = call.m_route.m_target.m_space;
       call.m_request = intent.request_id();
       call.m_mining = combat ? intent.SerializeAsString() : frame.payload();
-      if (combat && !avatar->m_observer->controlReady()) {
-        SendMining(reply, call,
-                   NotDispatched("gateway.baseline",
-                                 "本人位置尚未确认，本次未转发。"),
-                   frame.receipt_id());
-        return;
+      if (combat) {
+        const auto state = avatar->m_observer->controlState();
+        if (state != ObserverReplication::ControlState::Ready) {
+          SendMining(reply, call, BaselineRefusal(state), frame.receipt_id());
+          return;
+        }
       }
       // BoundReply 先核实物理连接和 Avatar，再持同一把连接锁比较次序并发包。
       // 在途 op0 可先于新动作回包；若被超越，只舍弃展示结果，不中止已受理的事务。
@@ -376,7 +417,7 @@ void GatewayAssets::submit(const wire::Envelope& frame,
     {
       std::lock_guard lock(m_mutex);
       if (m_pending.size() < m_limits.m_queueEntries &&
-          m_pending.size() < m_limits.m_queueBytes / (sizeof(Command) + 176)) {
+          m_pending.size() < m_limits.m_queueBytes / GAMEPLAY_COMMAND_BYTES) {
         m_pending.push_back(std::move(command));
         m_wake.notify_all();
         return;

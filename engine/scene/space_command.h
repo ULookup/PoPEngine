@@ -62,6 +62,8 @@ struct SpaceCommand {
   std::int64_t m_deadline = 0;  // 失联截止，Unix 毫秒。
   std::vector<AvatarMember> m_members{};  // 接管前从世界库读取的已入场角色。
   Id m_account = 0;  // 由受信会话填入，客户端意图中不允许指定身份。
+  Tick m_commandTick = 0;   // 技能输入的目标步，原单重发时保持不变。
+  unsigned m_commandMs = 0; // 距目标步边界的毫秒。
 };
 
 // 这次本机动作的完成结果，持久提交状态需要沿控制存储独立查询。
@@ -78,6 +80,9 @@ struct SpaceCommandResult {
   Id m_configId = 0;           // 与活动规则关联的配置版本。
   Id m_decisionSeq = 0;        // 当前已安装的发布水位。
   std::string m_offlineState{};  // 与合规离场坐标属于同一冻结点的私有生命存档。
+  TimePoint m_skillQueued{};   // 本次投递进入技能邮箱的单调时刻。
+  TimePoint m_skillInstant{};  // 本次场景处理的逻辑毫秒，查单不改变原动作时刻。
+  unsigned m_skillMs = 0;      // 距本次场景处理步边界的毫秒。
 };
 
 }  // namespace pop

@@ -51,6 +51,9 @@ wire::RoutedInput Input(Id request, Id sequence, const std::string& state) {
   input.set_session_epoch(1);
   input.set_entity_generation(1);
   input.set_input_seq(sequence);
+  // 转发器只传递上游采样时刻。本例的模拟钟固定在第 1 步之后 17 毫秒。
+  input.set_command_tick(1);
+  input.set_command_ms(17);
   input.set_state(state);
   input.set_expires_at_unix_ms(UnixMilliseconds() + INPUT_LIFETIME.count());
   return input;
@@ -111,9 +114,10 @@ void CheckOrderedForwarding() {
   };
   const auto sent = input_at(0);
   Check(sent.request_id() == 1 && sent.input_seq() == 7 &&
+            sent.command_tick() == 1 && sent.command_ms() == 17 &&
             sent.state() == "forward" && sent.expires_at_unix_ms() == deadline &&
             input_at(2).state() == "stop" && input_at(3).state() == "back",
-        "input sequence, state or deadline changed");
+        "input sequence, command time, state or deadline changed");
   Check(!sink.m_queue.finishWrite(), "batch did not release all of its frames");
 
   auto expired = Input(5, 11, "late");

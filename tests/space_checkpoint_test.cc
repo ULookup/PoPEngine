@@ -59,6 +59,10 @@ void FreezeIgnoresLateResult(const Config& config) {
       CreateMapSimulation(vm.get(), placement.m_id, *placement.m_scene), true);
   const auto active = Manage(scene, channel, now, {SpaceAction::Activate, 1});
   Check(active.m_ok && channel.ownerEpoch() == 1, "first placement failed");
+  const auto initial = channel.observe(spawn.m_binding, 1);
+  Check(initial && initial->m_stateVersion && !initial->m_throughEvent &&
+            initial->m_logicalMs == TICK_STEP.count(),
+        "首个可见发布缺少权威版本或逻辑时刻");
 
   ControlInput input{.m_binding = spawn.m_binding,
                      .m_seq = 7,
@@ -70,6 +74,14 @@ void FreezeIgnoresLateResult(const Config& config) {
   now += TICK_STEP;
   scene.advance(now);
   Check(pending.has_value(), "expected movement query in flight");
+  const auto moved = channel.observe(spawn.m_binding, 1, MAX_STREAM_ENTITIES);
+  const auto source = channel.combatSource(1, spawn.m_binding);
+  Check(moved && moved->m_stateVersion == initial->m_stateVersion + 1 &&
+            moved->m_logicalMs == 2 * TICK_STEP.count() &&
+            source.m_stateVersion == moved->m_stateVersion &&
+            source.m_logicalMs == moved->m_logicalMs &&
+            !source.m_throughEvent && !moved->m_throughEvent,
+        "无战斗的移动步未发布新版本或同一读帧版本不一致");
 
   std::shared_ptr<const checkpoint::SpaceImage> first;
   const auto frozen =
@@ -100,6 +112,9 @@ void FreezeIgnoresLateResult(const Config& config) {
   const auto duplicate = Manage(scene, channel, now, {SpaceAction::Resume, 1});
   Check(resumed.m_ok && duplicate.m_ok && channel.ownerEpoch() == 1,
         "cancelled handoff did not resume the original epoch");
+  const auto after_resume = channel.observe(spawn.m_binding, 1);
+  Check(after_resume && after_resume->m_stateVersion > moved->m_stateVersion,
+        "取消移交后复用了同承载代次内的旧发布版本");
   std::shared_ptr<const checkpoint::SpaceImage> current;
   const auto saved =
       Manage(scene, channel, now, {SpaceAction::Checkpoint, 1}, &current);

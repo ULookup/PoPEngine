@@ -1,6 +1,7 @@
 // 复用到单个 Worker 的输入和状态通道；本对象的在途号只在该承载内解释。
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,8 +22,9 @@ class GatewayWorkerLink {
   // 仅供后台安装路由时等待两个通道完成身份握手。
   bool waitReady(TimePoint deadline);
 
-  // 按可信路由投递输入，deadline_ms 在公网入口按 Unix 毫秒计时。
+  // 原指令帧和步内毫秒透传，deadline_ms 仍在公网入口按 Unix 毫秒计时。
   void input(const SceneRoute& route, Id sequence, std::string state,
+             Tick command_tick, std::uint32_t command_ms,
              std::int64_t deadline_ms, SendFrame send);
 
   // 可靠转发一个独立动作，作用域由当前绑定指定，重试沿用客户端原号。

@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <future>
@@ -15,10 +16,12 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
 #include "engine/core/types.h"
+#include "engine/runtime/skill_budget.h"
 #include "engine/scene/combat_action.h"
 #include "engine/spatial/spatial_map.h"
 #include "godogs/foot_state.h"
@@ -60,6 +63,8 @@ struct ControlInput {
   Bytes m_state;            // 由生产者编码、场景模块解释的完整状态。
   TimePoint m_validUntil;   // 单调时钟截止点，到达此刻就停止沿用输入。
   Id m_ownerEpoch = INITIAL_SPACE_OWNER_EPOCH;  // 网关受理时的承载代次。
+  Tick m_commandTick = 0;         // 发送方估计的场景步号。本机直接投递可不指定。
+  std::uint32_t m_commandMs = 0;  // 从该步边界起经过的毫秒。
 };
 
 // 连续输入在 Scene 提交或队列中终止的原因。
@@ -195,6 +200,7 @@ struct QueueStats {
   Id m_merged = 0;             // 较新输入成功覆盖待处理输入的次数。
   Id m_rejected = 0;           // 邮箱拒绝投递的总次数。
   Id m_expired = 0;            // 出队时被标为过期的消息总数。
+  std::size_t m_peak = 0;      // 本邮箱生存期内普通队列的最高待取条数。
 
   // 按 Admission 原因累计的投递拒绝次数。
   std::array<Id, static_cast<std::size_t>(Admission::UnknownSpace) + 1>
@@ -214,9 +220,10 @@ class Mailbox {
   explicit Mailbox(Budgets budgets);
 
   // 仅分片可安装控制绑定。保留未变化的输入，锁外通知已失效的请求。
-  // next_tick 是尚未收取输入的首个计划截止点，epoch 为零时关闭全场控制。
+  // next_tick 和 next_input_tick 是首个未读步的截止点与编号。零代次关闭控制。
   void setInputBindings(Id epoch, TimePoint next_tick,
-                        std::span<const EntityBinding> bindings);
+                        std::span<const EntityBinding> bindings,
+                        Tick next_input_tick);
 
   // 按通道加锁后确定可写时间。显式传入单调时刻时使用调用方的时钟。
   Admission post(Message message, std::optional<TimePoint> at = {});
@@ -229,6 +236,12 @@ class Mailbox {
   // 仅供本场决定是否提前结束分区等待。取件仍须经过控制屏障。
   bool hasSkill() const;
 
+  // 首条未受交接阻塞的技能的目标时刻。本轮采样后入队的留给下一轮。
+  std::optional<TimePoint> firstSkill(TimePoint now) const;
+
+  // 在输入锁下查询完整的可控绑定，不能由客户端声明自己的额度。
+  std::size_t skillAllowance(Id epoch, EntityBinding binding) const;
+
   // 返回 lane 在 now 时刻的占用、最老消息年龄与累计计数的副本。
   QueueStats stats(Lane lane, TimePoint now) const;
 
@@ -239,8 +252,11 @@ class Mailbox {
   std::size_t cancelRemaining();
 
  private:
-  // 裁定与作业使用独立的计数和字节预算，保留旧部署的限额。
+  // 裁定与作业各自引用控制通道参数，技能另有每绑定保留量。
   const QueueBudget& budget(Lane lane) const;
+
+  // 技能和作业收取前检查控制权。返回 false 表示全场等待。
+  bool available(std::unordered_set<Id>& blocked) const;
 
   // 单个通道的排队消息与计数，由邮箱的互斥锁保护。
   struct Queue {
@@ -250,7 +266,7 @@ class Mailbox {
 
   // 记录可用于模拟的计划步。消息的原始创建时间仍用于检查队列年龄。
   struct InputSample {
-    TimePoint m_cutoff;  // 不早于写入时刻的首个未读取模拟步。
+    TimePoint m_cutoff;  // 按指令帧和同绑定序号确定的未读步截止点。
     Message m_message;   // 原始输入、追踪信息和唯一的终态回执。
   };
 
@@ -262,7 +278,7 @@ class Mailbox {
   };
 
   // 按尚未取件的首个截止点划分模拟步，恰好落在步界上的输入归入该步。
-  TimePoint inputCutoff(TimePoint received) const;
+  TimePoint inputCutoff(TimePoint target) const;
 
   // 在输入锁内取出符合本步计划的状态，分片解锁后再校验实际控制权。
   void takeInputs(std::vector<Delivery>& deliveries, TimePoint now,
@@ -271,9 +287,11 @@ class Mailbox {
   // 下列状态由 Lane::Input 的锁保护，禁止接收线程访问分片实体。
   Id m_inputEpoch = 0;                  // 允许写入控制状态的场景归属代次。
   TimePoint m_nextInput{};              // 尚未读取的首个计划步截止时刻。
+  Tick m_nextInputTick = 0;             // 与 m_nextInput 对应的场景步号。
   std::map<Id, PendingInputs> m_inputs;  // 每个已绑定实体独立占用额度。
 
   Budgets m_budgets;              // 各通道的容量、最大年龄和来源配额。
+  SkillBudget m_skills;           // 技能通道锁保护，保留量按实际在途分配。
   static constexpr std::size_t LANES = 6;
   mutable std::array<std::mutex, LANES> m_locks;  // 每通道单独加锁。
   std::array<Queue, LANES> m_queues;  // 各通道独立的队列，按 Lane 下标访问。

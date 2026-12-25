@@ -30,8 +30,25 @@ class ObserverReplication {
   // 绑定当前物理连接的受控实体；隔离观察端可省略。
   explicit ObserverReplication(EntityBinding owner = {}) : m_owner(owner) {}
 
-  // 网络输入线程仅在本代本人完整基线收到有效确认后开放连续控制。
-  bool controlReady() const { return m_controlReady.load(); }
+  // 只描述本人基线是否已确认。能否出招仍由场景按当前生命和动作状态裁定。
+  enum class ControlState {
+    AwaitingBaseline,  // 尚无本代本人基线确认，或没有足够信息说明重建原因。
+    DeathBaseline,     // 本人生命从正数降至零后正在重建基线。
+    DeathPending,      // 本人进入死亡待结算状态后正在重建基线。
+    Ready              // 当前本人基线已经确认。
+  };
+
+  // 路由或事件序列不可恢复时封闭原观察对象。换绑后由新对象重新确认基线。
+  void invalidateStream() { m_stale.store(true); }
+  // 后续轮询不能重新激活已经失效的订阅。
+  bool streamStale() const { return m_stale.load(); }
+
+  // 网络输入线程不访问复制线程的可见槽。旧反馈不能恢复失效对象的控制权。
+  ControlState controlState() const {
+    return streamStale() ? ControlState::AwaitingBaseline : m_control.load();
+  }
+  // 移动、普通动作与重连只判断本人基线的确认资格。
+  bool controlReady() const { return controlState() == ControlState::Ready; }
 
   // 采样控制使用可靠流的递增请求号，重复请求仅确认一次。
   void configureStream(const ReplicationRequest& request);
@@ -41,6 +58,9 @@ class ObserverReplication {
 
   // 只有已排入本绑定可靠流的事件才推进取件位置。
   Id combatAfter() const { return m_combatAfter.load(); }
+
+  // 已授权的连续事件单独入队，与整份视野的页数和采样步无关。
+  bool pushCombat(const wire::ObserverView& view, const SendFrame& send);
 
   // 根据已发布的可见集合生成可靠创建、移除和可替换的位姿增量。
   void publish(const ReplicationRequest& request,
@@ -63,10 +83,14 @@ class ObserverReplication {
     bool m_deathPending = false;  // 最近采样的死亡待确认状态。
     Tick m_seen = 0;      // 当前可见代次首步，保障初次建场的发送公平性。
     Tick m_lastSent = 0;  // 该块最近实际排入传输的采样步。
+    Id m_lastService = 0;  // 上次成功入队次序，零表示从未发出。
   };
 
   // 应用此前回复的确认；请求重建时使对应基线失效。
   void acceptFeedback(const ReplicationRequest& request);
+
+  // 仅在复制锁内发布本人的确认状态。其他实体的反馈不能抹去本人的重建原因。
+  void updateControl(bool visible, ControlState waiting);
 
   // 事件独立于姿态替换和降频策略，任一事件无法入队时下一次从此处续取。
   void publishCombat(const wire::ObserverView& view, const SendFrame& send);
@@ -76,8 +100,9 @@ class ObserverReplication {
                      const NetLimits& limits);
 
   const EntityBinding m_owner;             // 本连接取得的实体代次和会话代次。
-  std::atomic_bool m_controlReady{false};  // 网络线程读取，复制线程发布。
+  std::atomic<ControlState> m_control{ControlState::AwaitingBaseline};  // 本绑定的基线状态。
   std::atomic_bool m_streaming{false};     // 首次安装持续复制后置位。
+  std::atomic_bool m_stale{false};         // 此观察对象的推送资格已终止。
   std::atomic<Id> m_combatAfter{};         // 本连接已入可靠队列的连续事件位置。
   std::mutex m_mutex;                      // 串行化可靠反馈与场景采样的提交。
   Id m_controlId = 0;                      // 最近安装的持续复制控制请求号。
@@ -92,6 +117,7 @@ class ObserverReplication {
   std::map<Id, Slot> m_slots;       // 仅此连接的可见块及尚未确认的移除。
   Tick m_tick = 0;                  // 已处理的最新场景采样步。
   Id m_sequence = 0;                // 本连接分配的可见性和快照编号。
+  Id m_serviceSequence = 0;         // 仅此观察者的成功发送次序，不进入协议。
 };
 
 // 返回空批次或失败状态，可靠交付以便驱动决定下一次查询。

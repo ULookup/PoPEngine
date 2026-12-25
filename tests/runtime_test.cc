@@ -481,7 +481,7 @@ void MailboxLimits() {
   budgets[static_cast<int>(Lane::Control)] = {3, 4096, 50ms, 1};
   SpaceChannel channel({101, 0}, budgets);
   auto& box = channel.m_mailbox;
-  box.setInputBindings(1, now + TICK_STEP, {&binding, 1});
+  box.setInputBindings(1, now + TICK_STEP, {&binding, 1}, 1);
 
   Check(box.post(std::move(small), now) == Admission::Accepted,
         "first input rejected");

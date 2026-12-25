@@ -17,14 +17,6 @@ constexpr Tick ORDINARY_INTERVAL = 2;  // 20 Hz 场景中的 10 Hz 普通发布�
 constexpr Tick DISTANT_INTERVAL = 10;  // 远景每半秒获得一次粗位姿发送资格。
 constexpr Tick RETRY_INTERVAL = 20;    // 未确认的可靠基线每秒可原样重发。
 
-// 本轮候选仅引用本次快照；同档按上次实际发送时间调度，再用实体身份打破平局。
-struct Candidate {
-  int m_order;                     // 越小越先选取。
-  Tick m_previous;                 // 最近一次入队的采样步。
-  Id m_entity;                     // 本实体的可见槽。
-  const wire::VisiblePose* m_now;  // 空值表示移除。
-};
-
 // 远景保留实体身份、动作和粗位置，增量以客户端实际安装的基线为参照。
 float SampleCoordinate(float value, bool fine) {
   return fine ? value : std::round(value);
@@ -40,11 +32,8 @@ void ObserverReplication::configureStream(const ReplicationRequest& request) {
   m_focus = request.m_focus;
   m_focusGeneration = request.m_focusGeneration;
   acceptFeedback(request);
-  const auto own = m_slots.find(m_owner.m_entity);
-  m_controlReady.store(own != m_slots.end() && own->second.m_installed &&
-                       !own->second.m_removed &&
-                       own->second.m_base.entity_generation() ==
-                           m_owner.m_generation);
+  // 反馈不提供新的可见集，沿用上次采样记录的移除标记。
+  updateControl(true, controlState());
 }
 
 void ObserverReplication::publishStream(const wire::ObserverView& view,
@@ -101,13 +90,32 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
   std::erase_if(m_warnings,
                 [&](const auto& key) { return !live_warnings.contains(key); });
 
-  std::map<Id, const wire::VisiblePose*> visible;
-  for (const auto& pose : view.poses())
-    visible.emplace(pose.entity_id(), &pose);
-  for (const auto& [id, pose] : visible) {
-    if (m_slots.size() >= MAX_STREAM_ENTITIES && !m_slots.contains(id))
-      continue;
-    auto& slot = m_slots[id];
+  // 装配完成的分页视图按实体严格递增。直接提交的视图也允许乱序和重复，
+  // 只有这些视图需要建立索引，仍保留同一实体首次出现的位姿。
+  const auto& poses = view.poses();
+  const auto out_of_order = [](const auto& left, const auto& right) {
+    return left.entity_id() >= right.entity_id();
+  };
+  const bool ordered =
+      std::adjacent_find(poses.begin(), poses.end(), out_of_order) == poses.end();
+  std::map<Id, const wire::VisiblePose*> indexed;
+  if (!ordered) {
+    for (const auto& pose : poses) indexed.emplace(pose.entity_id(), &pose);
+  }
+
+  // 先按实体顺序分配新可见代次和基线号。本轮尚未确认的移除仍占用槽位。
+  auto waiting = controlState();
+  bool owner_visible = false;
+  auto next_slot = m_slots.begin();
+  auto update_slot = [&](Id id, const wire::VisiblePose* pose) {
+    if (id == m_owner.m_entity) owner_visible = true;
+    while (next_slot != m_slots.end() && next_slot->first < id) ++next_slot;
+    if (next_slot == m_slots.end() || next_slot->first != id) {
+      if (m_slots.size() >= MAX_STREAM_ENTITIES) return;
+      next_slot = m_slots.try_emplace(next_slot, id);
+    }
+    auto& slot = next_slot->second;
+    ++next_slot;
     if (slot.m_removed ||
         slot.m_base.entity_generation() != pose->entity_generation()) {
       slot = Slot{};
@@ -122,10 +130,23 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
     const bool promoted =
         (priority && !slot.m_priority) || (fine && !slot.m_fine);
     const bool died = slot.m_health > 0 && pose->health() <= 0;
-    if (!slot.m_snapshot || promoted || died ||
+    // 同一可见实体可能已经复活，旧生命的基线不能继续用于增量。
+    const bool life_changed = slot.m_base.life_id() != pose->life_id() ||
+                              slot.m_base.dead() != pose->dead();
+    if (!slot.m_snapshot || promoted || died || life_changed ||
         slot.m_deathPending != pose->death_pending() ||
         (!slot.m_installed && slot.m_fine != fine)) {
+      if (id == m_owner.m_entity) {
+        // 仅已确认过的本代本人基线可以证明变化。首帧零值或客户端要求重建均不算。
+        waiting = ControlState::AwaitingBaseline;
+        if (slot.m_installed && !slot.m_deathPending && pose->death_pending())
+          waiting = ControlState::DeathPending;
+        else if (slot.m_installed && died && pose->health() == 0 &&
+                 !pose->death_pending())
+          waiting = ControlState::DeathBaseline;
+      }
       slot.m_base = *pose;
+      *slot.m_base.mutable_publication() = view.publication();
       slot.m_base.set_x(SampleCoordinate(pose->x(), fine));
       slot.m_base.set_y(SampleCoordinate(pose->y(), fine));
       slot.m_base.set_z(SampleCoordinate(pose->z(), fine));
@@ -139,17 +160,34 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
     slot.m_fine = fine;
     slot.m_health = pose->health();
     slot.m_deathPending = pose->death_pending();
+  };
+  if (ordered) {
+    for (const auto& pose : poses) update_slot(pose.entity_id(), &pose);
+  } else {
+    for (const auto& [id, pose] : indexed) update_slot(id, pose);
   }
 
-  const auto own = m_slots.find(m_owner.m_entity);
-  m_controlReady.store(
-      own != m_slots.end() && visible.contains(m_owner.m_entity) &&
-      own->second.m_installed &&
-      own->second.m_base.entity_generation() == m_owner.m_generation);
+  updateControl(owner_visible, waiting);
+  // 全部新基线分配完毕后才分配移除号。发布锁内槽位稳定，候选只借用
+  // 本轮已定位的槽位和只读位姿，发送时不再按实体查找。
+  struct Candidate {
+    int m_order;                     // 越小越先选取。
+    Tick m_previous;                 // 最近一次入队的采样步。
+    Id m_entity;                     // 仅初次发送时用实体号确定同龄槽位顺序。
+    const wire::VisiblePose* m_now;  // 空值表示移除。
+    Slot* m_slot;                    // 本轮发送成功后更新的可见槽。
+  };
   std::vector<Candidate> candidates;
+  auto current = poses.begin();
   for (auto& [id, slot] : m_slots) {
-    auto it = visible.find(id);
-    const auto* pose = it == visible.end() ? nullptr : it->second;
+    const wire::VisiblePose* pose = nullptr;
+    if (ordered) {
+      // 超过槽位上限的新实体可能不在 m_slots 中，跳过它再匹配下一项。
+      while (current != poses.end() && current->entity_id() < id) ++current;
+      if (current != poses.end() && current->entity_id() == id) pose = &*current;
+    } else if (const auto it = indexed.find(id); it != indexed.end()) {
+      pose = it->second;
+    }
     if (!pose && !slot.m_removed) {
       slot.m_removed = true;
       slot.m_installed = false;
@@ -170,15 +208,19 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
       if (slot.m_priority ? !age : (!ordinary || age < interval)) continue;
       order = age >= RETRY_INTERVAL ? 1 : (slot.m_fine ? 2 : 4);
     }
-    candidates.push_back({order, previous, id, pose});
+    candidates.push_back({order, previous, id, pose, &slot});
   }
+  // 同档先补等得更久的对象。同一步已发出的槽位保留当时的发送顺序，
+  // 下一轮从先发出的槽位开始，避免每轮剩余额度总给编号较小的实体。
   std::ranges::sort(candidates, [](const auto& a, const auto& b) {
-    return std::tie(a.m_order, a.m_previous, a.m_entity) <
-           std::tie(b.m_order, b.m_previous, b.m_entity);
+    return std::tie(a.m_order, a.m_previous, a.m_slot->m_lastService,
+                    a.m_entity) <
+           std::tie(b.m_order, b.m_previous, b.m_slot->m_lastService,
+                    b.m_entity);
   });
   for (const auto& candidate : candidates) {
     if (!entries) break;
-    auto& slot = m_slots.at(candidate.m_entity);
+    auto& slot = *candidate.m_slot;
     wire::ReplicaBlock block;
     block.set_space_id(view.space_id());
     block.set_status(wire::STATE_AVAILABLE);
@@ -190,6 +232,7 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
     const auto* pose = candidate.m_now;
     if (!pose) {
       block.set_kind(wire::BLOCK_REMOVE);
+      *block.mutable_publication() = view.publication();
       block.set_snapshot_id(slot.m_snapshot);
     } else if (!slot.m_installed) {
       pose = &slot.m_base;
@@ -209,11 +252,18 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
       block.set_pose_tick(now);
     }
     if (pose) {
+      // 基线重发仍来自缓存位姿，不能换成当前采样的发布版本或生命。
+      *block.mutable_publication() =
+          slot.m_installed ? view.publication() : pose->publication();
+      block.set_life_id(pose->life_id());
+      block.set_dead(pose->dead());
+      block.set_stagger_until_ms(pose->stagger_until_ms());
       if (pose->has_foot()) *block.mutable_foot() = pose->foot();
       block.set_coarse(!slot.m_fine);
       block.set_health(pose->health());
       block.set_death_pending(pose->death_pending());
       block.set_action_id(pose->action_id());
+      if (pose->has_motion()) *block.mutable_motion() = pose->motion();
       block.set_resource(pose->resource());
       block.set_last_input_seq(pose->last_input_seq());
     }
@@ -230,6 +280,7 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
     m_periodBytes += size;
     slot.m_sent = true;
     slot.m_lastSent = now;
+    slot.m_lastService = ++m_serviceSequence;
   }
   if (now - m_lastReport >= RETRY_INTERVAL) {
     const auto fine = std::ranges::count_if(m_slots, [](const auto& entry) {
@@ -238,8 +289,9 @@ void ObserverReplication::publishStream(const wire::ObserverView& view,
     LOG_INFO(
         "event=replica_window space={} observer={} tick={} visible={} "
         "fine={} warnings={} bytes={}",
-        view.space_id(), m_owner.m_entity, now, visible.size(), fine,
-        m_warnings.size(), m_periodBytes);
+        view.space_id(), m_owner.m_entity, now,
+        ordered ? poses.size() : indexed.size(), fine, m_warnings.size(),
+        m_periodBytes);
     m_periodBytes = 0;
     m_lastReport = now;
   }

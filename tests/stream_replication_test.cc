@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/net/combat_publication.h"
 #include "engine/net/observer_replication.h"
 #include "engine/net/state_channel.h"
 #include "engine/net/wire_frame.h"
@@ -75,6 +76,131 @@ void TierIntervals() {
         "entity");
 }
 
+// 百人同在近处，每步只能发 64 条。25 步恰好轮转 16 轮，
+// 本人和每名近战对象都应获得 16 次更新，不因实体号大小长期分档。
+void RotateNearPoses() {
+  auto view = Page(0, 1, 100);
+  view.set_page_count(1);
+  view.set_total_entities(100);
+  for (auto& pose : *view.mutable_poses()) {
+    pose.set_nearby(true);
+    pose.set_distant(false);
+  }
+  ObserverReplication observer({100, 1, 1});
+  observer.configureStream({1, {}});
+  NetLimits limits;
+  limits.m_queueEntries = 256;
+  std::map<Id, unsigned> updates;
+  for (Tick tick = 1; tick <= 25; ++tick) {
+    view.set_server_tick(tick);
+    ReplicationRequest confirmation{tick + 1, {}};
+    std::set<Id> sent;
+    SendFrame send = [&](WireBytes bytes, SendOptions) {
+      const auto frame = DecodeFrame(bytes);
+      wire::ReplicaBlock block;
+      Check(frame && block.ParseFromString(frame->payload()),
+            "invalid near pose");
+      Check(sent.insert(block.entity_id()).second,
+            "duplicate entity in one sample");
+      ++updates[block.entity_id()];
+      if (block.kind() == wire::BLOCK_BASELINE) {
+        auto* ack = confirmation.m_feedback.Add();
+        ack->set_entity_id(block.entity_id());
+        ack->set_visibility_seq(block.visibility_seq());
+        ack->set_snapshot_id(block.snapshot_id());
+      }
+      return SendStatus::Queued;
+    };
+    observer.publish({}, view, send, &limits);
+    Check(sent.size() == 64, "changed the per-view entry budget");
+    observer.configureStream(confirmation);
+  }
+  for (Id id = 1; id <= 100; ++id) {
+    Check(updates[id] == 16, "unequal service for equally eligible poses");
+  }
+}
+
+// 首次基线未确认时原样重发。确认后增量使用新版本，换生命须重建可靠基线。
+void BaselinePublication() {
+  auto view = Page(0, 1, 1);
+  view.set_page_count(1);
+  view.set_total_entities(1);
+  view.mutable_poses(0)->set_life_id(7);
+  ObserverReplication observer({1, 1, 1});
+  observer.configureStream({1, {}});
+  const NetLimits limits;
+  wire::ReplicaBlock block;
+  SendFrame send = [&](WireBytes bytes, SendOptions) {
+    const auto frame = DecodeFrame(bytes);
+    Check(frame && block.ParseFromString(frame->payload()),
+          "invalid versioned pose");
+    return SendStatus::Queued;
+  };
+  auto sample = [&](Tick tick, Id revision) {
+    view.set_server_tick(tick);
+    view.mutable_publication()->set_revision(revision);
+    block.Clear();
+    observer.publish({}, view, send, &limits);
+  };
+  sample(1, 10);
+  const auto first = block.snapshot_id();
+  sample(21, 40);
+  Check(block.kind() == wire::BLOCK_BASELINE && block.snapshot_id() == first &&
+            block.publication().revision() == 10 && block.pose_tick() == 1 &&
+            block.server_tick() == 21 && block.life_id() == 7,
+        "baseline retry lost its original publication");
+  ReplicationRequest confirmation{2, {}};
+  auto* ack = confirmation.m_feedback.Add();
+  ack->set_entity_id(1);
+  ack->set_visibility_seq(block.visibility_seq());
+  ack->set_snapshot_id(first);
+  observer.configureStream(confirmation);
+  sample(22, 41);
+  Check(block.kind() == wire::BLOCK_DELTA &&
+            block.publication().revision() == 41 && block.life_id() == 7,
+        "delta repeated the installed baseline publication");
+  view.mutable_poses(0)->set_life_id(8);
+  sample(23, 42);
+  Check(block.kind() == wire::BLOCK_BASELINE && block.snapshot_id() != first &&
+            block.publication().revision() == 42 && block.life_id() == 8,
+        "new life referenced an old baseline");
+  view.mutable_poses(0)->set_dead(true);
+  view.mutable_poses(0)->set_health(0);
+  sample(24, 43);
+  Check(block.kind() == wire::BLOCK_BASELINE && block.dead() &&
+            block.publication().revision() == 43,
+        "death did not refresh the reliable baseline");
+  view.clear_poses();
+  view.set_total_entities(0);
+  sample(25, 44);
+  Check(block.kind() == wire::BLOCK_REMOVE &&
+            block.publication().revision() == 44,
+        "removal missed the current view publication");
+}
+
+// 一页中既有上一批的尾部也有下一批的开头。历史补发不得缩短原始截止号。
+void PublicationBoundary() {
+  std::vector<std::shared_ptr<const wire::CombatEvent>> events;
+  for (Id version : {5, 5, 6, 6, 6}) {
+    auto event = std::make_shared<wire::CombatEvent>();
+    event->mutable_publication()->set_revision(version);
+    events.push_back(std::move(event));
+  }
+  wire::CombatEvent out;
+  std::size_t end = 0;
+  CopyPublishedEvent(events, 11, 1, end, out);
+  Check(out.event_seq() == 12 && out.publication().through_event() == 12,
+        "mixed two batches");
+  CopyPublishedEvent(events, 11, 2, end, out);
+  Check(out.event_seq() == 13 && out.publication().through_event() == 15,
+        "page end truncated a publication");
+  end = 0;
+  CopyPublishedEvent(events, 21, 3, end, out);
+  Check(out.event_seq() == 24 && out.publication().through_event() == 25 &&
+            !events[3]->publication().through_event(),
+        "replay leaked another observer's delivery progress");
+}
+
 // 验证 300 名实体跨页安装，部分视图不能让缺页中的实体离场。
 void StreamScheduling() {
   const auto first = Page(0, 1, MAX_OBSERVER_BLOCKS);
@@ -98,6 +224,24 @@ void StreamScheduling() {
   late.set_server_tick(2);
   torn(late);
   Check(invalid == wire::STATE_BUSY, "mixed two server ticks in a view");
+  invalid = wire::STATE_UNKNOWN;
+  auto mixed = AssembleObserverPages(
+      [&](const auto& result) { invalid = result.status(); });
+  mixed(first);
+  late = second;
+  late.mutable_publication()->set_revision(2);
+  mixed(late);
+  Check(invalid == wire::STATE_BUSY, "mixed publications in one tick");
+  // 车辆和招式信息可能令首页先达到字节上限，完整连续的两页仍可安装。
+  auto packed = AssembleObserverPages([&](const auto& result) {
+    Check(result.status() == wire::STATE_AVAILABLE &&
+              result.poses_size() == 300 && result.poses(128).entity_id() == 129,
+          "lost a pose at the byte boundary");
+    ++completed;
+  });
+  packed(Page(0, 1, 128));
+  packed(Page(1, 129, 172));
+  Check(completed == 2, "byte-limited pages did not complete");
 
   ObserverReplication observer({1, 1, 1});
   NetLimits limits;
@@ -189,6 +333,9 @@ void StreamScheduling() {
 int main() {
   try {
     pop::TierIntervals();
+    pop::RotateNearPoses();
+    pop::BaselinePublication();
+    pop::PublicationBoundary();
     pop::StreamScheduling();
     return 0;
   } catch (const std::exception& error) {

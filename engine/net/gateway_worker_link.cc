@@ -91,8 +91,9 @@ bool GatewayWorkerLink::waitReady(TimePoint deadline) {
 }
 
 void GatewayWorkerLink::input(const SceneRoute& route, Id sequence,
-                              std::string state, std::int64_t deadline_ms,
-                              SendFrame send) {
+                              std::string state, Tick command_tick,
+                              std::uint32_t command_ms,
+                              std::int64_t deadline_ms, SendFrame send) {
   const auto& target = route.m_target;
   const auto request = m_pending.reserve(sequence, target.m_space, send);
   if (!request) {
@@ -102,13 +103,16 @@ void GatewayWorkerLink::input(const SceneRoute& route, Id sequence,
   wire::RoutedInput input;
   input.set_request_id(request);
   input.set_input_seq(sequence);
+  input.set_command_tick(command_tick);
+  input.set_command_ms(command_ms);
   input.set_entity_id(target.m_binding.m_entity);
   input.set_entity_generation(target.m_binding.m_generation);
   input.set_session_epoch(target.m_binding.m_sessionEpoch);
   input.set_expires_at_unix_ms(deadline_ms);
   input.set_state(std::move(state));
-  LOG_INFO("event=gateway_input request={} space={} input_seq={}", request,
-           target.m_space, sequence);
+  LOG_INFO("event=gateway_input request={} space={} input_seq={} "
+           "command_tick={} command_ms={}",
+           request, target.m_space, sequence, command_tick, command_ms);
   // 仅同步提交本地写队列。先保存其拒绝结果，释放提交锁后再回送。
   std::optional<wire::InputStatus> refused;
   InputForwarder forwarder(

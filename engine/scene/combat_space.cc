@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <tuple>
 
@@ -251,13 +252,41 @@ std::vector<Id> CombatSpace::contactCandidates(const ContactSkill& skill,
   return candidates(center, center, radius);
 }
 
-std::vector<ContactHit> CombatSpace::resolveContacts(
-    const ContactVolume& v, std::span<const ContactTarget> targets) {
-  std::vector<std::optional<ContactHit>> hits(targets.size());
-  const float cosine = std::cos(v.m_halfArc);
-  const float slope = v.m_ranged ? std::tan(v.m_pitch) : 0.f;
-  RunPhase(m_pool, m_phase, targets.size(), [&](size_t i) {
-    const auto& target = targets[i];
+void ContactBatch::begin(ContactVolume volume) {
+  m_ranges.push_back({volume, std::cos(volume.m_halfArc),
+                      volume.m_ranged ? std::tan(volume.m_pitch) : 0.f,
+                      m_hits.size(), 0});
+}
+
+void ContactBatch::add(ContactTarget target) {
+  m_hits.push_back({target, m_ranges.size() - 1});
+  ++m_ranges.back().m_count;
+}
+
+std::span<const ContactHit> ContactBatch::hits(std::size_t index) const {
+  const auto& range = m_ranges.at(index);
+  return std::span<const ContactHit>(m_hits).subspan(range.m_begin,
+                                                     range.m_count);
+}
+
+void ContactBatch::clear() {
+  m_hits.clear();
+  m_ranges.clear();
+}
+
+void CombatSpace::resolveContacts(
+    Tick tick, ContactBatch& batch,
+    const std::function<bool(Position, Position)>& clear_path) {
+  if (batch.m_hits.empty()) return;
+  // 道路场景先结算接触再推进通用战斗步。此处使用已经合并的移动步号。
+  auto phase = m_phase;
+  phase.m_tick = tick;
+  m_metrics.m_skillCandidates += batch.m_hits.size();
+  const auto check = [&](std::size_t i) {
+    auto& hit = batch.m_hits[i];
+    const auto& range = batch.m_ranges[hit.m_query];
+    const auto& v = range.m_volume;
+    const auto& target = hit.m_target;
     const auto at = target.m_at;
     const float dx = at.m_x - v.m_origin.m_x, dz = at.m_z - v.m_origin.m_z;
     const float distance = std::hypot(dx, dz);
@@ -271,12 +300,12 @@ std::vector<ContactHit> CombatSpace::resolveContacts(
           std::abs(side + v.m_drift * (back / v.m_span)) > v.m_halfWidth) return;
     } else {
       if (distance > v.m_range) return;
-      if (v.m_halfArc > 0 ? ahead < distance * cosine
+      if (v.m_halfArc > 0 ? ahead < distance * range.m_cosine
                           : (ahead <= 0 || std::abs(side) > target.m_radius)) return;
     }
     auto end = at;
     if (v.m_ranged) {
-      const float h = v.m_start.m_y + ahead * slope;
+      const float h = v.m_start.m_y + ahead * range.m_slope;
       const float margin = v.m_halfArc > 0 ? .4f : .02f;
       if (h < at.m_y - margin || h > at.m_y + target.m_height + margin) return;
       end.m_y = std::max(h, at.m_y + .02f);
@@ -284,14 +313,24 @@ std::vector<ContactHit> CombatSpace::resolveContacts(
       if (std::abs(v.m_origin.m_y - at.m_y) > 1.4f) return;
       end.m_y += target.m_aimHeight;
     }
-    hits[i] = ContactHit{target, end, distance};
-  }, m_metrics);
-  std::vector<ContactHit> ordered;
-  for (const auto& hit : hits) if (hit) ordered.push_back(*hit);
-  std::ranges::sort(ordered, [](const ContactHit& a, const ContactHit& b) {
-    return std::tie(a.m_distance, a.m_target.m_id) < std::tie(b.m_distance, b.m_target.m_id);
-  });
-  return ordered;
+    if (!clear_path(v.m_start, end)) return;
+    hit.m_distance = distance;
+  };
+  RunPhase(m_pool, phase, batch.m_hits.size(), check, m_metrics);
+
+  // 所有分段结束后才改动范围。每招独立排序，反制不受线程完成次序影响。
+  for (auto& range : batch.m_ranges) {
+    if (!range.m_count) continue;
+    auto rows = std::span(batch.m_hits).subspan(range.m_begin, range.m_count);
+    const auto removed = std::ranges::remove_if(
+        rows, [](const ContactHit& hit) { return hit.m_distance < 0; });
+    range.m_count = removed.begin() - rows.begin();
+    std::ranges::sort(rows.first(range.m_count),
+                      [](const ContactHit& a, const ContactHit& b) {
+                        return std::tie(a.m_distance, a.m_target.m_id) <
+                               std::tie(b.m_distance, b.m_target.m_id);
+                      });
+  }
 }
 
 std::vector<Id> CombatSpace::candidates(Position from, Position to,

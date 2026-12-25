@@ -3,15 +3,17 @@
 
 #include <array>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
-#include <tuple>
 #include <vector>
 
 #include "engine/net/gateway_admission.h"
+#include "engine/runtime/skill_budget.h"
 
 namespace pop {
 
@@ -29,7 +31,7 @@ class GatewayAssets {
 
  private:
   // 旧会话与旧承载只占用自己的在途资格，不能挡住重连后的新绑定。
-  using Binding = std::tuple<SpaceId, Id, Id, Id, Id>;
+  using Binding = SkillBudget::Binding;
 
   // 角色与会话信息来自网关已授权的绑定，全程持有值副本。
   struct Command {
@@ -48,6 +50,7 @@ class GatewayAssets {
     TimePoint m_dispatched{};  // 技能分发线程开始投递 RPC。
     int m_channelReady = -1;   // 仅在演练中采样对应通道的就绪状态。
     Id m_attempt = 0;          // 发起连接的本次发送号，同原号重发时会变化。
+    SkillBudget::Permit m_permit{};  // 技能从入队到最终回调持续占用同一份额度。
 
     // 不同操作域必须使用同一个在途角色键。
     Id character() const {
@@ -63,11 +66,18 @@ class GatewayAssets {
               target.m_sessionEpoch};
     }
   };
+  // 预留完整上行载荷，快照替换时沿用原额度。
+  static constexpr std::size_t MAX_GAMEPLAY_PAYLOAD_BYTES = 176;
+  static constexpr std::size_t GAMEPLAY_COMMAND_BYTES =
+      sizeof(Command) + MAX_GAMEPLAY_PAYLOAD_BYTES;
+
   // 独立分发技能或观察。条目配额覆盖等待与在途 RPC，同角色按该通道顺序提交。
   class Dispatch {
    public:
+    // 技能与作业取消按绑定保留额度，快照可合并，原单查询独立排队。
+    enum class Channel { Skill, Snapshot, Query };
     // 一个分发线程只负责启动异步 RPC，不等待响应或业务结果。
-    Dispatch(NetLimits limits, bool snapshots, const char* trace = nullptr);
+    Dispatch(NetLimits limits, Channel channel, const char* trace = nullptr);
     // 等待已发起的 RPC 归还回调持有的引用。
     ~Dispatch();
     // 对未开始的观察允许合并，动作队满时显式通知查询原单。
@@ -79,7 +89,7 @@ class GatewayAssets {
     // 已经进入同一有序邮箱，下一技能可投递，无需等待上一意图的规则判定。
     void decided(const Command& command);
     // 交还在途配额，响应仅送原连接。
-    void complete(const Command& command, wire::SessionResult result);
+    void complete(Command& command, wire::SessionResult result);
     // 回送现场结果，独立演练记录从收到命令到交给可靠流的耗时。
     void respond(const Command& command, wire::SessionResult result);
 
@@ -106,6 +116,7 @@ class GatewayAssets {
 
     NetLimits m_limits;                   // 本队列的独立条数和字节预算。
     bool m_snapshots;                     // 仅这个通道可合并未执行的观察。
+    std::optional<SkillBudget> m_skillBudget;  // 只在技能通道按绑定计费。
     std::mutex m_mutex;                   // 保护排队命令、身份和配额。
     std::condition_variable_any m_wake;   // 等待提交、完成或退出。
     std::deque<Command> m_pending;         // 尚未发出的意图。

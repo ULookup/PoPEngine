@@ -3,11 +3,12 @@
 #include "engine/scene/map_simulation.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <deque>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -117,6 +118,10 @@ struct PublishedActor {
   FootState m_foot{};       // 徒步控制与台面操作的同一步状态。
   yard::Motion m_motion{};  // 私有输入，重绑即清空。
   bool m_combatReady = true;  // 战斗地图上只有已安装生命的角色才对外可见。
+  Id m_lifeId = 0;            // 已安装的角色生命代次。
+  bool m_dead = false;        // 该代生命已结束。
+  CombatMotionState m_motionState{};  // 与生命和位置一同发布的活动动作。
+  std::int64_t m_staggerUntilMs = 0;  // 失衡截止的场景逻辑毫秒。
 
   // 相同的发布内容可沿用上一步的只读帧。
   bool operator==(const PublishedActor&) const = default;
@@ -128,6 +133,54 @@ struct ObserverMetrics {
   std::atomic<Id> m_time{0};     // AOI 处理累计微秒数。
   std::atomic<Id> m_batches{0};  // 计算线程处理的分段数。
   std::atomic<Id> m_wait{0};     // 读者等待工作线程的微秒数。
+};
+
+// 一份绑定的短历史。已发布帧共享未变的块，当前帧只分离要覆盖的块。
+class CombatWindow {
+ public:
+  // 以绑定接收序号为环形位置，覆盖最早的一条，不影响未确认的交付批次。
+  void append(std::shared_ptr<const wire::CombatEvent> event) {
+    const auto slot = m_count % MAX_EVENTS;
+    auto& block = m_blocks[slot / BLOCK_SIZE];
+    if (!block)
+      block = std::make_shared<Block>();
+    else if (!block.unique())
+      block = std::make_shared<Block>(*block);
+    (*block)[slot % BLOCK_SIZE] = std::move(event);
+    ++m_count;
+  }
+
+  // 只有显式观察或补读时才按接收顺序展开本帧的最近记录。
+  std::shared_ptr<const CombatHistory> history() const {
+    auto result = std::make_shared<CombatHistory>();
+    const Id begin = m_count - std::min<Id>(m_count, MAX_EVENTS);
+    result->m_first = begin + 1;
+    for (Id i = begin; i < m_count; ++i) {
+      const auto slot = i % MAX_EVENTS;
+      const auto& block = *m_blocks[slot / BLOCK_SIZE];
+      result->m_events.push_back(block[slot % BLOCK_SIZE]);
+    }
+    return result;
+  }
+
+  // 包含已被环形覆盖的记录，首条接收序号为 1。
+  Id count() const { return m_count; }
+
+ private:
+  static constexpr std::size_t MAX_EVENTS = 128;  // 同一绑定可回查的事件数。
+  static constexpr std::size_t BLOCK_SIZE = 16;   // 单块可容纳的事件数。
+  static_assert(MAX_EVENTS % BLOCK_SIZE == 0);
+  using Block = std::array<std::shared_ptr<const wire::CombatEvent>, BLOCK_SIZE>;
+  // 按序号循环覆盖，仅在块首次写入时分配其存储。
+  std::array<std::shared_ptr<Block>, MAX_EVENTS / BLOCK_SIZE> m_blocks{};
+  Id m_count = 0;  // 本绑定已写入的事件总数。
+};
+
+// 绑定变更时同时重置实时交付和历史。没有收到过事件的角色不占历史块。
+struct CombatDelivery {
+  // 与旧帧共享同一绑定的未确认批次，独立于回查窗口。
+  std::shared_ptr<CombatFeed> m_feed = std::make_shared<CombatFeed>();
+  std::shared_ptr<CombatWindow> m_window;  // 本帧可回查的事件。
 };
 
 // 一次已发布的空间状态。下一次写入会复制仍被通道或网络读者持有的帧。
@@ -145,21 +198,55 @@ class MapFrame final : public ObservationFrame {
         m_pool(pool),
         m_metrics(std::move(metrics)) {}
 
+  // 只校验已发布的控制绑定，供异步视野每页回送前复核。
+  bool matches(EntityBinding binding) const override {
+    const auto it = m_actors.find(binding.m_entity);
+    return it != m_actors.end() && it->second.m_binding == binding;
+  }
+
+  // 推送通道的生命周期与完整绑定一致，按需回查的帧由调用方附上。
+  CombatSource combatSource(EntityBinding binding, Tick tick) const override {
+    if (!matches(binding)) return {};
+    const auto& delivery = m_delivery.at(binding.m_entity);
+    return {.m_feed = delivery.m_feed,
+            .m_frame = {},
+            .m_tick = tick,
+            .m_throughEvent = delivery.m_window ? delivery.m_window->count() : 0};
+  }
+
+  // 只允许用当前帧的原绑定读取窗口，不能跨会话或角色代次补读。
+  std::shared_ptr<const CombatHistory> combatHistory(
+      EntityBinding binding) const override {
+    if (!matches(binding)) return {};
+    const auto& window = m_delivery.at(binding.m_entity).m_window;
+    return window ? window->history() : nullptr;
+  }
+
+  // 发布清单仅由分片读写，不能让网络线程接触尚未提交的事件。
+  void publishCombat(Tick tick,
+                     const CombatFeedLimits& limits) const override {
+    if (m_changed->empty()) return;
+    const auto now = Clock::now();
+    for (const auto& feed : *m_changed) feed->publish(tick, now, limits);
+    m_changed->clear();
+  }
+
   // 按当前可信绑定和同一个快照内的位置计算观察集合。
   std::optional<ObserverView> observe(EntityBinding binding, Tick tick,
                                       std::size_t max_entities) const override {
     const auto it = m_actors.find(binding.m_entity);
     if (it == m_actors.end() || it->second.m_binding != binding) return {};
     ObserverView view{tick, {}};
+    // 从读帧取得截至本次发布的序号，不能用仍在异步交接的首发队列推断。
+    const auto& window = m_delivery.at(binding.m_entity).m_window;
+    view.m_throughEvent = window ? window->count() : 0;
     if (!it->second.m_combatReady && it->second.m_foot.m_control != 2) {
       view.m_busy = true;
       return view;
     }
-    if (const auto events = m_events.find(binding.m_entity);
-        events != m_events.end()) {
-      const auto& history = *events->second;
-      view.m_combatEvents.assign(history.begin(), history.end());
-    }
+    // 流式位姿观察的战斗事件由独立通道交付。
+    if (max_entities != MAX_STREAM_ENTITIES)
+      view.m_combatEvents = combatHistory(binding);
     const auto start = Clock::now();
     const auto center = it->second.m_position;
     const auto candidates =
@@ -173,8 +260,11 @@ class MapFrame final : public ObservationFrame {
     const double radius_squared = double(m_radius) * m_radius;
     const double near_squared = double(m_near) * m_near;
     const double distant = (double(m_near) + m_radius) / 2;
+    // 一页以内的姿态只做距离和可见性筛选，直接在观察线程完成。
+    // 多页集合仍借用计算池，避免小查询与接触几何频繁争抢同一批线程。
     RunPhase(
-        m_pool, {m_space, tick, m_resource}, rows.size(),
+        rows.size() > MAX_OBSERVER_BLOCKS ? m_pool : nullptr,
+        {m_space, tick, m_resource}, rows.size(),
         [&](std::size_t i) {
           const auto id = (*candidates)[i];
           const auto& actor = m_actors.at(id);
@@ -197,7 +287,11 @@ class MapFrame final : public ObservationFrame {
                      actor.m_actionId,
                      squared > distant * distant,
                      actor.m_deathPending,
-                     actor.m_foot};
+                     actor.m_foot,
+                     actor.m_lifeId,
+                     actor.m_dead,
+                     actor.m_motionState,
+                     actor.m_staggerUntilMs};
           if (!self) rows[i].m_foot.m_deadline = 0;
         },
         stats);
@@ -240,21 +334,21 @@ class MapFrame final : public ObservationFrame {
 
   // 同一绑定按接收顺序编号。写入时只分离这一名观察者的历史，已发布的
   // 帧保持只读。网关按成功排进可靠流的水位追取，历史用尽时序号显示缺口。
-  void combatEvent(Id recipient, const wire::CombatEvent& event) {
+  void combatEvent(Id recipient, std::shared_ptr<const wire::CombatEvent> event,
+                   std::size_t encoded_bytes = 0) {
     const auto actor = m_actors.find(recipient);
     if (actor == m_actors.end() || !actor->second.m_combatReady) return;
-    auto& history = m_events[recipient];
-    if (!history)
-      history = std::make_shared<History>();
-    else if (!history.unique())
-      history = std::make_shared<History>(*history);
-    auto entry = std::make_shared<wire::CombatEvent>(event);
-    entry->set_space_id(m_space);
-    entry->set_event_seq(history->empty() ? 1 :
-                         history->back()->event_seq() + 1);
-    if (entry->has_result()) entry->mutable_result()->clear_scene_facts();
-    history->push_back(std::move(entry));
-    if (history->size() > MAX_EVENTS) history->pop_front();
+    auto& [feed, window] = m_delivery.at(recipient);
+    if (!window)
+      window = std::make_shared<CombatWindow>();
+    else if (!window.unique())
+      window = std::make_shared<CombatWindow>(*window);
+    // 共享投影已计算过编码长度，私人投影在此按各自内容计费。
+    if (!encoded_bytes) encoded_bytes = event->ByteSizeLong();
+    if (feed->append(window->count() + 1, event, encoded_bytes)) {
+      m_changed->push_back(feed);
+    }
+    window->append(std::move(event));
   }
 
   // 移动提交复核复用这一帧的索引，包含本步已经提交的角色。
@@ -264,8 +358,9 @@ class MapFrame final : public ObservationFrame {
   // 更新绑定和位姿，同一笔写入一起更新本地 Grid。
   void place(PublishedActor actor) {
     const auto prior = m_actors.find(actor.m_binding.m_entity);
-    if (prior != m_actors.end() && prior->second.m_binding != actor.m_binding)
-      m_events.erase(actor.m_binding.m_entity);
+    if (prior == m_actors.end() || prior->second.m_binding != actor.m_binding) {
+      m_delivery.insert_or_assign(actor.m_binding.m_entity, CombatDelivery{});
+    }
     m_grid.upsert(actor.m_binding.m_entity, actor.m_position);
     m_actors.insert_or_assign(actor.m_binding.m_entity, actor);
   }
@@ -276,7 +371,7 @@ class MapFrame final : public ObservationFrame {
     m_actors.erase(entity);
     m_threats.erase(entity);
     m_overflow.erase(entity);
-    m_events.erase(entity);
+    m_delivery.erase(entity);
   }
 
   std::map<Id, std::vector<ThreatNotice>>
@@ -285,10 +380,10 @@ class MapFrame final : public ObservationFrame {
   std::map<Id, PublishedActor> m_actors;  // 当前场内实体的完整发布状态。
 
  private:
-  // 每份不可变可见帧共享已生成的消息，按接收者限制最近记录条数。
-  using History = std::deque<std::shared_ptr<const wire::CombatEvent>>;
-  static constexpr std::size_t MAX_EVENTS = 128;
-  std::map<Id, std::shared_ptr<History>> m_events;  // 本绑定近期事件。
+  std::map<Id, CombatDelivery> m_delivery;  // 各绑定独立的交付通道与历史。
+  using Changes = std::vector<std::shared_ptr<CombatFeed>>;
+  // 仅场景写入且在每次发布后清空。旧帧的读者从不访问这份临时清单。
+  std::shared_ptr<Changes> m_changed = std::make_shared<Changes>();
   SpatialGrid m_grid;  // 和实体表来自同一次 Scene 提交。
   float m_radius;      // 观察者在 XZ 平面的可见半径（米）。
   float m_near;        // 精细更新半径（米）。
@@ -422,6 +517,7 @@ class MapSimulation final : public SpaceSimulation {
     }
     if (m_road) {
       m_road->interrupt(binding.m_entity);
+      m_road->publishLife(actor);
       const auto seat = m_road->seat(binding.m_entity);
       if (!seat) actor.m_position.m_y = m_road->ground(actor.m_position.m_z);
       if (seat == 1) m_road->revokeDriver(binding.m_entity);
@@ -834,10 +930,11 @@ class MapSimulation final : public SpaceSimulation {
   }
 
   // 同一份位姿交给玩家和怪物。通用按步更新不能在步间唤醒时重复执行。
-  void advanceCombat(TimePoint instant, Tick tick, bool movement) override {
+  void advanceCombat(TimePoint instant, Tick tick, bool movement,
+                     PublicationStamp publication) override {
     if (!m_road || !m_combat) return;
     m_road->advanceCombat(writableFrame(), *m_combat, *m_rules,
-                          m_allowEconomicDecisions, movement);
+                          m_allowEconomicDecisions, movement, publication);
     if (movement)
       m_combat->step(tick, instant, {}, {}, *m_rules, m_allowEconomicDecisions);
   }
@@ -1048,8 +1145,10 @@ class MapSimulation final : public SpaceSimulation {
         m_road && old != m_frame->m_actors.end() &&
         old->second.m_binding.m_generation != binding.m_generation)
       m_road->discardActor(binding.m_entity);
-    if (m_road && std::getenv("GODOGS_MINING"))
+    if (m_road && std::getenv("GODOGS_MINING")) {
       actor.m_combatReady = m_road->combatReady(binding.m_entity);
+      if (actor.m_combatReady) m_road->publishLife(actor);
+    }
     writableFrame().place(actor);
     return true;
   }

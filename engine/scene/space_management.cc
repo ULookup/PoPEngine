@@ -164,7 +164,8 @@ void SceneShard::installMember(Space& space, const AvatarMember& member) {
   space.m_entities.at(id).m_avatarEpoch = member.m_avatarEpoch;
 }
 
-void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now) {
+void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now,
+                        TimePoint logical) {
   SpaceCommandResult reply;
   const auto& command = request.m_command;
   const auto phase = space.m_placement;
@@ -270,7 +271,9 @@ void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now) {
         next.m_state.m_entities = next.m_entities.size();
         // 先让目标观察者读到新成员，再通知网关切换基线。
         syncInputBindings(next);
-        next.m_channel.publish(next.m_state, next.m_epoch, target.observationFrame());
+        next.m_channel.publish(
+            next.m_state, next.m_channel.nextPublication(next.m_epoch, logical),
+            target.observationFrame());
         reply.m_checkpoint = target.vehicleSnapshot();
         if (m_transferFirst == src) m_transferFirst.reset();
         break;
@@ -508,6 +511,10 @@ void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now) {
   // 同刻全部意图和接触由 resolveCombat 统一发布，不暴露半份位姿或伤害。
   if (command.m_action == SpaceAction::Skill ||
       command.m_presence == Presence::Skill) {
+    reply.m_skillInstant = now;
+    reply.m_skillMs = static_cast<unsigned>(
+        std::chrono::duration_cast<Milliseconds>(
+            now - (space.m_nextTick - TICK_STEP)).count() % TICK_STEP.count());
     request.complete(std::move(reply));
     return;
   }
@@ -530,10 +537,11 @@ void SceneShard::manage(Space& space, SpaceManagement& request, TimePoint now) {
   }
   if (space.m_channel.m_economy && !IsInterstepAction(command.m_action))
     space.m_channel.m_economy->activate(active ? space.m_epoch : 0);
-  space.m_channel.publish(space.m_state, active ? space.m_epoch : 0,
-                          active && space.m_simulation
-                              ? space.m_simulation->observationFrame()
-                              : nullptr);
+  space.m_channel.publish(
+      space.m_state,
+      space.m_channel.nextPublication(active ? space.m_epoch : 0, logical),
+      active && space.m_simulation ? space.m_simulation->observationFrame()
+                                   : nullptr);
   // 常规技能和观察消息只更新可见帧，不向控制日志逐条同步写入。
   if (IsInterstepAction(command.m_action)) {
     request.complete(std::move(reply));

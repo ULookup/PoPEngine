@@ -48,6 +48,10 @@ class GameWorker {
   // 将可靠动作投递到指定承载，不与连续输入合并。终态在发布后回送。
   Admission postAction(SpaceId space_id, CombatAction action, InputReply reply);
 
+  // 只读场景已发布的输入绑定。额度只用于排队，不代替场景裁定。
+  std::size_t skillAllowance(SpaceId space_id, Id epoch,
+                             EntityBinding binding) const;
+
   // 只投递已绑定的技能和取消。受理后由场景或停机清理回投一次。
   // 回调只允许唤醒调度器，入队失败由调用方立即完成。
   Admission postSkill(SpaceId space_id, SpaceCommand command,
@@ -61,6 +65,13 @@ class GameWorker {
 
   // 复制目标 Space 最近一次发布的整步统计，未知 Space 返回空值。
   std::optional<Snapshot> snapshot(SpaceId space_id, Id epoch = 0) const;
+
+  // 仅当前发布帧仍属于原承载和原观察者绑定时允许继续回送。
+  bool matchesObserver(SpaceId space_id, Id epoch, EntityBinding binding) const;
+
+  // 按原场景和会话代次取得只读交付来源，不构造可见集合。
+  CombatSource combatSource(SpaceId space_id, Id epoch,
+                            EntityBinding binding) const;
 
   // 按可信观察者绑定读取该场最近发布的可见集合，未知或失效返回空值。
   std::optional<ObserverView> observe(

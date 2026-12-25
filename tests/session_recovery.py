@@ -151,7 +151,7 @@ def check_recovery(client, ports, issue, sql, ctl, source, target, root, build, 
         require(int(self_pose["health"]) == 90 and int(self_pose["resource"]) == 100,
                 f"游戏选择的生命值或目标场默认资源不符 {self_pose}")
         arrival.confirm(62)
-        require(action(arrival, 91, 2)["status"] == "STALE", "旧图动作在新图重新执行")
+        require(action(arrival, 91, 2, original=fresh)["status"] == "STALE", "旧图动作在新图重新执行")
         require(control("evacuate-players", prior, target)["moved"] == 1 and
                 control("evacuate-players", prior, target)["moved"] == 0,
                 "滚动排空没有交出剩余角色或重复迁移")

@@ -69,6 +69,8 @@ message SampleInput {
   bytes fixture_token = 1;  // 本次回环验收的 32 字节随机凭据。
   uint64 input_seq = 2;     // 在本次实体会话绑定内递增。
   bytes state = 3;          // 当前完整控制状态，最多 768 字节。
+  uint64 command_tick = 4;  // 目标移动步，取自该场已知时钟。
+  uint32 command_ms = 5;    // 该步边界后的毫秒，0 至 49。
 }
 
 // Gateway 在已认证的内网连接上发送；同一批次属于同一 Space 和承载实例。
@@ -88,6 +90,8 @@ message RoutedInput {
   uint64 input_seq = 5;          // 原连接提交的输入序号。
   bytes state = 6;               // 网关已校验过长度的完整控制状态。
   int64 expires_at_unix_ms = 7;  // 从网关收包起计的截止时间，Unix 毫秒。
+  uint64 command_tick = 8;       // 原始输入的目标步。
+  uint32 command_ms = 9;         // 与目标步一同转发，不延长有效期。
 }
 
 // 运输中断或回执超时保留 UNKNOWN；只有场景完成该 Tick 才返回 APPLIED。
@@ -165,6 +169,7 @@ message SampleReplicaPoll {
 // 网关到 Worker 的只读请求，在独立状态连接上与输入分开传输。
 message ObserverQuery {
   uint64 combat_after = 9; // 本绑定最后进入可靠发送队列的事件。
+  bool combat_credit = 10; // 内网授予下一页战斗推送额度，含上一页的连续确认。
   uint64 query_id = 1;           // 网关分配的在途号。
   uint64 space_id = 2;           // 可信路由对应的场景。
   uint64 space_owner_epoch = 3;  // 预期场景承载代次。
@@ -207,6 +212,30 @@ message FootPose {
   uint32 map_version = 9;      // 身份与坐标所依赖的当前地图版本。
 }
 
+// 同一场景承载代次内一次完整发布。序号不按网络页或接收人重新分配。
+message ScenePublication {
+  uint64 owner_epoch = 1;    // 场景当前承载代次。
+  uint64 revision = 2;       // 含无战斗的发布，同一步内也严格递增。
+  int64 logical_ms = 3;      // 原始发布的 DS 逻辑毫秒，不是网络发送时间。
+  uint64 through_event = 4;  // 此绑定截至本次发布所需的连续事件末号。
+}
+
+// 刚进视野或重连时，按原单和服务器时间恢复仍在进行的动作。
+message CombatMotion {
+  uint64 root_id = 1;   // 已公开的起手号，动作类型见外层 action_id。
+  int64 start_ms = 2;   // 本段时间均为原场景逻辑毫秒。
+  int64 next_ms = 3;
+  int64 second_ms = 4;
+  int64 end_ms = 5;
+  float dir_x = 6;
+  float dir_z = 7;
+  float aim_pitch = 8;
+  int32 combo = 9;
+  int32 hand_kind = 10;
+  bool focused = 11;
+  bool charging = 12;    // 仍在蓄势，next_ms 表示最早接触时刻。
+}
+
 // 服务端以米为单位表达实体根节点，院落角色为脚底中心。
 message VisiblePose {
   uint64 entity_id = 1;          // 稳定实体标识。
@@ -222,11 +251,20 @@ message VisiblePose {
   bool death_pending = 11;       // 致死效果等待世界分片的持久决定。
   bool distant = 12;             // 超出中景范围，未升档时使用远景精度和频率。
   FootPose foot = 13;            // 徒步角色同一步的公开姿态与控制阶段。
+  uint64 life_id = 14;           // 玩家本次生命代次。
+  bool dead = 15;                // 当前生命已死亡，独立于持久化状态。
+  ScenePublication publication = 16; // 网关保存基线时从页头复制。
+  CombatMotion motion = 17;      // 仅活动动作提供。
+  int64 stagger_until_ms = 18;  // 失衡截止的场景逻辑毫秒，未失衡为零。
 }
 
 // 内网一次 AOI 采样的结果；可见集合来自同一个已发布 Tick。
 message ObserverView {
+  ScenePublication publication = 15; // 各位姿页共用。事件以其原始发布为准。
   repeated CombatEvent combat_events = 11; // 本观察者的连续事件。
+  bool combat_push = 12; // 本次响应只交付战斗事件，使用独立的额度号。
+  int64 published_us = 13; // 该批次发布的 Worker 单调微秒，供同机演练关联。
+  int64 dispatched_us = 14; // Worker 交给内网发送队列前的单调微秒。
   uint64 query_id = 1;             // 对应内网请求。
   uint64 space_id = 2;             // 所属场景。
   StateStatus status = 3;          // 采样结果。
@@ -265,12 +303,17 @@ message ReplicaBlock {
   uint32 block_count = 14;      // 本次请求发出的实体块数，空批次为零。
   double health = 15;           // 当前绝对生命值，基线与增量口径相同。
   double resource = 16;         // 仅本人，当前绝对临时资源。
-  uint64 last_input_seq = 17;   // 仅本人，校正后从下一条连续输入开始重演。
+  uint64 last_input_seq = 17;   // 仅本人，与位姿对应的已处理连续输入水位。
   uint64 pose_tick = 18;        // 位姿的原始采样步，重发完整基线时沿用原步。
   bool coarse = 19;             // 远景位置按米取整，模型仍保留独立身份。
   uint64 action_id = 20;        // 最近提交的游戏动作摘要。
   bool death_pending = 21;      // 待持久确认的致死状态，切换时可靠发布。
   FootPose foot = 22;           // 徒步角色同一步的公开姿态与控制阶段。
+  ScenePublication publication = 23; // 重发基线保留原发布和事件截止号。
+  uint64 life_id = 24;         // 复活后递增。
+  bool dead = 25;              // 该生命的实时死亡状态。
+  CombatMotion motion = 26;    // 当前动作恢复信息，不生成新的受击事件。
+  int64 stagger_until_ms = 27; // 与该次发布同一时钟，未失衡为零。
 }
 
 // Gateway 通过受控 Auth 接口消费随机票据并将账号绑定到本连接。
@@ -318,10 +361,12 @@ message SessionResult {
   uint32 map_version = 15;        // 现场位置的地图版本。
 }
 
-// 公网连续输入只携带会话内序号和状态，身份与路由由 Gateway 补充。
+// 公网连续输入携带会话内序号、目标时间和状态，身份与路由由 Gateway 补充。
 message PlayerInput {
   uint64 input_seq = 1;  // 当前实体会话内单调递增。
   bytes state = 2;       // 本次完整的控制状态。
+  uint64 command_tick = 3;  // 客户端估计的 DS 模拟步，不能用渲染帧替代。
+  uint32 command_ms = 4;    // 距该步边界的毫秒，0 至 49。
 }
 
 // 对初次入场的完整基线及后续复制反馈；重连重新开始连接内的确认水位。
@@ -355,6 +400,8 @@ message PlayerAction {
   float aim_x = 5;                   // 世界坐标系中瞄准方向的 X 分量。
   float aim_z = 6;                   // 世界坐标系中瞄准方向的 Z 分量。
   int64 expires_at_unix_ms = 7;      // 可选客户端截止时间，零使用网关有效期上限。
+  uint64 command_tick = 8;           // 本次按键对应的目标步，重试不重新采样。
+  uint32 command_ms = 9;             // 距该步边界的毫秒，0 至 49。
 }
 
 // Gateway 根据当前会话填充全部路由字段。一次转发有独立于动作的关联号。
@@ -501,6 +548,8 @@ message MiningRequest {
   uint64 movement_seq = 29; // 最后发出的移动序号，仅用于追踪。
   int32 intent_kind = 30;   // 1 起手、2 松手、3 撤回。查原单用独立查询。
   uint64 target_vehicle = 26;   // 明确提车、上锁、装卸、交易或争夺目标。
+  uint64 command_tick = 31; // 技能或作业撤回的目标步，与 CombatIntent 一致。
+  uint32 command_ms = 32;   // 距该步边界的毫秒，0 至 49。
 }
 
 // 一次放箱和一次挂牌周期分别编号。未授权的实物分项不出现场。
@@ -837,6 +886,27 @@ message CombatIntent {
   uint64 parent_id = 28;    // 释放、取消或改按防守时指向的起手号。
   uint64 movement_seq = 29; // 最后发出的移动序号，仅用于追踪。
   int32 intent_kind = 30;   // 1 起手、2 松手、3 撤回。查原单用独立查询。
+  uint64 command_tick = 31; // 按 DS 时钟估计的目标步，新意图重采，重发保留。
+  uint32 command_ms = 32;   // 距该步边界的毫秒，0 至 49。
+}
+
+// 起手者和公开受击者的批末状态。接触坐标仍取事件和逐击记录。
+message CombatPose {
+  uint64 entity_id = 1;          // 场景内实体。
+  uint64 entity_generation = 2;  // 实体生命周期。
+  uint64 life_id = 3;            // 角色生命代次。
+  float x = 4;                   // 脚底坐标，米。
+  float y = 5;
+  float z = 6;
+  float yaw = 7;                 // 朝向，度。
+  float pitch = 8;               // 俯仰，度。
+  uint32 flags = 9;              // 与 FootPose 一致。
+  uint32 control = 10;           // 公开控制阶段。
+  uint32 seat = 11;              // 所在座位。
+  int32 hp = 12;                 // 该次发布的绝对生命值。
+  bool dead = 13;                // 该代生命的最终死亡状态。
+  uint64 action_id = 14;         // 当前动作摘要，不是原请求号。
+  int64 stagger_until_ms = 15;   // 失衡截止的场景逻辑毫秒，未失衡为零。
 }
 
 // 预定和实际时间使用同一场景单调毫秒，禁止与客户端系统时间相减。
@@ -873,4 +943,6 @@ message CombatEvent {
   bool focused = 30;
   float radius = 31;
   int64 second_ms = 32; // 第二段的预定生效时刻。
+  ScenePublication publication = 33; // 每条事件保留原始发布，允许跨页。
+  repeated CombatPose final_poses = 34; // 同版逐击不再次扣减绝对生命。
 }

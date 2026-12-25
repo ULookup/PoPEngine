@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "engine/scene/observer_view.h"
+#include "engine/scene/scene_trace.h"
 #include "godogs/combat.h"
 #include "godogs/combat_delivery.h"
 #include "godogs/courtyard.h"
@@ -108,7 +110,7 @@ class VehicleScene {
 
   // 此刻的移动和输入已合并。唤醒阶段不执行按移动步计的体力恢复。
   void advanceCombat(auto& frame, CombatSpace& combat, SpaceRules& rules,
-                     bool allow, bool movement) {
+                     bool allow, bool movement, PublicationStamp publication) {
     // 固定步位移已随徒步结果提交。只有真正到期的接触需要在步间
     // 统一采样所有在途曲线，旁人的输入不能插入额外碰撞采样。
     const bool sample = !movement && allow &&
@@ -126,13 +128,25 @@ class VehicleScene {
       updateAction(frame, actor, job, allow);
     }
     if (movement && allow) resolveHunt(frame, combat);
+    auto* trace = SceneTrace::s_current;
+    if (trace) trace->m_contactsBegin = Clock::now();
     settleContacts(frame, combat, allow);
+    if (trace) trace->m_contactsDone = Clock::now();
     for (auto& [id, job] : m_jobs) {
       if (!frame.m_actors.contains(id)) continue;
       startBuffered(frame, job, combat, rules, allow);
       syncCombat(combat, frame.m_actors.at(id));
     }
-    dispatchEvents(frame);
+    const auto before = m_commitSeq;
+    if (trace) trace->m_dispatchBegin = Clock::now();
+    dispatchEvents(frame, publication, trace);
+    if (trace) {
+      trace->m_dispatchDone = Clock::now();
+      if (m_commitSeq > before) {
+        trace->m_firstCommit = before + 1;
+        trace->m_lastCommit = m_commitSeq;
+      }
+    }
   }
 
   // 与已发布观察帧相同的单车快照。无车时返回空串。
@@ -606,14 +620,48 @@ class VehicleScene {
     }
   }
 
+  // 换绑或失联也可在下一次战斗推进前发布，直接带入当前生命的公开字段。
+  void publishLife(auto& actor, bool sync_resource = false) const {
+    actor.m_motionState = {};
+    actor.m_staggerUntilMs = 0;
+    const auto it = m_jobs.find(actor.m_binding.m_entity);
+    if (it == m_jobs.end() || !it->second.m_view.life_id()) return;
+    const auto& job = it->second;
+    const auto& view = job.m_view;
+    const auto& c = job.m_combat;
+    if (sync_resource) actor.m_resource = static_cast<int>(c.m_attributes.m_stamina);
+    actor.m_lifeId = view.life_id();
+    actor.m_dead = view.dead();
+    if (!actor.m_dead && c.staggerEnd() > m_sceneTime)
+      actor.m_staggerUntilMs = SceneMillis(c.staggerEnd());
+    actor.m_actionId = 0;
+    const auto& intent = job.m_intent;
+    if (view.dead() || actor.m_foot.m_control || !view.combat_op() ||
+        view.combat_op() != intent.op() || view.life_id() != intent.life_id() ||
+        actor.m_binding.m_sessionEpoch != job.m_intentSession ||
+        !c.m_skill.matches(actor.m_binding, view.life_id(), intent.request_id()) ||
+        (!view.attacking() && m_sceneTime >= job.m_nextStrike))
+      return;
+    actor.m_actionId = view.combat_op();
+    auto& state = actor.m_motionState;
+    state.m_rootId = intent.contract_id() ? intent.contract_id() : intent.request_id();
+    state.m_startMs = SceneMillis(c.m_begin);
+    state.m_nextMs = SceneMillis(job.m_firstDue);
+    if (c.m_move.m_second)
+      state.m_secondMs = SceneMillis(c.m_begin + Milliseconds(c.m_move.m_second));
+    state.m_endMs = SceneMillis(job.m_nextStrike);
+    state.m_dirX = view.dir_x();
+    state.m_dirZ = view.dir_z();
+    state.m_aimPitch = view.aim_pitch();
+    state.m_combo = view.combo();
+    state.m_handKind = view.hand_kind();
+    state.m_focused = view.focused();
+    state.m_charging = Held(job) && view.attacking() && !job.m_release.request_id();
+  }
+
   // 战斗索引持有生命。位姿和体力由本 Scene 的各项活动提交到相同的角色。
   void syncCombat(CombatSpace& combat, auto& actor) const {
-    const auto it = m_jobs.find(actor.m_binding.m_entity);
-    if (it != m_jobs.end() && it->second.m_view.life_id()) {
-      const auto& job = it->second;
-      actor.m_resource = static_cast<int>(job.m_combat.m_attributes.m_stamina);
-      actor.m_actionId = job.m_view.combat_op();
-    }
+    publishLife(actor, true);
     actor.m_health = combat.syncActor(actor.m_binding, actor.m_position, actor.m_resource);
   }
 
@@ -1633,6 +1681,7 @@ class VehicleScene {
     std::array<int,4> m_scores{};       // 剑、刀、长柄、远程。
     std::array<Id,4> m_practiceAt{};    // 各类最近一次获得熟练度的 Unix 毫秒。
     bool m_firstContact = false;       // 流月整招最多获得一次熟练度。
+    TimePoint m_firstDue{};            // 公开首段时刻，换段不重置，蓄势释放后修正。
     Id m_account = 0, m_epoch = 0;  // 仅来自已认证角色的命令上下文。
     TimePoint m_healUntil{};        // 恢复冷却只存在内存，同代重绑延续。
     int m_pendingOp = 0;            // 已获现场资格、尚待业务结果的操作。
@@ -2061,7 +2110,8 @@ class VehicleScene {
   std::map<std::string, Position> m_sites;     // 共享米制设施表。
 
   // 锚点牵引由场景自行求整条轨迹，其他位移贴地，均按小步试走。
-  void actionMotion(auto& actor, const auto& actors, Job& job) {
+  void actionMotion(auto& actor, const auto& actors, Job& job,
+                    const SpatialGrid& grid) {
     auto& c = job.m_combat;
     auto& p = actor.m_position;
     const auto& v = job.m_view;
@@ -2085,7 +2135,7 @@ class VehicleScene {
       }
       const bool blocked = pulling ? to.m_y < ground(to.m_z) || to.m_z <= CITY
                                    : std::abs(to.m_y - p.m_y) > .25f;
-      if (blocked || !allowed(actors, v.entity_id(), to)) {
+      if (blocked || !allowed(actors, v.entity_id(), to, &grid)) {
         c.m_forwardSteps = 0;
         return;
       }
@@ -2135,7 +2185,7 @@ class VehicleScene {
         actor.m_motion.m_velocity = 0;
         if (prior_y > ground(actor.m_position.m_z)) actor.m_foot.m_flags |= 8;
       }
-      actionMotion(actor, actors, job);
+      actionMotion(actor, actors, job, grid);
     }
     if (!(actor.m_foot.m_flags & 8)) c.m_airStrikes = 0;
     if (actor.m_foot.m_flags & 2) {
@@ -2161,11 +2211,12 @@ class VehicleScene {
       v.set_dir_x(std::sin(angle));
       v.set_dir_z(std::cos(angle));
     }
-    if (c.m_sword.m_curve) swordMotion(actor, actors, job, now);
+    if (c.m_sword.m_curve) swordMotion(actor, actors, job, now, grid);
   }
 
   // 只对水平分量应用动作曲线。空中沿用 Advance 的高度、速度与落地判定。
-  void swordMotion(auto& actor, const auto& actors, Job& job, TimePoint now) {
+  void swordMotion(auto& actor, const auto& actors, Job& job, TimePoint now,
+                   const SpatialGrid& grid) {
     auto& c = job.m_combat;
     const auto& v = job.m_view;
     if ((v.combat_op() != 40 && v.combat_op() != 41 && !AreaMove(v.combat_op())) || v.dead() ||
@@ -2197,7 +2248,7 @@ class VehicleScene {
         const bool airborne = actor.m_foot.m_flags & 8;
         if (airborne ? floor > p.m_y+.25f : std::abs(floor-p.m_y) > .25f) return false;
         if (!airborne || to.m_y <= floor) to.m_y = floor;
-        if (!allowed(actors,v.entity_id(),to)) return false;
+        if (!allowed(actors, v.entity_id(), to, &grid)) return false;
         p = to;
         actor.m_foot.m_flags |= 16;
         if (airborne && p.m_y <= floor) {

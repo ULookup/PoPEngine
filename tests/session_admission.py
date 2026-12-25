@@ -21,7 +21,7 @@ from combat_client import action, check_actions, check_motion
 from network_fixture import (connect, framed, issue_certificates, quoted, quic_session,
                              read_exact, running_process, running_role)
 from process_lifecycle import worker_config
-from realtime_integration import Protocol, SPACE, require, tls_files
+from realtime_integration import Protocol, SPACE, SceneClock, require, tls_files
 from replication_integration import Receiver
 from session_dependencies import session_dependencies
 from session_ticket_check import check_restored_ticket
@@ -42,6 +42,9 @@ class Client:
         self.transport = transport
         self.quic = quic
         self.receiver = Receiver()
+        self.binding = None
+        self.clock = SceneClock()
+        self.action_times = {}
         self.receipt_id = 0
         self.pending_receipts = {}
 
@@ -86,7 +89,10 @@ class Client:
         channel, received, data = self.packet()
         require(received == kind, f"expected {kind}, got {received}")
         require(not reliable or channel == b"S", f"{kind} 未走可靠通道")
-        return self.protocol.decode(message, data)
+        result = self.protocol.decode(message, data)
+        if kind in {"INPUT_RECEIPT", "ACTION_RECEIPT"} and result.get("status") == "APPLIED":
+            self.clock.observe(result["server_tick"])
+        return result
 
     def result(self, rid):
         result = self.read("SESSION_RESULT", "SessionResult")
@@ -101,7 +107,17 @@ class Client:
     def enter(self, character, rid, reconnect=False, space=SPACE):
         self.send("EnterWorld", "RECONNECT" if reconnect else "ENTER_WORLD",
                   f"request_id: {rid} character_id: {character} space_id: {space}")
-        return self.result(rid)
+        result = self.result(rid)
+        if result.get("status") == "SESSION_READY":
+            binding = (result["space_id"], result["entity_id"], result["entity_generation"],
+                       result["session_epoch"])
+            if self.binding != binding:
+                self.binding = binding
+                self.clock = SceneClock()
+                self.action_times.clear()
+                self.receiver = Receiver()
+            self.clock.observe(result["server_tick"])
+        return result
 
     def sample(self, query):
         first = self.read("REPLICA_BLOCK", "ReplicaBlock")
@@ -111,6 +127,10 @@ class Client:
         for block in blocks:
             require(block["query_id"] == str(query), "baseline request lost correlation")
             self.receiver.apply(block)
+            if (self.binding and block["kind"] != "BLOCK_REMOVE" and
+                    (block["space_id"], block["entity_id"], block["entity_generation"])
+                    == self.binding[:3]):
+                self.clock.observe(block["pose_tick"])
         return blocks
 
     def confirm(self, query):
@@ -121,8 +141,13 @@ class Client:
         self.send("ReplicaPoll", "REPLICA_POLL", " ".join(fields))
         return self.sample(query)
 
+    def send_move(self, seq, state):
+        """单独发送用于延迟处理权威校正的用例，目标时刻在发包前确定。"""
+        self.send("PlayerInput", "PLAYER_INPUT",
+                  f'input_seq: {seq} state: "{state}" {self.clock.fields()}', b"D")
+
     def move(self, seq, state):
-        self.send("PlayerInput", "PLAYER_INPUT", f'input_seq: {seq} state: "{state}"', b"D")
+        self.send_move(seq, state)
         result = self.read("INPUT_RECEIPT", "InputReceipt")
         require(result["input_seq"] == str(seq), "input lost correlation")
         return result
@@ -412,7 +437,7 @@ def exercise(root, build, compiler, nginx, sql, redis, broker_outage=None, domai
         require(action(first, 102, 1, b).get("status") == "STALE",
                 "旧会话仍能发布新的战斗动作")
         new.confirm(42)
-        require(action(new, 101, 1, b) == hit, "重连未按原号恢复战斗结果")
+        require(action(new, 101, 1, b, original=first) == hit, "重连未按原号恢复战斗结果")
         require(new.move(1, "0").get("status") == "APPLIED", "new binding could not control avatar")
         require(sql("SELECT COUNT(*) FROM admission_seat WHERE state='ACTIVE'") == "2",
                 "reconnect or duplicate request allocated another seat")

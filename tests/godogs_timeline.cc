@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/net/combat_publication.h"
 #include "engine/scene/map_simulation.h"
 #include "engine/script/space_rules.h"
 #include "godogs/vehicle_scene.h"
@@ -55,10 +56,18 @@ struct Frame {
     int m_resource = 0;         // 体力。
     Id m_actionId = 0;          // 动作。
     Id m_inputSeq = 0;          // 移动序号。
+    Id m_lifeId = 0;            // 角色生命代次。
+    bool m_dead = false;        // 该代生命已结束。
+    CombatMotionState m_motionState{};  // 与生命和位置一同发布的活动动作。
+    std::int64_t m_staggerUntilMs = 0;  // 失衡截止的场景逻辑毫秒。
   };
   std::map<Id, Actor> m_actors;  // 当前场景。
   SpatialGrid m_grid{8};         // 位置索引。
   std::vector<wire::CombatEvent> m_events;  // 本人收到的结果。
+  // 仅在多方争用时捕获指定接收者的接触投影，保留原投递次序。
+  std::map<Id, std::vector<wire::CombatEvent>> m_contacts;
+  // 两名观察者各自的完整发布顺序，用于跨语言复现同一批交战。
+  std::map<Id, std::vector<std::shared_ptr<const wire::CombatEvent>>> m_streams;
 
   // 移动和索引一起更新。
   void place(Actor actor) {
@@ -70,9 +79,14 @@ struct Frame {
   std::vector<Id> visibleActors(EntityBinding who) const {
     return *m_grid.nearby(m_actors.at(who.m_entity).m_position, 96, 2 * m_actors.size());
   }
-  void combatEvent(Id target, const wire::CombatEvent& event) {
-    if (event.actor_id() == target || (event.op() < 0 && target == 501))
-      m_events.push_back(event);
+  void combatEvent(Id target, std::shared_ptr<const wire::CombatEvent> event,
+                   std::size_t = 0) {
+    if (event->actor_id() == target || (event->op() < 0 && target == 501))
+      m_events.push_back(*event);
+    if (auto it = m_contacts.find(target); it != m_contacts.end()) {
+      if (event->stage() == 2) it->second.push_back(*event);
+      m_streams[target].push_back(std::move(event));
+    }
   }
 };
 
@@ -90,6 +104,7 @@ struct Match {
   std::shared_ptr<Capture> m_log = std::make_shared<Capture>();
   std::map<Id, int> m_kind;  // 已安装武器。
   Id m_next = 1;             // 请求原号。
+  Id m_revision = 0;         // 本例按推进次数模拟分片的场景发布序号。
 
   Match(const SpatialMap& map, const char* road, SpaceRules& rules)
       : m_scene(101, road, 2, false), m_combat(map, 101), m_rules(rules) {
@@ -99,14 +114,19 @@ struct Match {
   ~Match() { g_combatPort.reset(); }
 
   // 在第 10000 毫秒开始，模拟步边界每 50 毫秒一次。
-  void time(int ms) {
-    m_scene.setSceneTime(TimePoint{} + Milliseconds(10000 + ms), 200 + ms / 50);
+  Milliseconds time(int ms) {
+    const auto elapsed = Milliseconds(10000 + ms);
+    m_scene.setSceneTime(TimePoint{} + elapsed, elapsed / TICK_STEP);
+    return elapsed;
   }
 
   // 只触发本时刻到期阶段。按步恢复不应被步间调用额外触发。
   void advance(int ms, bool movement = false) {
     time(ms);
-    m_scene.advanceCombat(m_frame, m_combat, m_rules, true, movement);
+    m_scene.advanceCombat(m_frame, m_combat, m_rules, true, movement,
+                          {.m_ownerEpoch = 1,
+                           .m_stateVersion = ++m_revision,
+                           .m_logicalMs = 10000 + ms});
     Check(m_scene.nextCombatTime() > TimePoint{} + Milliseconds(10000 + ms),
           "未消除到期事件 " + std::to_string(ms));
   }
@@ -149,10 +169,12 @@ struct Match {
   // 以命令实际到达场景的时间受理，返回生成的原号。
   Id input(int ms, Id id, int op, int expected, int kind = 1, Id parent = 0,
            float direction = 1.f, float side = 0.f) {
-    time(ms);
+    const auto elapsed = time(ms);
     wire::MiningRequest req;
     m_next += 2;
     req.set_request_id(m_next);
+    req.set_command_tick(elapsed / TICK_STEP);
+    req.set_command_ms((elapsed % TICK_STEP).count());
     req.set_intent_seq(m_next);
     req.set_intent_kind(kind);
     req.set_parent_id(parent);
@@ -261,6 +283,14 @@ void Boundaries(const SpatialMap& map, const char* road, SpaceRules& rules) {
     m.advance(std::max(release, 400));
     Check(m.stamina(501) == 70 && m.hp(502) == (release < 2500 ? 62 : 100),
           "蓄势扣体或释放错误");
+    const auto& motion = m.m_frame.m_actors.at(501).m_motionState;
+    if (release < 2500) {
+      Check(!motion.m_charging && motion.m_rootId == first &&
+            motion.m_nextMs == m.event(first, 2).due_ms() &&
+            motion.m_endMs == m.event(first, 2).end_ms(), "延后松手未按实际时点恢复动作");
+    } else {
+      Check(motion == CombatMotionState{}, "蓄势超时取消后仍有旧动作");
+    }
     std::cout << "大剑蓄势松手\t" << release << "\t剩余体力\t" << m.stamina(501)
               << "\t目标剩余\t" << m.hp(502) << '\n';
   }
@@ -285,6 +315,8 @@ void Duel(const SpatialMap& map, const char* road, SpaceRules& rules) {
       Check(m.m_log->m_groups.size() == 1 &&
             m.m_log->m_groups.front().size() == (delay ? 1U : 2U),
             "最后一发死亡与扣弹未共同提交");
+      Check(m.m_frame.m_actors.at(second).m_motionState == CombatMotionState{} &&
+            !m.m_frame.m_actors.at(second).m_actionId, "死亡后仍有旧动作");
       if (delay) Check(m.event(later, 3).source_id() == first, "中断来源错误");
       for (const auto& row : m.m_log->m_groups.front()) {
         const auto facts = YAML::Load(row.m_reply.scene_facts());
@@ -322,6 +354,22 @@ void Duel(const SpatialMap& map, const char* road, SpaceRules& rules) {
           m.event(b, 2).result().damage() == 2 &&
           m.event(b, 2).result().hits(0).theoretical_damage() == 18 &&
           m.m_log->m_groups.at(0).size() == 1, "争一命分配错误");
+    // 第一击分得 18 点时还剩 2 点。该次发布两击均应携带最终的死亡状态。
+    Check(m.event(a, 2).result().hits(0).victim_hp() == 2,
+          "首击分配被批末生命覆盖");
+    for (Id root : {a, b}) {
+      const auto& event = m.event(root, 2);
+      Check(event.publication().revision() == 1 &&
+                event.publication().logical_ms() == 10150 &&
+                event.publication().owner_epoch() == 1 &&
+                event.final_poses_size() == 2,
+            "同刻多击的发布身份或玩家范围错误");
+      const auto& target = event.final_poses(1);
+      Check(target.entity_id() == 503 && target.entity_generation() == 1 &&
+                target.life_id() == 1 && target.dead() && target.hp() == 0 &&
+                target.z() == m.m_frame.m_actors.at(503).m_position.m_z,
+            "同刻多击没有共享受击者批末状态");
+    }
     std::cout << "争一命\t18+2\t一次死亡\n";
   }
 }
@@ -338,7 +386,14 @@ void Moon(const SpatialMap& map, const char* road, SpaceRules& rules) {
     const auto initial = m.event(root, 1);
     Check(initial.next_ms() == 10300 && initial.second_ms() == 10750 &&
           initial.end_ms() == 11150 && m.stamina(502) == 65, "流月起手时序或消耗错误");
+    const auto motion = m.m_frame.m_actors.at(502).m_motionState;
+    Check(motion.m_rootId == initial.root_id() && motion.m_startMs == initial.start_ms() &&
+          motion.m_nextMs == initial.next_ms() && motion.m_secondMs == initial.second_ms() &&
+          motion.m_endMs == initial.end_ms() && motion.m_handKind == 5 &&
+          motion.m_combo == initial.combo() && !motion.m_charging,
+          "流月动作快照与起手不一致");
     m.advance(300);
+    Check(m.m_frame.m_actors.at(502).m_motionState == motion, "流月换段丢失首段时刻");
     Check(m.hp(501) == 87 && m.hp(503) == 87, "流月上挑未同时命中");
     auto actor = m.m_frame.m_actors.at(503);
     actor.m_position.m_x = 32;
@@ -348,6 +403,13 @@ void Moon(const SpatialMap& map, const char* road, SpaceRules& rules) {
     m.advance(600);
     m.advance(750);
     const auto& hit = m.event(root, 2, 2);
+    const auto until = counter ? hit.end_ms() : 0;
+    Check(hit.final_poses_size() && hit.final_poses(0).entity_id() == 502 &&
+              hit.final_poses(0).stagger_until_ms() == until &&
+              m.m_frame.m_actors.at(502).m_staggerUntilMs == until,
+          "反制失衡结束时间与场景不一致");
+    Check(m.m_frame.m_actors.at(502).m_motionState ==
+          (counter ? CombatMotionState{} : motion), "流月被反制后动作未结束或正常收势丢失");
     Check(m.hp(501) == (counter ? 87 : 69) && m.hp(503) == 87 &&
           m.stamina(502) == 65 && hit.due_ms() - hit.start_ms() == 750 &&
           hit.result().request_id() == (root ^ 1) &&
@@ -376,6 +438,7 @@ void HuntTie(const SpatialMap& map, const char* road, SpaceRules& rules,
   m.m_scene.beginRegions(1, 200, TimePoint{} + Milliseconds(10000));
   m.advance(0, true);
   Check(m.m_frame.m_events.size() == 1 && m.m_frame.m_events[0].stage() == 5 &&
+        m.m_frame.m_events[0].publication().logical_ms() == 10000 &&
         m.m_frame.m_events[0].due_ms() == 10880, "精英预警未按 880 毫秒锁定");
   const Id shot = m.input(early ? 760 : 780, 501, 42, 2);
   if (early) {
@@ -421,6 +484,8 @@ void Conflicts(const SpatialMap& map, const char* road, SpaceRules& rules) {
   {
     Match m(map, road, rules);
     m.spawn(501, 0, 100, 74);
+    m.m_frame.m_contacts.try_emplace(501);
+    m.m_frame.m_contacts.try_emplace(502);
     m.input(0, 501, 31, 1, 1, 0, -1);
     for (int i = 0; i < 6; ++i) {
       const float angle = (-50.f + 20.f * i) * yard::DEG;
@@ -436,6 +501,50 @@ void Conflicts(const SpatialMap& map, const char* road, SpaceRules& rules) {
           pressure += hit.pressure();
     Check(pressure == 100 && m.stamina(501) == 0 && m.hp(501) == 27,
           "同刻多次受压重复使用剩余体力");
+    // 501 既在视野内又是受击者，502 出手一次并旁观另外五发。
+    for (const auto& [id, rows] : m.m_frame.m_contacts) {
+      Check(rows.size() == 6, "同刻六发接触漏发或重复投递");
+      if (const auto* folder = std::getenv("GODOGS_PUBLICATION_DIR");
+          folder && *folder) {
+        const auto& events = m.m_frame.m_streams.at(id);
+        wire::ObserverView view;
+        view.set_space_id(101);
+        std::size_t end = 0;
+        for (std::size_t i = 0; i < events.size(); ++i)
+          CopyPublishedEvent(events, 1, i, end, *view.add_combat_events());
+        const auto file = std::filesystem::path(folder) /
+                          (std::to_string(id) + ".publication");
+        std::ofstream output(file, std::ios::binary);
+        Check(view.SerializeToOstream(&output) && output.flush(),
+              "无法导出双方的同刻六发事件");
+      }
+      Id previous = 0;
+      for (const auto& row : rows) {
+        const auto& owner = m.event(row.root_id(), 2);
+        Check(row.commit_seq() > previous &&
+                  row.commit_seq() == owner.commit_seq() &&
+                  row.publication().revision() == owner.publication().revision() &&
+                  row.final_poses_size() == 2 &&
+                  row.final_poses(0).entity_id() == owner.actor_id() &&
+                  row.final_poses(1).entity_id() == 501 &&
+                  row.final_poses(1).hp() == 27 &&
+                  row.result().hits_size() == owner.result().hits_size(),
+              "同刻六发接触投影次序或目标数错误");
+        previous = row.commit_seq();
+        const bool self = id == owner.actor_id();
+        if (!self)
+          Check(!row.binding() && !row.intent_seq() && !row.stamina_before(),
+                "观察者收到了出手者的私有字段");
+        for (int i = 0; i < owner.result().hits_size(); ++i) {
+          const auto& hit = owner.result().hits(i);
+          const auto& seen = row.result().hits(i);
+          const bool entitled = self || hit.victim_id() == id;
+          Check(seen.victim_id() == hit.victim_id() &&
+                    seen.pressure() == (entitled ? hit.pressure() : 0),
+                "同刻六发的目标或防御耗体投影错误");
+        }
+      }
+    }
     std::cout << "同刻六发\t防御耗体 " << pressure << "\t剩余生命 27\n";
   }
   {
@@ -443,9 +552,16 @@ void Conflicts(const SpatialMap& map, const char* road, SpaceRules& rules) {
     m.spawn(501, 4, 100, 72);
     m.spawn(502, 0, 100, 74);
     const Id charge = m.input(0, 501, 41, 2);
+    m.advance(0);
+    Check(m.m_frame.m_actors.at(501).m_motionState.m_charging, "蓄势未显示等待松手");
     m.input(250, 502, 30, 2, 1, 0, -1);
     m.input(300, 501, 41, 1, 2, charge);
+    m.advance(300);
+    Check(!m.m_frame.m_actors.at(501).m_motionState.m_charging, "已登记松手仍显示蓄势");
     m.advance(400);
+    const auto motion = m.m_frame.m_actors.at(501).m_motionState;
+    Check(motion.m_rootId == charge && motion.m_nextMs == m.event(charge, 2).due_ms() &&
+          motion.m_endMs == m.event(charge, 2).end_ms(), "蓄势收势时刻与释放不一致");
     Check(m.hp(501) == 83 && m.hp(502) == 62 &&
           m.event(charge, 2).result().stagger_ms() == 0,
           "蓄势释放和轻击同刻时丢失接触前抗轻击状态");

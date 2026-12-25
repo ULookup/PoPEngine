@@ -2,6 +2,7 @@
 // I/O 线程串行取帧，在写完成后归还预算。
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -50,12 +51,15 @@ class SendQueue {
     std::shared_ptr<WireBytes> m_wire;  // 含长度前缀的完整数据。
     std::size_t m_receipts;  // 连续的内部执行回执数，其余写项为零。
     bool m_notification;  // 只标记公网收件计时，不标记正式执行结果。
+    std::size_t m_extra;  // 同一个写项中仍须计费的额外可靠帧。
     TimePoint m_queued;  // 单调时钟下进入队列的时刻，用于记录拥塞时的等待。
   };
 
   const NetLimits m_limits;  // 每条连接独享的预算。
   std::mutex m_mutex;        // 串行化跨线程入队和 I/O 完成。
+  std::condition_variable m_available;  // 写完成或断开唤醒内部复制线程。
   std::deque<Item> m_items;  // 包括在途写的全部帧。
+  std::size_t m_extra = 0;  // 预拼的可靠帧也使用原条数上限。
   std::size_t m_bytes = 0;   // 所有帧的线上字节数。
   std::size_t m_writing = 0;  // 这次写出的写项数，写完前均计入条数和字节预算。
 

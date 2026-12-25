@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 #include "engine/core/log.h"
+#include "engine/runtime/command_time.h"
 #include "engine/scene/space_management.h"
 
 namespace pop {
@@ -119,7 +121,9 @@ std::size_t Message::bytes() const {
   return base;
 }
 
-Mailbox::Mailbox(Budgets budgets) : m_budgets(budgets) {}
+Mailbox::Mailbox(Budgets budgets)
+    : m_budgets(budgets),
+      m_skills(budget(Lane::Skill).m_entries, budget(Lane::Skill).m_bytes) {}
 
 const QueueBudget& Mailbox::budget(Lane lane) const {
   if (lane == Lane::Skill || lane == Lane::Mining) lane = Lane::Control;
@@ -127,7 +131,8 @@ const QueueBudget& Mailbox::budget(Lane lane) const {
 }
 
 void Mailbox::setInputBindings(Id epoch, TimePoint next_tick,
-                               std::span<const EntityBinding> bindings) {
+                               std::span<const EntityBinding> bindings,
+                               Tick next_input_tick) {
   std::vector<InputReply> stale;
   {
     std::lock_guard lock(m_locks[static_cast<std::size_t>(Lane::Input)]);
@@ -153,15 +158,25 @@ void Mailbox::setInputBindings(Id epoch, TimePoint next_tick,
     m_inputs = std::move(next);
     m_inputEpoch = epoch;
     m_nextInput = next_tick;
+    m_nextInputTick = next_input_tick;
   }
   for (const auto& reply : stale) NotifyInput(reply, InputResult::Stale, 0);
 }
 
-TimePoint Mailbox::inputCutoff(TimePoint received) const {
-  if (received <= m_nextInput) return m_nextInput;
-  const auto elapsed = received - m_nextInput;
+std::size_t Mailbox::skillAllowance(Id epoch, EntityBinding binding) const {
+  std::lock_guard lock(m_locks[static_cast<std::size_t>(Lane::Input)]);
+  const auto it = m_inputs.find(binding.m_entity);
+  if (!epoch || epoch != m_inputEpoch || it == m_inputs.end() ||
+      it->second.m_binding != binding)
+    return 0;
+  return budget(Lane::Skill).m_perSource;
+}
+
+TimePoint Mailbox::inputCutoff(TimePoint target) const {
+  if (target <= m_nextInput) return m_nextInput;
+  const auto elapsed = target - m_nextInput;
   const auto prior = m_nextInput + TICK_STEP * (elapsed / TICK_STEP);
-  return received == prior ? prior : prior + TICK_STEP;
+  return target == prior ? prior : prior + TICK_STEP;
 }
 
 Admission Mailbox::post(Message message, std::optional<TimePoint> at) {
@@ -215,7 +230,8 @@ Admission Mailbox::post(Message message, std::optional<TimePoint> at) {
     return reject(Admission::Invalid);
   }
   if (auto* input = std::get_if<ControlInput>(&message.m_payload)) {
-    if (!input->m_binding.valid() || input->m_seq == 0) {
+    if (!input->m_binding.valid() || input->m_seq == 0 ||
+        input->m_commandMs >= TICK_STEP.count()) {
       return reject(Admission::Invalid);
     }
     if (!m_inputEpoch || input->m_ownerEpoch != m_inputEpoch)
@@ -224,16 +240,32 @@ Admission Mailbox::post(Message message, std::optional<TimePoint> at) {
     if (it == m_inputs.end() || it->second.m_binding != input->m_binding)
       return reject(Admission::Stale);
 
+    // 只匹配收件前后一个移动步内的目标，最早进入首个未读步。
+    // 超出时间窗口或向上取整后已达截止点时按收件时刻安排，不延长有效期。
+    const auto target = CommandTime(now, m_nextInput, m_nextInputTick,
+                                    input->m_commandTick, input->m_commandMs);
+    auto cutoff = inputCutoff(target);
+    if (cutoff >= input->m_validUntil ||
+        cutoff - message.m_created >= budget.m_age)
+      cutoff = inputCutoff(now);
+
+    // 客户端校时和数据报乱序都可能使帧号倒退。在同一绑定的已排队序号
+    // 之间确定本条所属的步，避免较新的方向先执行又被较旧的输入覆盖。
+    auto& pending = it->second;
+    for (const auto& sample : pending.m_items) {
+      const auto seq = std::get<ControlInput>(sample.m_message.m_payload).m_seq;
+      if (input->m_seq == seq) return reject(Admission::Stale);
+      cutoff = input->m_seq > seq ? std::max(cutoff, sample.m_cutoff)
+                                  : std::min(cutoff, sample.m_cutoff);
+    }
+
     // 同步骤中仅相同完整状态可在接收线程直接合并。方向、跳跃或许可
     // 不同时保留各自候选，由分片检查合法性后再决定哪些被替换。
-    auto& pending = it->second;
-    const auto cutoff = inputCutoff(now);
     Message* replace = nullptr;
     for (auto& sample : pending.m_items) {
       if (sample.m_cutoff != cutoff) continue;
       auto& queued = sample.m_message;
       const auto& prev = std::get<ControlInput>(queued.m_payload);
-      if (input->m_seq == prev.m_seq) return reject(Admission::Stale);
       if (input->m_state != prev.m_state) continue;
       if (input->m_seq < prev.m_seq) return reject(Admission::Stale);
       if (input->m_validUntil >= prev.m_validUntil &&
@@ -263,16 +295,81 @@ Admission Mailbox::post(Message message, std::optional<TimePoint> at) {
     return Admission::Merged;
   }
 
-  if (items.size() >= budget.m_entries ||
-      message.bytes() > budget.m_bytes - stats.m_bytes) {
+  if (auto* action = std::get_if<CombatAction>(&message.m_payload)) {
+    const auto target = CommandTime(now, m_nextInput, m_nextInputTick,
+                                    action->m_commandTick, action->m_commandMs);
+    action->m_due = inputCutoff(target);
+    if (action->m_due >= action->m_validUntil ||
+        action->m_due - message.m_created >= budget.m_age)
+      action->m_due = inputCutoff(now);
+    for (auto it = items.rbegin(); it != items.rend(); ++it) {
+      const auto& prior = std::get<CombatAction>(it->m_payload);
+      if (prior.m_binding == action->m_binding) {
+        action->m_due = std::max(action->m_due, prior.m_due);
+        break;
+      }
+    }
+  }
+
+  const auto bytes = message.bytes();
+  SpaceManagement* skill = nullptr;
+  auto position = items.end();
+  if (lane == Lane::Skill) {
+    skill = std::get<std::shared_ptr<SpaceManagement>>(message.m_payload).get();
+    const auto& command = skill->m_command;
+    const auto binding = command.m_members.size() == 1
+                             ? command.m_members.front().m_binding
+                             : EntityBinding{};
+    // 每个场景独占此表。技能锁可短暂查询输入绑定，输入路径不反向取技能锁。
+    std::size_t allowance = 0;
+    skill->m_skillQueued = now;
+    skill->m_skillDue = now;
+    {
+      std::lock_guard input_lock(m_locks[static_cast<std::size_t>(Lane::Input)]);
+      const auto it = m_inputs.find(binding.m_entity);
+      if (command.m_epoch && command.m_epoch == m_inputEpoch &&
+          it != m_inputs.end() && it->second.m_binding == binding) {
+        allowance = budget.m_perSource;
+        skill->m_skillDue = CommandTime(now, m_nextInput, m_nextInputTick,
+                                        command.m_commandTick, command.m_commandMs);
+      }
+    }
+    // 只跨越其他来源的较晚指令。同一角色按可靠流顺序执行，撤回不能超越起手。
+    while (position != items.begin()) {
+      const auto& prior = *std::prev(position);
+      const auto& earlier =
+          *std::get<std::shared_ptr<SpaceManagement>>(prior.m_payload);
+      if (earlier.m_skillDue <= skill->m_skillDue) break;
+      if (prior.m_source == message.m_source) {
+        skill->m_skillDue = earlier.m_skillDue;
+        // 被同源前序钳制后，仍排在已经接收的同刻意图之后。
+        while (position != items.end() &&
+               std::get<std::shared_ptr<SpaceManagement>>(position->m_payload)
+                       ->m_skillDue == skill->m_skillDue)
+          ++position;
+        break;
+      }
+      --position;
+    }
+    skill->m_permit = m_skills.acquire(
+        {0, command.m_epoch, binding.m_entity, binding.m_generation,
+         binding.m_sessionEpoch},
+        allowance, bytes);
+    if (!skill->m_permit) return reject(Admission::Full);
+  } else if (items.size() >= budget.m_entries ||
+             bytes > budget.m_bytes - stats.m_bytes) {
     return reject(Admission::Full);
   }
 
-  // 所有权移交给队列前记下消息大小，供入队后计账。
-  auto bytes = message.bytes();
-  items.push_back(std::move(message));
+  try {
+    items.insert(position, std::move(message));
+  } catch (...) {
+    if (skill) m_skills.release(skill->m_permit);
+    throw;
+  }
   if (lane == Lane::Control && IsBarrier(items.back().m_payload)) ++m_barriers;
   stats.m_bytes += bytes;
+  stats.m_peak = std::max(stats.m_peak, items.size());
   return Admission::Accepted;
 }
 
@@ -281,6 +378,7 @@ void Mailbox::takeInputs(std::vector<Delivery>& deliveries, TimePoint now,
   const auto age = budget(Lane::Input).m_age;
   auto& stats = m_queues[static_cast<std::size_t>(Lane::Input)].m_stats;
   m_nextInput = cutoff + TICK_STEP;
+  if (m_inputEpoch) ++m_nextInputTick;
   for (auto& [id, pending] : m_inputs) {
     if (pending.m_items.empty()) continue;
     const auto first = deliveries.size();
@@ -306,17 +404,10 @@ void Mailbox::takeInputs(std::vector<Delivery>& deliveries, TimePoint now,
   }
 }
 
-std::vector<Delivery> Mailbox::take(Lane lane, TimePoint now,
-                                    TimePoint cutoff) {
-  // 用同一通道下标和同一把锁读取预算、移出消息并更新统计。
-  auto index = static_cast<std::size_t>(lane);
-  std::lock_guard lock(m_locks[index]);
-  auto& [items, stats] = m_queues[index];
-  const auto& budget = this->budget(lane);
+bool Mailbox::available(std::unordered_set<Id>& blocked) const {
   // 只有整场控制、规则切换或交接需要全场等待。单角色的绑定与失联
   // 只约束其本人。来源由 Worker 从已认证命令中提取，不能由客户端指定。
-  std::unordered_set<Id> blocked;
-  if ((lane == Lane::Skill || lane == Lane::Mining) && m_barriers.load()) {
+  if (m_barriers.load()) {
     const auto control = static_cast<std::size_t>(Lane::Control);
     std::lock_guard control_lock(m_locks[control]);
     for (const auto& message : m_queues[control].m_items) {
@@ -330,10 +421,41 @@ std::vector<Delivery> Mailbox::take(Lane lane, TimePoint now,
           std::get<std::shared_ptr<SpaceManagement>>(payload)->m_command;
       if (command.m_action != SpaceAction::CharacterPresence ||
           command.m_members.size() != 1)
-        return {};
+        return false;
       blocked.insert(command.m_members.front().m_binding.m_entity);
     }
   }
+
+  return true;
+}
+
+std::optional<TimePoint> Mailbox::firstSkill(TimePoint now) const {
+  const auto index = static_cast<std::size_t>(Lane::Skill);
+  std::lock_guard lock(m_locks[index]);
+  const auto& items = m_queues[index].m_items;
+  std::unordered_set<Id> blocked;
+  if (items.empty() || !available(blocked)) return {};
+  auto wake = TimePoint::max();
+  for (const auto& item : items) {
+    if (blocked.contains(item.m_source)) continue;
+    const auto& skill = *std::get<std::shared_ptr<SpaceManagement>>(item.m_payload);
+    // 按目标时刻排序后，下一轮才可用的命令可能排在本轮已收到的命令前面。
+    if (skill.m_skillQueued <= now) return std::min(wake, skill.m_skillDue);
+    wake = std::min(wake, skill.m_skillQueued);
+  }
+  if (wake != TimePoint::max()) return wake;
+  return {};
+}
+
+std::vector<Delivery> Mailbox::take(Lane lane, TimePoint now,
+                                    TimePoint cutoff) {
+  const auto index = static_cast<std::size_t>(lane);
+  std::lock_guard lock(m_locks[index]);
+  auto& [items, stats] = m_queues[index];
+  const auto& budget = this->budget(lane);
+  std::unordered_set<Id> blocked;
+  if ((lane == Lane::Skill || lane == Lane::Mining) && !available(blocked))
+    return {};
 
   // consumed 按来源记录本批已取条数，deliveries 持有交给调用者的消息。
   std::unordered_map<Id, std::size_t> consumed;
@@ -341,7 +463,18 @@ std::vector<Delivery> Mailbox::take(Lane lane, TimePoint now,
   for (auto it = items.begin(); it != items.end();) {
     // 刷新请求按原来源配额分批，在下一个安全点继续。技能沿用独立预算。
     if (lane == Lane::Mining && deliveries.size() >= budget.m_perSource) break;
-    if (it->m_created > cutoff || blocked.contains(it->m_source) ||
+    SpaceManagement* skill = nullptr;
+    if (lane == Lane::Skill) {
+      skill = std::get<std::shared_ptr<SpaceManagement>>(it->m_payload).get();
+      if (skill->m_skillDue > cutoff) break;
+      if (skill->m_skillQueued > now) {
+        ++it;
+        continue;
+      }
+    }
+    const auto* action = std::get_if<CombatAction>(&it->m_payload);
+    const auto due = action ? action->m_due : it->m_created;
+    if ((!skill && due > cutoff) || blocked.contains(it->m_source) ||
         consumed[it->m_source] >= budget.m_perSource) {
       ++it;
       continue;
@@ -352,6 +485,7 @@ std::vector<Delivery> Mailbox::take(Lane lane, TimePoint now,
     ++consumed[it->m_source];
     stats.m_expired += expired;
     stats.m_bytes -= it->bytes();
+    if (skill) m_skills.release(skill->m_permit);
     if (lane == Lane::Control && IsBarrier(it->m_payload)) --m_barriers;
     deliveries.push_back({std::move(*it), expired});
     it = items.erase(it);
@@ -418,6 +552,7 @@ std::size_t Mailbox::cancelRemaining() {
       }
       m_inputs.clear();
       m_inputEpoch = 0;
+      m_nextInputTick = 0;
     }
     for (auto& item : items) {
       if (item.m_inputReply) {
@@ -428,6 +563,8 @@ std::size_t Mailbox::cancelRemaining() {
       }
       if (auto* admin =
               std::get_if<std::shared_ptr<SpaceManagement>>(&item.m_payload)) {
+        if (index == static_cast<std::size_t>(Lane::Skill))
+          m_skills.release((*admin)->m_permit);
         commands.push_back(std::move(*admin));
       }
       if (auto* bind = std::get_if<BindEntity>(&item.m_payload)) {

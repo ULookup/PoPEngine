@@ -14,6 +14,7 @@
 
 #include "engine/runtime/mailbox.h"
 #include "engine/scene/observer_view.h"
+#include "engine/scene/scene_trace.h"
 #include "engine/scene/space_command.h"
 #include "engine/scene/space_simulation.h"
 #include "engine/spatial/spatial_map.h"
@@ -26,6 +27,7 @@ class SpaceChannel {
   // 绑定 Space 的配置，并按 budgets 创建其专属邮箱。
   SpaceChannel(SpaceConfig config, Budgets budgets);
 
+  CombatFeedLimits m_delivery;  // 由 Worker 启动时配置，运行中只读。
   const SpaceConfig m_config;  // 固定的 Space 身份及其所属分片。
   Mailbox m_mailbox;           // 该 Space 的生产者与消费者交换消息的队列。
 
@@ -38,6 +40,12 @@ class SpaceChannel {
   // 返回可接收游戏消息的承载代次，只读或冻结时为零。
   Id ownerEpoch() const;
 
+  // 在同一发布点复核观察查询的承载代次与会话绑定。
+  bool matchesObserver(Id epoch, EntityBinding binding) const;
+
+  // 核对场景承载代次及发布帧内的实体、会话代次。
+  CombatSource combatSource(Id epoch, EntityBinding binding) const;
+
   std::shared_ptr<SceneEconomy> m_economy;  // 显式配置的非阻塞持久事务邮箱。
 
   // 从同一发布点读取观察者可见实体，读者在快照锁外计算可见集合。
@@ -48,14 +56,17 @@ class SpaceChannel {
  private:
   friend class SceneShard;
 
-  // 由所属 Scene 分片在提交点替换已发布快照。
-  void publish(const Snapshot& snapshot, Id active_epoch,
+  // 仅场景写入线程调用。确定本次事件和可见帧共同使用的发布标识。
+  PublicationStamp nextPublication(Id active_epoch, TimePoint logical) const;
+
+  // 由所属 Scene 分片在提交点同时替换已发布快照和标识。
+  void publish(const Snapshot& snapshot, PublicationStamp publication,
                std::shared_ptr<const ObservationFrame> frame);
 
   mutable std::mutex m_mutex;  // 保护快照的复制与替换。
   std::shared_ptr<const ObservationFrame>
       m_frame;                 // 与统计同时发布的空间索引。
-  Id m_ownerEpoch = 0;         // 与这份统计同时发布的活动承载代次。
+  PublicationStamp m_publication;  // 与当前快照、读帧同一次提交。
   Snapshot m_snapshot;         // 供其他线程读取的最近一次已提交状态。
 };
 
@@ -127,6 +138,7 @@ class SceneShard {
     std::vector<std::pair<BindEntity*, RequestStatus>>
         m_bindReplies;    // 待发布点复核的绑定，指向上方控制消息。
     TickInputs m_inputs;  // 已采样动作及尚未通知的回执。
+    std::optional<SceneTrace> m_trace{};  // 区域等待期间保留同一固定步的阶段。
   };
 
   // 分片独占的一场模拟，场内实体共享时钟，各自拥有输入和任务状态。
@@ -153,8 +165,9 @@ class SceneShard {
   };
 
   // 统一在同一毫秒处理已接纳意图和自动到期的动作，再发布完整结果。
-  void resolveCombat(Space& space, TimePoint instant,
-                     std::vector<Delivery>& skills, bool movement);
+  PublicationStamp resolveCombat(Space& space, TimePoint instant,
+                                 std::vector<Delivery>& skills, bool movement,
+                                 SceneTrace* trace);
 
   // 只在本步首次进入时安装绑定和采样，必要时提交区域移动。
   void beginStep(Space& space, TimePoint now);
@@ -163,10 +176,12 @@ class SceneShard {
   bool step(Space& space, TimePoint now);
 
   // 全部计算完成后发布一次统计和观察帧，再通知本步回执。
-  void publishStep(Space& space, PendingStep& current);
+  void publishStep(Space& space, PendingStep& current,
+                   PublicationStamp publication);
 
   // 在前一步结果提交窗口关闭后处理本地控制动作，异常只拒绝该请求。
-  void manage(Space& space, SpaceManagement& request, TimePoint now);
+  void manage(Space& space, SpaceManagement& request, TimePoint now,
+              TimePoint logical);
 
   // 依据地图归属代次安装成员。已安装该交接时保留后续战斗状态。
   void installMember(Space& space, const AvatarMember& member);
@@ -199,6 +214,9 @@ class SceneShard {
   // 推进一场的实体状态，只派发场景模块在本步实际请求的任务。
   void advanceEntities(Space& space, TimePoint now);
 
+  // 单生产者计时缓冲区，仅在演练启用时分配并启动写线程。
+  class PhaseWriter;
+  std::unique_ptr<PhaseWriter> m_phases;  // 分片线程独占生产端。
   Dispatch m_dispatch;                // 分片向计算队列投递工作的回调。
   std::map<SpaceId, Space> m_spaces;  // 按 Space 标识组织的本分片权威状态。
   std::optional<SpaceId> m_transferFirst;  // 因目标场挂起而需优先重试的源场。

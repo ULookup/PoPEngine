@@ -55,6 +55,9 @@ struct SendOptions {
   std::optional<Id> m_key;       // 可替换状态的键，其他帧不使用。
   bool m_realtime = false;       // 需要及时送达的现场反馈。
   bool m_received = false;       // 只在有发送余量时提交的网关收件通知。
+  std::size_t m_streamFrames = 0;  // 预拼可靠帧数，逐帧计费，零为普通信封。
+  TimePoint m_waitUntil{};       // 仅内部复制线程可等到原查询的截止点。
+  bool m_rejectFull = false;     // 内部推送可原序重发，拥塞时保留共享连接。
   bool m_workerReceipt = false;  // 仅 Worker 回网关的可靠执行回执允许相邻拼帧。
   WireBytes m_retired;           // 可靠快照被替换后仍须回送的原号通知。
 };

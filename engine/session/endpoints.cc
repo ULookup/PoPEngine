@@ -606,7 +606,8 @@ struct RealtimeCall {
   wire::SessionResult m_reply;              // 已清除内部信息的结果。
   grpc::ServerAsyncResponseWriter<wire::SessionResult> m_stream{&m_context};
   std::atomic_uint m_pending{1};  // 最终业务结果和可能提前发送的初始元数据。
-  std::atomic_size_t* m_active = nullptr;  // 继续计费直到最终发送完成。
+  std::atomic_size_t* m_active = nullptr;  // 快照或原单查询，计至发送完成。
+  std::shared_ptr<SkillSchedule::Lease> m_skill;  // 与技能调度任务共同持有。
 
   // 只在监听服务的轮询线程完成最后一个网络事件时释放。
   ~RealtimeCall() {
@@ -758,6 +759,7 @@ class PlayerService final
     const bool query = intent.op() == 11;
     const bool skill = IsSkillOp(intent.op());
     const auto expected = skill ? pop::Presence::Skill : pop::Presence::Mining;
+    const auto received = Clock::now();
     const auto now = std::chrono::system_clock::now();
     const auto deadline = std::min(ctx->deadline(), now + RPC_TIMEOUT);
     if (!m_skills || deadline <= now || !call->has_mining() ||
@@ -766,28 +768,42 @@ class PlayerService final
         !entry.account() || !entry.space() || !entry.character() ||
         !entry.request() || entry.request() != intent.request_id() ||
         intent.ByteSizeLong() > 176 || intent.amounts_size() > 4 ||
+        ((skill || intent.op() == 12) &&
+         (!intent.command_tick() || intent.command_ms() >= TICK_STEP.count())) ||
         route.instance() != m_instance || !route.epoch() ||
         route.entity() != entry.character() || !route.session_epoch() ||
         !route.generation()) {
       rpc->finish(grpc::Status::CANCELLED);
       return;
     }
-    // 分别限制现场、快照和查单在途数。查历史原单前从技能预算移交给查单预算。
-    auto* active = view ? &m_activeViews
-                        : query ? &m_activeQueries : &m_activeSkills;
-    if (active->fetch_add(1) >= m_limit) {
-      --*active;
-      if (skill) {
-        rpc->m_reply = RejectSkill(*call, "worker.inflight",
-                                    "战斗请求数已达上限，本次未送入场景。");
-        rpc->finish(grpc::Status::OK);
-      } else {
+    // 观察和查单继续独立限流。技能和作业取消共用有序通道。
+    if (view || query) {
+      auto* active = view ? &m_activeViews : &m_activeQueries;
+      if (active->fetch_add(1) >= m_limit) {
+        --*active;
         rpc->finish({grpc::StatusCode::RESOURCE_EXHAUSTED, "busy"});
+        return;
       }
-      return;
+      rpc->m_active = active;
+    } else {
+      // 只按已安装的控制绑定增加额度。失效绑定仍需场景按原规则裁定。
+      const auto allowance = m_worker.skillAllowance(
+          entry.space(), route.epoch(), ReadRoute(route).m_binding);
+      rpc->m_skill = m_skills->reserve(*call, allowance);
+      if (!rpc->m_skill) {
+        if (skill) {
+          rpc->m_reply = RejectSkill(
+              *call, "worker.inflight",
+              "角色保留和共享的在途条数或字节额度不足，本次未送入场景。");
+          rpc->finish(grpc::Status::OK);
+        } else {
+          rpc->finish({grpc::StatusCode::RESOURCE_EXHAUSTED, "busy"});
+        }
+        return;
+      }
     }
-    rpc->m_active = active;
-    const auto until = Clock::now() + (deadline - now);
+    // 绑定校验、配额分配和入队消耗原 RPC 的等待时间。
+    const auto until = received + (deadline - now);
     auto replied = std::make_shared<std::atomic_bool>(false);
     auto done = [rpc, replied](wire::SessionResult result) {
       if (replied->exchange(true)) return;
@@ -822,13 +838,14 @@ class PlayerService final
           --m_activeQueries;
           return false;
         }
-        --*rpc->m_active;
+        // 先取得查单名额，再交还网络侧技能引用。调度器持有到本次回投完成。
         rpc->m_active = &m_activeQueries;
+        rpc->m_skill.reset();
         return true;
       };
-      if (!m_skills->submit({*call, until, done, queued, decided}))
+      if (!m_skills->submit({*call, until, done, queued, decided, rpc->m_skill}))
         done(RejectSkill(*call, "worker.schedule",
-                         "战斗调度队列没有可用位置，本次未送入场景。"));
+                         "战斗调度器已停止接收请求，本次未送入场景。"));
     }
   }
 
@@ -1206,7 +1223,9 @@ class PlayerService final
          .m_operation = intent.SerializeAsString(),
          .m_presence = pop::Presence::Skill,
          .m_members = {{.m_binding = ReadRoute(route).m_binding}},
-         .m_account = entry.account()},
+         .m_account = entry.account(),
+         .m_commandTick = intent.command_tick(),
+         .m_commandMs = intent.command_ms()},
         std::move(done));
   }
 
@@ -1398,8 +1417,7 @@ class PlayerService final
   std::string m_instance;  // 本进程独立启动身份，用于角色写入隔离。
   bool m_assetsEnabled;    // 本 Player 是否显式装配资产后台。
   const bool m_mining;     // 仅 Godogs 入口装配实时调度。
-  const std::size_t m_limit;  // 单通道在途调用上限。
-  std::atomic_size_t m_activeSkills{};  // 现场技能和撤销，不包含历史查询。
+  const std::size_t m_limit;  // 快照、查单各自的在途调用上限。
   std::atomic_size_t m_activeViews{};   // 含等待初始库存的观察。
   std::atomic_size_t m_activeQueries{};  // 原单查询独立在途预算。
   std::mutex m_refreshMutex;  // 仅在启动和完成背景刷新时短暂使用。

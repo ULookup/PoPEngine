@@ -232,6 +232,9 @@ class GameWorker::Runtime {
     std::vector<SpaceChannel*> channels;
     for (const auto& space : config.m_spaces) {
       auto channel = std::make_unique<SpaceChannel>(space, config.m_budgets);
+      const auto& limits = config.m_network.m_limits;
+      channel->m_delivery = {limits.m_queueEntries, limits.m_queueBytes,
+                             limits.m_timeout};
       if (space.m_scene && space.m_scene->m_economyEnabled) {
         if (!economy || !(channel->m_economy = economy(space.m_id)))
           throw std::invalid_argument("economy-enabled map requires a world store");
@@ -344,10 +347,32 @@ class GameWorker::Runtime {
     return epoch ? it->second->routedSnapshot(epoch) : it->second->snapshot();
   }
 
+  // 仅已安装的角色可取得专用名额，路由变化后由场景再次校验。
+  std::size_t skillAllowance(SpaceId id, Id epoch, EntityBinding binding) const {
+    auto it = m_channels.find(id);
+    return it == m_channels.end()
+               ? 0
+               : it->second->m_mailbox.skillAllowance(epoch, binding);
+  }
+
   // 读取与最近发布状态一致的路由资格。
   Id ownerEpoch(SpaceId space_id) const {
     auto it = m_channels.find(space_id);
     return it == m_channels.end() ? 0 : it->second->ownerEpoch();
+  }
+
+  // 采样期间可能发生冻结或换绑，最终投递前只复核身份。
+  // 只读查找场景发布的绑定通道，未知场景没有交付资格。
+  CombatSource combatSource(SpaceId space_id, Id epoch,
+                            EntityBinding binding) const {
+    const auto it = m_channels.find(space_id);
+    if (it == m_channels.end()) return {};
+    return it->second->combatSource(epoch, binding);
+  }
+
+  bool matchesObserver(SpaceId space_id, Id epoch, EntityBinding binding) const {
+    const auto it = m_channels.find(space_id);
+    return it != m_channels.end() && it->second->matchesObserver(epoch, binding);
   }
 
   // 从不可变的路由表找到观察者所在场的已发布索引。
@@ -466,6 +491,16 @@ std::optional<Snapshot> GameWorker::snapshot(SpaceId space_id, Id epoch) const {
   return m_runtime->snapshot(space_id, epoch);
 }
 
+CombatSource GameWorker::combatSource(SpaceId space_id, Id epoch,
+                                      EntityBinding binding) const {
+  return m_runtime->combatSource(space_id, epoch, binding);
+}
+
+bool GameWorker::matchesObserver(SpaceId space_id, Id epoch,
+                                 EntityBinding binding) const {
+  return m_runtime->matchesObserver(space_id, epoch, binding);
+}
+
 std::optional<ObserverView> GameWorker::observe(SpaceId space_id,
                                                 EntityBinding binding,
                                                 Id epoch, std::size_t max_entities) const {
@@ -502,6 +537,11 @@ void PrepareCommand(SpaceManagement& request, SpaceCommand command) {
   request.m_command = std::move(command);
 }
 }  // namespace
+
+std::size_t GameWorker::skillAllowance(SpaceId space_id, Id epoch,
+                                       EntityBinding binding) const {
+  return m_runtime->skillAllowance(space_id, epoch, binding);
+}
 
 Admission GameWorker::postSkill(
     SpaceId space_id, SpaceCommand command,

@@ -11,9 +11,17 @@
     bool m_lethal = false;   // 每次生命只有一个击杀贡献。
   };
 
-  // 只修改施法者的临时副本。几何和遮挡通过后再分配共享防御资源。
-  std::vector<ContactChange> contacts(const auto& frame, Id id, Job& job,
-                                       const wire::MiningRequest& req, CombatSpace& combat) {
+  // 等待几何结果的动作只记批内下标。追加下一招引发扩容时下标仍有效。
+  struct PendingContact {
+    std::size_t m_strike;  // 在本毫秒裁定列表中的位置，早于受理顺序排序。
+    int m_damage;          // 本段技能按蓄势和武器分支调整后的伤害。
+    int m_pressure;        // 防守前的体力需求。
+  };
+
+  // 只修改施法者的临时副本。冻结每招的形状和所有目标，不移交角色写权。
+  std::optional<PendingContact> prepareContacts(
+      const auto& frame, Id id, Job& job, const wire::MiningRequest& req,
+      const CombatSpace& combat, ContactBatch& checks, std::size_t index) {
     const auto& actors = frame.m_actors;
     const auto& actor = actors.at(id);
     const auto origin = actor.m_position;
@@ -92,7 +100,9 @@
       extent = .5f * std::hypot(span, drift) + move.m_halfWidth;
     }
     const auto& cast = c.m_skill.current();
-    std::vector<ContactTarget> targets;
+    checks.begin({origin, center, start, v.dir_x(), v.dir_z(), move.m_range,
+                  move.m_halfArc * yard::DEG, v.aim_pitch() * yard::DEG,
+                  span, drift, move.m_halfWidth, slam, ranged});
     for (Id other : combat.contactCandidates(cast, center, extent)) {
       if (other == id || seat(other) || !m_jobs.contains(other)) continue;
       const auto& target = actors.at(other);
@@ -102,26 +112,17 @@
           m_escort.allied(id, other))
         continue;
       const bool crouch = target.m_foot.m_flags & 4;
-      targets.push_back({other, their.m_view.life_id(), target.m_position,
-                         .36f, crouch ? 1.22f : 1.80f, crouch ? .78f : 1.04f, false});
+      checks.add({other, their.m_view.life_id(), target.m_position, .36f,
+                  crouch ? 1.22f : 1.80f, crouch ? .78f : 1.04f, false});
     }
     for (const auto& [other, at] : m_hunt.targets()) {
       if (at.m_z <= CITY) continue;
       const bool elite = m_hunt.kind(other) >= 3;
       const float height = elite ? 1.75f : 1.10f;
-      targets.push_back({other, m_hunt.life(other), at, elite ? .71f : .49f,
-                         height, .63f * height, true});
+      checks.add({other, m_hunt.life(other), at, elite ? .71f : .49f, height,
+                  .63f * height, true});
     }
-    const ContactVolume volume{origin, center, start, v.dir_x(), v.dir_z(),
-        move.m_range, move.m_halfArc * yard::DEG, v.aim_pitch() * yard::DEG,
-        span, drift, move.m_halfWidth, slam, ranged};
-    std::vector<ContactChange> changes;
-    for (const auto& result : combat.resolveContacts(volume, targets)) {
-      if (!clearsScene(start, result.m_end)) continue;
-      const auto& hit = result.m_target;
-      changes.push_back({hit, move.m_damage, move.m_pressure});
-    }
-    return changes;
+    return PendingContact{index, move.m_damage, move.m_pressure};
   }
 
   // 预警时锁定本次落点、生命和顺序。用于命中的目标在到点时才选择。
@@ -249,6 +250,26 @@
   // 临时副本承接蓄势松手方向、射击偏差和跟步状态，不复制其他角色或场景。
   void collectPlayers(const auto& frame, CombatSpace& combat,
                       std::vector<Strike>& batch) {
+    ContactBatch checks;
+    std::vector<PendingContact> pending;
+    // 暂存和计算都限于本次调用。分片等待查询结束，期间道路和车辆不变。
+    const auto resolve = [&] {
+      if (pending.empty()) return;
+      combat.resolveContacts(m_sceneTick, checks, [this](Position a, Position b) {
+        return clearsScene(a, b);
+      });
+      for (std::size_t i = 0; i < pending.size(); ++i) {
+        const auto& move = pending[i];
+        auto& strike = batch[move.m_strike];
+        const auto hits = checks.hits(i);
+        strike.m_hits.reserve(hits.size());
+        for (const auto& hit : hits)
+          strike.m_hits.push_back({hit.m_target, move.m_damage, move.m_pressure});
+        buildContactEvent(strike, m_jobs.at(strike.m_id));
+      }
+      checks.clear();
+      pending.clear();
+    };
     for (auto& [id, job] : m_jobs) {
       const auto& c = job.m_combat;
       if (!contactDue(job) || !frame.m_actors.contains(id)) continue;
@@ -278,6 +299,7 @@
       candidate.m_view = job.m_view;
       candidate.m_combat = c;
       candidate.m_nextStrike = job.m_nextStrike;
+      std::optional<PendingContact> query;
       if (StrikeMove(op)) {
         auto aim = strike.m_req;
         if (op == 42 && job.m_release.request_id()) {
@@ -285,22 +307,35 @@
           aim.set_hit_y(job.m_release.hit_y());
           aim.set_aim_pitch(job.m_release.aim_pitch());
         }
-        strike.m_hits = contacts(frame, id, candidate, aim, combat);
+        query = prepareContacts(frame, id, candidate, aim, combat, checks,
+                                batch.size() - 1);
       }
       strike.m_pose = std::move(candidate.m_view);
       strike.m_motion = std::move(candidate.m_combat);
       strike.m_recovery = candidate.m_nextStrike;
-      strike.m_event = playerEvent(job, strike.m_req, 2, {});
-      strike.m_event.set_dir_x(strike.m_pose.dir_x());
-      strike.m_event.set_dir_z(strike.m_pose.dir_z());
-      strike.m_event.set_end_ms(SceneMillis(strike.m_recovery));
-      strike.m_event.set_stamina_before(static_cast<int>(c.m_attributes.m_stamina));
-      if (Held(job)) {
-        strike.m_event.set_related_input(job.m_release.movement_seq());
-        strike.m_event.set_intent_seq(job.m_release.intent_seq());
+      if (query) {
+        pending.push_back(*query);
+        if (checks.full()) resolve();
       } else {
-        strike.m_event.set_due_ms(SceneMillis(c.m_skill.due()));
+        buildContactEvent(strike, job);
       }
+    }
+    resolve();
+  }
+
+  // 完成本段几何计算后取实际时刻。事件仍在统一分防、扣血后才发布。
+  void buildContactEvent(Strike& strike, const Job& job) const {
+    const auto& c = job.m_combat;
+    strike.m_event = playerEvent(job, strike.m_req, 2, {});
+    strike.m_event.set_dir_x(strike.m_pose.dir_x());
+    strike.m_event.set_dir_z(strike.m_pose.dir_z());
+    strike.m_event.set_end_ms(SceneMillis(strike.m_recovery));
+    strike.m_event.set_stamina_before(static_cast<int>(c.m_attributes.m_stamina));
+    if (Held(job)) {
+      strike.m_event.set_related_input(job.m_release.movement_seq());
+      strike.m_event.set_intent_seq(job.m_release.intent_seq());
+    } else {
+      strike.m_event.set_due_ms(SceneMillis(c.m_skill.due()));
     }
   }
 
@@ -435,6 +470,7 @@
     v = strike.m_pose;
     c = strike.m_motion;
     job.m_nextStrike = strike.m_recovery;
+    if (Held(job)) job.m_firstDue = m_sceneTime;
     if (op == 42) --c.m_loaded;
     if (op == 30 || op == 40) {
       c.m_previousKind = v.hand_kind();

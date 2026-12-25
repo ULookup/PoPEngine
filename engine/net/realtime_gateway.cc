@@ -39,11 +39,11 @@ struct PublicConnection {
   std::shared_ptr<ObserverReplication> m_fixtureObserver;  // 回环复制水位。
 };
 
-// 客户端只可提交递增序号与有界完整状态，QUIC 连续输入使用数据报。
-bool ValidInput(Id sequence, const std::string& state,
-                std::optional<QuicChannel> channel) {
-  return channel != QuicChannel::Stream && sequence && !state.empty() &&
-         state.size() <= MAX_CONTROL_BYTES;
+// 正式和隔离输入均携带场景步号、步内毫秒与完整状态。目标时刻由场景限制。
+bool ValidInput(const auto& input, std::optional<QuicChannel> channel) {
+  return channel != QuicChannel::Stream && input.input_seq() &&
+         input.command_tick() && input.command_ms() < TICK_STEP.count() &&
+         !input.state().empty() && input.state().size() <= MAX_CONTROL_BYTES;
 }
 
 // 网关持有适配器，逆序析构使公网回调退出后才停止会话与 Worker 通道。
@@ -99,7 +99,8 @@ class RealtimeGateway final : public NetworkListener {
     if (frame.message_type() == wire::PLAYER_ACTION) {
       wire::PlayerAction action;
       if (!action.ParseFromString(frame.payload()) || !frame.receipt_id() ||
-          !ValidAction(action) ||
+          !ValidAction(action) || !action.command_tick() ||
+          action.command_ms() >= TICK_STEP.count() ||
           channel == QuicChannel::Datagram || !avatar || revoked ||
           !avatar->m_observer->controlReady()) {
         ReplyToAction(reply, 0, action.request_id(), 0, 0,
@@ -120,16 +121,17 @@ class RealtimeGateway final : public NetworkListener {
     if (frame.message_type() == wire::PLAYER_INPUT) {
       wire::PlayerInput input;
       if (!input.ParseFromString(frame.payload()) || !frame.receipt_id() ||
-          !ValidInput(input.input_seq(), input.state(), channel) || !avatar ||
-          revoked || !avatar->m_observer->controlReady()) {
+          !ValidInput(input, channel) || !avatar || revoked ||
+          !avatar->m_observer->controlReady()) {
         ReplyToInput(reply, 0, input.input_seq(), 0, 0,
                      revoked ? wire::STALE : wire::REJECTED);
         return;
       }
       NotifyReceived(reply, frame);
-      avatar->m_link->input(avatar->m_route, input.input_seq(),
-                            std::move(*input.mutable_state()), expires,
-                            BoundReply(peer, avatar, std::move(reply), true));
+      avatar->m_link->input(
+          avatar->m_route, input.input_seq(), std::move(*input.mutable_state()),
+          input.command_tick(), input.command_ms(), expires,
+          BoundReply(peer, avatar, std::move(reply), true));
       return;
     }
     wire::ReplicaPoll poll;
@@ -198,13 +200,13 @@ class RealtimeGateway final : public NetworkListener {
     wire::SampleInput sample;
     if (!sample.ParseFromString(frame.payload()) ||
         !authorized(sample.fixture_token()) ||
-        !ValidInput(sample.input_seq(), sample.state(), channel)) {
+        !ValidInput(sample, channel)) {
       ReplyToInput(reply, 0, sample.input_seq(), 0, 0, wire::REJECTED);
       return;
     }
     m_fixtureLink->input(*m_fixture, sample.input_seq(),
-                         std::move(*sample.mutable_state()), expires,
-                         std::move(reply));
+                         std::move(*sample.mutable_state()), sample.command_tick(),
+                         sample.command_ms(), expires, std::move(reply));
   }
 
   // 认证命令只走可靠通道；输入和采样共享同一物理连接已安装的可信身份。

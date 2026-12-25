@@ -21,6 +21,7 @@ namespace {
 struct Packet {
   std::optional<Id> m_key;  // 位姿替换键，独立收件通知和可靠回执均不使用。
   WireBytes m_bytes;        // 自有的线格式字节，可靠帧包含长度前缀。
+  std::size_t m_extra = 0;  // 拼入同一缓冲的额外可靠帧数。
   QUIC_BUFFER m_buffer{};   // 数据报借用上述字节，直到发送回调才释放。
 };
 
@@ -30,6 +31,7 @@ struct SendLane {
   // MsQuic 借用描述符和节点内的帧，二者均保持到这次 SEND_COMPLETE。
   static constexpr std::size_t MAX_BATCH_FRAMES = 16;
   std::array<QUIC_BUFFER, MAX_BATCH_FRAMES> m_buffers{};
+  std::size_t m_extra = 0;  // 预拼帧仍按原数量占用连接预算。
   std::uint32_t m_inFlightFrames = 0;  // 唯一在途请求占用的连续队首节点数。
 };
 
@@ -291,6 +293,8 @@ class Peer : public std::enable_shared_from_this<Peer> {
     const bool datagram = key.has_value() || options.m_received;
     std::lock_guard lock(m_mutex);
     const bool chat = chat_generation != 0;
+    const auto extra = options.m_streamFrames ? options.m_streamFrames - 1 : 0;
+    if (options.m_streamFrames && (chat || datagram)) return SendStatus::TooLarge;
     if (!m_connection || !m_stream ||
         (chat && (!m_chatStream || m_chatClosing ||
                   chat_generation != m_chatGeneration)) ||
@@ -310,7 +314,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
         bytes.size() > (datagram ? m_maxDatagram : MAX_REALTIME_FRAME_BYTES)) {
       if (chat) {
         closeChat();
-      } else if (!datagram) {
+      } else if (!datagram && !options.m_rejectFull) {
         abortConnection();
       }
       return SendStatus::TooLarge;
@@ -326,7 +330,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
     }
     WireBytes retired;
     if (refresh) retired = EncodeStreamFrame(options.m_retired);
-    auto size = bytes.size() + (datagram ? 0 : STREAM_PREFIX_BYTES) +
+    auto size = bytes.size() + (datagram || options.m_streamFrames ? 0 : STREAM_PREFIX_BYTES) +
                 retired.size();
     auto& lane = chat ? m_chatReplies : m_replies;
     auto& queue = datagram ? m_states : lane.m_queue;
@@ -343,14 +347,15 @@ class Peer : public std::enable_shared_from_this<Peer> {
     const auto full = [&] {
       const auto entries = chat ? m_chatReplies.m_queue.size()
                                 : m_states.size() + m_inFlight.size() +
-                                      m_replies.m_queue.size();
-      return (!merge && entries >= m_limits.m_queueEntries) ||
+                                      m_replies.m_queue.size() + m_replies.m_extra;
+      return (!merge && entries + extra >= m_limits.m_queueEntries) ||
              size > m_limits.m_queueBytes - (charged - released);
     };
     // 可替换状态给现场反馈预留八分之一预算。可靠刷新即使超出
     // 普通状态额度，也尝试按原位置投递短通知，避免客户端空等。
     const auto entries =
-        m_states.size() + m_inFlight.size() + m_replies.m_queue.size();
+        m_states.size() + m_inFlight.size() + m_replies.m_queue.size() +
+        m_replies.m_extra;
     const auto spare_bytes = m_limits.m_queueBytes / 8;
     const auto spare_entries = m_limits.m_queueEntries / 8;
     const bool reserved =
@@ -362,6 +367,13 @@ class Peer : public std::enable_shared_from_this<Peer> {
     }
     const bool compact = refresh && reserved;
     if (compact) size = retired.size();
+    // 可以按序续传的事件保留原八分之一回执额度，避免失败的整批尝试
+    // 清掉待发移动。空队列允许一个能单独放下的大事件取得进展。
+    if (options.m_rejectFull &&
+        (full() || ((entries || extra) &&
+                    (entries + extra >= m_limits.m_queueEntries - spare_entries ||
+                     size + spare_bytes > m_limits.m_queueBytes - charged))))
+      return SendStatus::Full;
     // 可靠回执必要时回收尚未提交的普通增量，不能回收借出的缓冲区。
     while (!chat && !datagram && !m_states.empty() && full()) {
       m_bytes -= m_states.back().m_bytes.size();
@@ -370,14 +382,14 @@ class Peer : public std::enable_shared_from_this<Peer> {
     if (full()) {
       if (chat) {
         closeChat();
-      } else if (!datagram) {
+      } else if (!datagram && !options.m_rejectFull) {
         abortConnection();
       }
       return SendStatus::Full;
     }
 
     WireBytes packet = compact    ? std::move(retired)
-                       : datagram ? bytes
+                       : (datagram || options.m_streamFrames) ? bytes
                                   : EncodeStreamFrame(bytes);
     if (merge) {
       pending->m_bytes = std::move(packet);
@@ -387,7 +399,8 @@ class Peer : public std::enable_shared_from_this<Peer> {
                                 [](const Packet& p) { return p.m_key.has_value(); });
         pending = queue.insert(pos, Packet{key, std::move(packet), {}});
       } else {
-        queue.push_back({key, std::move(packet), {}});
+        queue.push_back({key, std::move(packet), extra});
+        lane.m_extra += extra;
       }
       if (refresh && !compact) {
         m_refresh = &queue.back();
@@ -490,6 +503,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
     auto& charged = &lane == &m_chatReplies ? m_chatBytes : m_bytes;
     while (lane.m_inFlightFrames) {
       charged -= lane.m_queue.front().m_bytes.size();
+      lane.m_extra -= lane.m_queue.front().m_extra;
       lane.m_queue.pop_front();
       --lane.m_inFlightFrames;
     }

@@ -6,6 +6,7 @@
 #include <memory>
 #include <utility>
 
+#include "engine/runtime/skill_budget.h"
 #include "engine/scene/space_command.h"
 #include "space_checkpoint.pb.h"
 
@@ -21,9 +22,13 @@ struct SpaceManagement {
   std::promise<SpaceCommandResult> m_reply;  // 控制调用等待此结果。
   // 已受理技能将处理权交回调度器，不占用控制调用线程。
   std::function<void(SpaceCommandResult)> m_skill;
+  TimePoint m_skillQueued{};       // 技能在所属场景邮箱内取得顺序的时刻。
+  TimePoint m_skillDue{};          // 按本场时钟与同角色前序命令约束的执行时刻。
+  SkillBudget::Permit m_permit{};  // 由邮箱在取出或取消时归还。
 
   // 在正常处理、过期和取消三者中由唯一的消息所有者完成。
   void complete(SpaceCommandResult result) {
+    result.m_skillQueued = m_skillQueued;
     if (!m_skill) {
       m_reply.set_value(std::move(result));
       return;

@@ -80,7 +80,8 @@ class SpaceSimulation {
   virtual void setSceneTime(TimePoint, Tick) {}
 
   // 同刻位置和意图均已就绪。仅移动步允许执行按步恢复及持续消耗。
-  virtual void advanceCombat(TimePoint, Tick, bool) {}
+  // 发布标识由分片预先确定，历史和首发投影共同保留原值。
+  virtual void advanceCombat(TimePoint, Tick, bool, PublicationStamp) {}
 
   // 已冻结位置时一起保存必要的游戏状态，整车成员交接与正常离场共用。
   virtual std::string offlineState(Id) const { return {}; }

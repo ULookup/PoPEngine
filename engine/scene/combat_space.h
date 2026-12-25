@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -131,11 +132,39 @@ struct ContactTarget {
   bool m_external;            // 目标由场景的遭遇模块维护。
 };
 
-// 精筛结果交还 Scene 处理自定义遮挡与反制，工作线程不改动角色。
+// 一对动作和目标占用独立的计算槽。场景只取得通过几何和遮挡检查的结果。
 struct ContactHit {
-  ContactTarget m_target;  // 候选值副本。
-  Position m_end;          // 遮挡检测终点。
-  float m_distance;        // 到施法者的水平距离。
+  ContactTarget m_target;  // 接触前的目标值副本。
+  std::size_t m_query;     // 所属动作在当前批次中的下标。
+  float m_distance = -1;   // 到施法者的水平距离（米），负数表示未命中。
+};
+
+// 单次场景裁定内的只读查询。逐招追加候选，计算结束后按原招次取回命中。
+class ContactBatch {
+ public:
+  // 开始一招。相同招式的方向、范围也分别冻结。
+  void begin(ContactVolume volume);
+  // 为最近一招追加候选，场景仍按原规则复核身份与阵营。
+  void add(ContactTarget target);
+  // 约 64 KiB 后在招与招之间收齐一次，不拆分单招或限制合法目标。
+  bool full() const { return m_hits.size() >= 64 * 1024 / sizeof(ContactHit); }
+  // 只在 resolveContacts 完成后读取，下一次改写本批次前有效。
+  std::span<const ContactHit> hits(std::size_t index) const;
+  // 同一时刻候选较多时复用已完成的临时空间。
+  void clear();
+
+ private:
+  friend class CombatSpace;
+  // 同招的所有目标共用预先计算的角度和连续存储范围。
+  struct Range {
+    ContactVolume m_volume;  // 冻结的判定形状。
+    float m_cosine;          // 水平扇形的半角余弦。
+    float m_slope;           // 射线高度随水平距离的变化率。
+    std::size_t m_begin;     // 首个目标下标。
+    std::size_t m_count;     // 计算前为候选数，计算后为命中数。
+  };
+  std::vector<Range> m_ranges;     // 按调用方的出招次序排列。
+  std::vector<ContactHit> m_hits;  // 所有动作连续排列，按候选数量分段。
 };
 
 // 一场战斗的唯一可变状态，Scene 在实例存活期间独占调用。
@@ -172,9 +201,11 @@ class CombatSpace {
   // 只读阶段精筛候选，不依赖客户端可见集。合法目标随后由场景顺序结算。
   std::vector<Id> contactCandidates(const ContactSkill& skill, Position center,
                                     float radius) const;
-  // 同步等待本次只读阶段完成。稳定按距离和实体号返回，单目标技能也要考虑遮挡。
-  std::vector<ContactHit> resolveContacts(const ContactVolume& volume,
-                                          std::span<const ContactTarget> targets);
+  // 在同一只读阶段并行检查范围和遮挡，按距离、实体号返回可命中的目标。
+  // clear_path 可被并发调用，只借用本次调用返回前保持不变的场景数据。
+  void resolveContacts(
+      Tick tick, ContactBatch& batch,
+      const std::function<bool(Position, Position)>& clear_path);
 
   // 游戏规则选择携带的临时状态；冻结与移除在同一个场景安全点。
   std::string depart(EntityBinding binding, Tick tick,

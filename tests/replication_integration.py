@@ -15,7 +15,7 @@ from network_fixture import (
     quic_session, running_role,
 )
 from process_lifecycle import worker_config
-from realtime_integration import BINDING, Protocol, SPACE, read_receipt, require, tls_files
+from realtime_integration import BINDING, Protocol, SPACE, SceneClock, read_receipt, require, tls_files
 
 
 class Receiver:
@@ -81,17 +81,17 @@ class Observer:
         self.receiver = Receiver()
         self.query = 0
         self.sequence = 0
+        self.clock = SceneClock()
+        self.last_input = None
 
     def move(self, direction):
         """经真实网关提交完整控制状态并等待权威 Tick 的回执。"""
         self.sequence += 1
-        request = self.protocol.envelope("SampleInput", "SAMPLE_INPUT", (
-            f"fixture_token: {quoted(self.token)} input_seq: {self.sequence} "
-            f"state: {quoted(direction)}"
-        ))
-        self.sock.sendall(framed(request))
+        self.last_input = self.protocol.sample(self.sequence, self.token, self.clock, direction)
+        self.sock.sendall(framed(self.last_input))
         receipt = read_receipt(self.sock, self.protocol)
         require(receipt.get("status") == "APPLIED", f"移动失败 {receipt}")
+        self.clock.observe(receipt["server_tick"])
         return int(receipt["server_tick"])
 
     def read(self):
@@ -137,6 +137,7 @@ class Observer:
             return {}
         require(first.get("status") == "STATE_AVAILABLE", f"视野读取失败 {first}")
         require(int(first["space_id"]) == SPACE, f"视野来自错误的 Space {first}")
+        self.clock.observe(first["server_tick"])
         self.receiver.feedback.clear()
         count = int(first.get("block_count", 0))
         blocks = [first] + [self.read() for _ in range(count - 1)] if count else []

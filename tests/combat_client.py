@@ -6,9 +6,15 @@ import time
 from realtime_integration import require
 
 
-def action(client, request, ability, target=None, deadline=0, channel=b"S"):
+def action(client, request, ability, target=None, deadline=0, channel=b"S", original=None):
     """客户端仅指定意图，发起者、会话及 Space 均来自 Gateway 可信绑定。"""
-    fields = f"request_id: {request} action_id: {ability} expires_at_unix_ms: {deadline}"
+    # 原号重发保留首次发起时刻，包括重连后查询旧动作的尝试。
+    if original is not None:
+        client.action_times[request] = original.action_times[request]
+    elif request not in client.action_times:
+        client.action_times[request] = client.clock.fields()
+    fields = (f"request_id: {request} action_id: {ability} expires_at_unix_ms: {deadline} "
+              f"{client.action_times[request]}")
     if target:
         fields += (f" target_entity_id: {target['entity_id']}"
                    f" target_generation: {target['entity_generation']}")
@@ -94,7 +100,7 @@ def check_motion(first, second, entity):
     authority = first.receiver.positions[entity]
     # 第二条输入已发出，客户端此时才处理前一份网络采样。
     # 向西离开东侧预置实体，保持随后重连的视野中只有两名测试角色。
-    first.send("PlayerInput", "PLAYER_INPUT", 'input_seq: 2 state: "X"', b"D")
+    first.send_move(2, "X")
     pending.append((2, (-1, 0, 0)))
     wrong = (authority[0] + 9, authority[1], authority[2])
     predicted, _ = replay(wrong, pending, 0)

@@ -1,7 +1,8 @@
-// 在独立的 mTLS 连接上交换整步统计与可信观察者的可见集合，按请求号回送。
+// 状态 mTLS 连接按请求号回送统计和视野。战斗推送单独按绑定授予下一页额度。
 #include "engine/net/state_channel.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -9,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/net/combat_publication.h"
 #include "engine/net/observer_replication.h"
 #include "engine/net/pending_replies.h"
 #include "engine/net/tls_transport.h"
@@ -111,28 +113,29 @@ class ViewAssembly {
  private:
   // 每页携带连续的有序实体，缺页、重号或跨步回复整份作废。
   bool valid(const wire::ObserverView& page) const {
-    if (!page.server_tick() || page.poses_size() > MAX_OBSERVER_BLOCKS)
+    if (!page.server_tick() || page.poses_size() > MAX_OBSERVER_BLOCKS ||
+        page.combat_push() || page.combat_events_size())
       return false;
     if (!page.page_count()) return !m_pages && !page.page_index();
     if (page.total_entities() > MAX_STREAM_ENTITIES ||
-        page.page_index() != m_pages ||
-        page.page_count() !=
-            std::max(1u, (page.total_entities() + MAX_OBSERVER_BLOCKS - 1) /
-                             MAX_OBSERVER_BLOCKS) ||
-        page.page_index() >= page.page_count())
+        page.page_index() != m_pages || page.page_index() >= page.page_count() ||
+        page.page_count() > std::max(1u, page.total_entities()))
       return false;
     if (m_pages &&
         (page.query_id() != m_view.query_id() ||
          page.space_id() != m_view.space_id() ||
          page.server_tick() != m_view.server_tick() ||
+         !SamePublication(page.publication(), m_view.publication()) ||
          page.total_entities() != m_view.total_entities() ||
-         page.page_count() != m_view.page_count() || page.threats_size() ||
-         page.combat_events_size()))
+         page.page_count() != m_view.page_count() || page.threats_size()))
       return false;
-    const auto remaining =
-        page.total_entities() - m_pages * MAX_OBSERVER_BLOCKS;
-    if (page.poses_size() !=
-        static_cast<int>(std::min<unsigned>(remaining, MAX_OBSERVER_BLOCKS)))
+    // 含动作、车辆的页可能先达到字节上限。每一未到页至少有一个实体，
+    // 页数、累计条数和严格递增的实体编号共同防止缺页和拼接不同视图。
+    const unsigned pending = page.page_count() - m_pages - 1;
+    const unsigned count = m_view.poses_size() + page.poses_size();
+    if ((!page.poses_size() && page.total_entities()) ||
+        count + pending > page.total_entities() ||
+        count + pending * MAX_OBSERVER_BLOCKS < page.total_entities())
       return false;
     Id previous =
         m_view.poses().empty() ? 0 : m_view.poses().rbegin()->entity_id();
@@ -155,16 +158,32 @@ class ViewAssembly {
 // 采样通道单独核算等待数，关闭时先停网络回调，再结束计时线程。
 class SnapshotChannel final : public StateChannel {
  public:
-  // 打开到已配置 Worker 的第二条长连接，仅接收此连接上的快照答复。
+  // 视野与事件共用已认证的状态连接，查询号及在途额度分别核算。
   SnapshotChannel(const GatewayNetwork& config, NetLimits limits)
       : m_limits(limits),
         m_pageBudget(std::make_shared<ObserverPageBudget>(limits.m_queueBytes)),
         m_pending(limits, OnTimeout),
         m_views(limits, OnViewTimeout),
+        m_credits(CreditLimits(limits), OnViewTimeout),
         m_client(StartTlsClient(
             config.m_scene, config.m_internalTls, limits,
-            [this](WireBytes bytes, SendFrame) { receive(bytes); })),
+            [this](WireBytes bytes, SendFrame) { receive(bytes); },
+            [this] {
+              // 旧队列已撤回，本回调返回前不会发布新连接。先等旧提交登记，
+              // 再在锁外结束未完成的事件和视野查询，丢弃只收到部分页的视图。
+              {
+                std::lock_guard lock(m_submission);
+              }
+              m_credits.disconnected();
+              m_views.disconnected();
+            })),
         m_scheduler([this](std::stop_token stop) { run(stop); }) {}
+
+  // 先禁止接收回调续发，再按成员逆序回收调度线程、TLS 和在途表。
+  ~SnapshotChannel() override {
+    std::lock_guard lock(m_submission);
+    m_stopping = true;
+  }
 
   // 与输入通道共用入场流程的单调时钟截止点。
   bool waitReady(TimePoint deadline) override {
@@ -204,6 +223,11 @@ class SnapshotChannel final : public StateChannel {
     auto process = [observer = std::move(observer),
                     request = std::move(request),
                     reply](const wire::ObserverView& view) {
+      if (observer->streamStale()) {
+        ReplyReplicaStatus(reply, request.m_queryId, view.space_id(),
+                           wire::STATE_STALE_ROUTE);
+        return;
+      }
       observer->publish(request, view, reply);
     };
     fetch(query_id, route, false, after, std::move(process));
@@ -216,9 +240,11 @@ class SnapshotChannel final : public StateChannel {
     const auto query = request.m_queryId;
     const auto space = route.m_target.m_space;
     std::lock_guard lock(m_mutex);
-    std::erase_if(m_streams, [](const auto& s) {
-      return s->m_closed.load() || s->m_observer.expired();
-    });
+    prune();
+    if (observer->streamStale()) {
+      ReplyReplicaStatus(reply, query, space, wire::STATE_STALE_ROUTE);
+      return;
+    }
     auto found = std::ranges::find_if(m_streams, [&](const auto& stream) {
       return stream->m_observer.lock() == observer;
     });
@@ -231,68 +257,229 @@ class SnapshotChannel final : public StateChannel {
     ReplyReplicaStatus(reply, query, space, wire::STATE_AVAILABLE);
     if (found == m_streams.end()) {
       m_streams.push_back(
-          std::make_shared<Subscription>(route, observer, reply));
+          std::make_shared<Subscription>(route, observer, reply,
+                                         m_nextPhase++ % VIEW_PHASES));
       m_changed.notify_one();
     }
   }
 
  private:
-  // 同一观察者最多有一个在途快照查询，连接慢时跳过本轮采样。
+  // 只将姿态采样分散到原有 50 ms 内，事件推送和输入收件不经过这些时隙。
+  static constexpr std::size_t VIEW_PHASES = 10;
+
+  // 每名观察者仅占一页战斗额度。此处只调整关联表，传输队列仍用原预算。
+  static NetLimits CreditLimits(NetLimits limits) {
+    limits.m_queueEntries = limits.m_maxConnections;
+    return limits;
+  }
+
+  // 同一观察者至多各有一个在途快照查询和一个战斗额度，两者独立完成。
   struct Subscription {
     // 保留不可变路由和回送句柄，观察连接自行持有确权水位。
     Subscription(SceneRoute route, std::weak_ptr<ObserverReplication> observer,
-                 SendFrame send)
+                 SendFrame send, std::size_t phase)
         : m_route(std::move(route)),
           m_observer(std::move(observer)),
-          m_send(std::move(send)) {}
+          m_send(std::move(send)),
+          m_phase(phase) {}
+
+    // 路由作废或事件缺失时通知原绑定一次。不能跨过缺口更新连续水位。
+    void stale() {
+      // 先使原观察对象失效，再允许订阅表移除此项，防止轮询重建旧订阅。
+      if (auto observer = m_observer.lock()) observer->invalidateStream();
+      if (!m_closed.exchange(true))
+        ReplyReplicaStatus(m_send, 0, m_route.m_target.m_space,
+                           wire::STATE_STALE_ROUTE);
+    }
+
     SceneRoute m_route;                             // 该会话当前可信路由。
     std::weak_ptr<ObserverReplication> m_observer;  // 原观察连接的生命期。
     SendFrame m_send;                               // 对原路由的有界回送。
+    const std::size_t m_phase;                     // 固定采样偏移，换人不改相位。
     std::atomic_bool m_pending{false};              // 仍有查询未完成。
+    std::atomic_bool m_credited{false};             // 正在授额或消费一页事件。
+    std::atomic<Id> m_ticket{0};                    // 回收订阅时取消最后一次额度。
     std::atomic_bool m_closed{false};               // Worker 已拒绝该路由。
   };
 
-  // 每个 Worker 连接共享一个调度器。先轮转起点，再逐个发起有界采样。
+  // 持有订阅锁时清理失去观察者的项，避免旧连接占住新连接的额度。
+  void prune() {
+    std::erase_if(m_streams, [this](const auto& sub) {
+      if (!sub->m_closed.load() && !sub->m_observer.expired()) return false;
+      sub->m_closed.store(true);
+      if (const auto ticket = sub->m_ticket.load())
+        m_credits.take(ticket, sub->m_route.m_target.m_space);
+      return true;
+    });
+  }
+
+  // 只组装已认证的内网路由，姿态查询和事件额度共用同一份实体及会话代次。
+  static wire::ObserverQuery Query(const SceneRoute& route, Id ticket) {
+    const auto& binding = route.m_target.m_binding;
+    wire::ObserverQuery query;
+    query.set_query_id(ticket);
+    query.set_space_id(route.m_target.m_space);
+    query.set_worker_instance_id(route.m_worker);
+    query.set_space_owner_epoch(route.m_ownerEpoch);
+    query.set_entity_id(binding.m_entity);
+    query.set_entity_generation(binding.m_generation);
+    query.set_session_epoch(binding.m_sessionEpoch);
+    return query;
+  }
+
+  // 整页在发送前核对连续性。公网发送受阻时，下一轮只从已成功入队处续取。
+  static bool PushPage(const std::shared_ptr<Subscription>& sub, Id after,
+                       const wire::ObserverView& view) {
+    if (sub->m_closed.load()) return false;
+    auto observer = sub->m_observer.lock();
+    if (!observer) return false;
+    if (view.status() == wire::STATE_STALE_ROUTE) sub->stale();
+    if (view.status() != wire::STATE_AVAILABLE || !view.combat_events_size() ||
+        view.poses_size() || view.threats_size() || view.page_index() ||
+        view.page_count() > 1)
+      return false;
+    for (const auto& event : view.combat_events()) {
+      if (event.space_id() != view.space_id() || !event.event_seq() ||
+          event.publication().owner_epoch() != sub->m_route.m_ownerEpoch ||
+          !event.publication().revision() ||
+          event.publication().through_event() < event.event_seq() ||
+          event.event_seq() != ++after) {
+        sub->stale();
+        return false;
+      }
+    }
+    return observer->pushCombat(view, sub->m_send);
+  }
+
+  // 首次和失败后的额度由调度器轮转发起。收到连续页后在同一 TLS 接收回调
+  // 中直接续发，此时尚不能重连。send 只做有界入队，不等待网络写入。
+  std::size_t credit(const std::shared_ptr<Subscription>& sub,
+                     std::size_t remaining) {
+    auto observer = sub->m_observer.lock();
+    if (!observer) return 0;
+    std::lock_guard lock(m_submission);
+    if (m_stopping || sub->m_closed.load() || sub->m_credited.exchange(true))
+      return 0;
+    const auto& route = sub->m_route;
+    const auto space = route.m_target.m_space;
+    const auto after = observer->combatAfter();
+    auto complete = [this, weak = std::weak_ptr(sub), after](const auto& page) {
+      auto active = weak.lock();
+      if (!active) return;
+      bool sent = false;
+      try {
+        sent = PushPage(active, after, page);
+      } catch (...) {
+        // 收包异常将由 TLS 关闭连接。此项已经出表，须在这里恢复重订资格。
+        active->m_credited.store(false);
+        throw;
+      }
+      active->m_credited.store(false);
+      if (sent) credit(active, m_limits.m_queueBytes);
+    };
+    const auto ticket = m_credits.reserve(after, space, {}, std::move(complete));
+    if (!ticket) {
+      sub->m_credited.store(false);
+      return 0;
+    }
+    sub->m_ticket.store(ticket);
+    auto query = Query(route, ticket);
+    query.set_combat_credit(true);
+    query.set_combat_after(after);
+    auto frame = EncodeFrame(wire::OBSERVER_QUERY, query.SerializeAsString());
+    const auto size = frame.size() + STREAM_PREFIX_BYTES;
+    if (!sub->m_closed.load() && size <= remaining &&
+        m_client->send(std::move(frame)) == SendStatus::Queued) {
+      m_credits.submitted(ticket);
+      return size;
+    }
+    if (m_credits.take(ticket, space)) sub->m_credited.store(false);
+    return 0;
+  }
+
+  // 每轮使用四分之一条数和字节，第一项可借用足够发送一帧的原连接预算。
+  static constexpr std::size_t CREDIT_DIVISOR = 4;
+
+  // 首次和失败后的额度单独轮转，不让反复收到忙状态的订阅长期挡住后续角色。
+  void replenish(const std::vector<std::shared_ptr<Subscription>>& batch,
+                 std::size_t& cursor, std::size_t stride, std::stop_token stop) {
+    if (batch.empty()) return;
+    const auto count =
+        std::max<std::size_t>(1, m_limits.m_queueEntries / CREDIT_DIVISOR);
+    auto bytes = m_limits.m_queueBytes / CREDIT_DIVISOR;
+    std::size_t sent = 0;
+    cursor %= batch.size();
+    for (std::size_t i = 0; i < batch.size() && !stop.stop_requested(); ++i) {
+      const auto& sub = batch[cursor];
+      cursor = (cursor + 1) % batch.size();
+      if (sub->m_closed.load() || sub->m_credited.load()) continue;
+      const auto used = credit(sub, sent ? bytes : m_limits.m_queueBytes);
+      if (!used || ++sent == count || used >= bytes) break;
+      bytes -= used;
+    }
+    // 下一轮视野列表已向前轮转 stride 项，保持授额游标指向本轮最后一项之后。
+    cursor = (cursor + batch.size() - stride) % batch.size();
+  }
+
+  // 每名观察者最多有一份未完成的视野查询。失败后保留已安装的完整视图。
+  void sample(const std::shared_ptr<Subscription>& sub) {
+    if (sub->m_closed.load() || sub->m_observer.expired() ||
+        sub->m_pending.exchange(true)) return;
+    fetch(0, sub->m_route, true, 0,
+          [sub, limits = m_limits](const auto& view) {
+            if (auto observer = sub->m_observer.lock();
+                observer && !sub->m_closed.load()) {
+              if (view.status() == wire::STATE_AVAILABLE &&
+                  view.publication().owner_epoch() == sub->m_route.m_ownerEpoch &&
+                  view.publication().revision()) {
+                observer->publish({}, view, sub->m_send, &limits);
+              } else if (view.status() == wire::STATE_STALE_ROUTE) {
+                sub->stale();
+              }
+            }
+            sub->m_pending.store(false);
+          });
+  }
+
+  // 每个 Worker 连接共享一个调度器。分散网关和场景之间的观察请求，
+  // 每个观察者仍每步获得一次机会。按绝对时刻等待，不累加上一组的耗时。
   void run(std::stop_token stop) {
     std::unique_lock lock(m_mutex);
+    std::size_t credit_cursor = 0;
+    std::array<std::vector<std::size_t>, VIEW_PHASES> phases;
     while (!stop.stop_requested()) {
       m_changed.wait(lock, stop, [&] { return !m_streams.empty(); });
       if (stop.stop_requested()) break;
-      const auto next = Clock::now() + TICK_STEP;
-      std::erase_if(m_streams, [](const auto& s) {
-        return s->m_closed.load() || s->m_observer.expired();
-      });
+      const auto start = Clock::now();
+      prune();
       auto batch = m_streams;
+      std::size_t stride = 0;
       if (batch.size() > 1) {
         // 一轮能覆盖全部订阅时，移动整个列表会让首尾始终不变。
         // 当容量不足时，下一轮仍从本轮首批额度之外的观察者开始。
-        const auto stride =
+        stride =
             batch.size() <= m_limits.m_queueEntries ? 1 : m_limits.m_queueEntries;
         std::rotate(m_streams.begin(), m_streams.begin() + stride,
                     m_streams.end());
       }
       lock.unlock();
-      for (const auto& sub : batch) {
-        if (sub->m_pending.exchange(true)) continue;
-        const auto consumer = sub->m_observer.lock();
-        if (!consumer) continue;
-        fetch(0, sub->m_route, true, consumer->combatAfter(),
-              [sub, limits = m_limits](const auto& view) {
-                if (auto observer = sub->m_observer.lock()) {
-                  if (view.status() == wire::STATE_AVAILABLE) {
-                    observer->publish({}, view, sub->m_send, &limits);
-                  } else if (view.status() == wire::STATE_STALE_ROUTE) {
-                    ReplyReplicaStatus(sub->m_send, 0,
-                                       sub->m_route.m_target.m_space,
-                                       view.status());
-                    sub->m_closed.store(true);
-                  }
-                }
-                sub->m_pending.store(false);
-              });
+      replenish(batch, credit_cursor, stride, stop);
+      for (auto& group : phases) group.clear();
+      for (std::size_t i = 0; i < batch.size(); ++i)
+        phases[batch[i]->m_phase].push_back(i);
+      for (std::size_t phase = 0; phase < phases.size(); ++phase) {
+        if (phases[phase].empty()) continue;
+        auto due = start + TICK_STEP * int(phase) / int(VIEW_PHASES);
+        if (Clock::now() < due) {
+          lock.lock();
+          m_changed.wait_until(lock, stop, due, [] { return false; });
+          lock.unlock();
+        }
+        if (stop.stop_requested()) return;
+        for (auto index : phases[phase]) sample(batch[index]);
       }
       lock.lock();
-      m_changed.wait_until(lock, stop, next, [] { return false; });
+      m_changed.wait_until(lock, stop, start + TICK_STEP, [] { return false; });
     }
   }
 
@@ -311,20 +498,18 @@ class SnapshotChannel final : public StateChannel {
       process(busy);
       return;
     }
-    const auto& binding = route.m_target.m_binding;
-    wire::ObserverQuery query;
-    query.set_query_id(ticket);
-    query.set_space_id(space);
-    query.set_worker_instance_id(route.m_worker);
-    query.set_space_owner_epoch(route.m_ownerEpoch);
-    query.set_entity_id(binding.m_entity);
-    query.set_entity_generation(binding.m_generation);
-    query.set_session_epoch(binding.m_sessionEpoch);
+    auto query = Query(route, ticket);
     query.set_streaming(streaming);
-    query.set_combat_after(after);
-    const auto status = m_client->send(
-        EncodeFrame(wire::OBSERVER_QUERY, query.SerializeAsString()));
-    if (status != SendStatus::Queued && m_views.take(ticket, space)) {
+    if (!streaming) query.set_combat_after(after);
+    auto frame = EncodeFrame(wire::OBSERVER_QUERY, query.SerializeAsString());
+    {
+      std::lock_guard lock(m_submission);
+      if (!m_stopping && m_client->send(std::move(frame)) == SendStatus::Queued) {
+        m_views.submitted(ticket);
+        return;
+      }
+    }
+    if (m_views.take(ticket, space)) {
       wire::ObserverView busy;
       busy.set_space_id(space);
       busy.set_status(wire::STATE_BUSY);
@@ -353,6 +538,11 @@ class SnapshotChannel final : public StateChannel {
       wire::ObserverView view;
       if (view.ParseFromString(frame->payload()) && view.query_id() &&
           wire::StateStatus_IsValid(view.status())) {
+        if (view.combat_push()) {
+          if (auto route = m_credits.take(view.query_id(), view.space_id()))
+            route->m_observer(view);
+          return;
+        }
         const bool last =
             !view.page_count() || view.page_index() >= view.page_count() - 1;
         if (auto observer =
@@ -383,10 +573,14 @@ class SnapshotChannel final : public StateChannel {
   std::shared_ptr<ObserverPageBudget> m_pageBudget;  // 多页组装内存总限额。
   PendingReplies m_pending;             // 普通状态查询独享在途容量和截止调度。
   PendingReplies m_views;               // AOI 查询独立核算容量。
+  PendingReplies m_credits;             // 一次性战斗页额度与确认水位。
+  std::mutex m_submission;               // 视野查询和战斗授额入队、登记及撤回的同步。
+  bool m_stopping = false;              // 停机后接收线程不再续发。
   std::unique_ptr<TlsClient> m_client;  // 优先关闭网络及其回调。
   std::mutex m_mutex;                   // 保护订阅清单及轮转起点。
   std::condition_variable_any m_changed;  // 空闲时等候首个订阅或停机。
   std::vector<std::shared_ptr<Subscription>> m_streams;  // 已协商的活动订阅。
+  std::size_t m_nextPhase = 0;  // 在订阅锁内为新观察者轮转分配采样偏移。
   std::jthread m_scheduler;  // 先回收调度线程，再释放连接与在途表。
 };
 
@@ -472,16 +666,30 @@ void ServeObserverQuery(const wire::Envelope& envelope,
     } else {
       view.set_status(wire::STATE_AVAILABLE);
       view.set_server_tick(sampled->m_tick);
-      // 事件只随首页返回。先为这一页的已编码位姿及信封留足空间，余下
-      // 的事件按序续取，不用一次查询的字节上限裁掉已判定的命中。
+      auto* publication = view.mutable_publication();
+      publication->set_owner_epoch(query.space_owner_epoch());
+      publication->set_revision(sampled->m_stateVersion);
+      publication->set_logical_ms(sampled->m_logicalMs);
+      publication->set_through_event(sampled->m_throughEvent);
+      // 只有单次显式采样会附带历史。持续复制的事件仅由提交后的订阅推送。
       auto attach_events = [&] {
-        if (view.page_index() || sampled->m_combatEvents.empty()) return;
+        if (query.streaming() || !sampled->m_combatEvents) return;
+        const auto& history = *sampled->m_combatEvents;
+        const auto after = query.combat_after();
+        const auto first = history.m_first;
+        const auto skip = after < first ? 0 : after - first + 1;
+        if (skip >= history.m_events.size()) return;
         auto bytes = view.ByteSizeLong() + 32;
-        for (const auto& event : sampled->m_combatEvents) {
-          if (event->event_seq() <= query.combat_after()) continue;
+        std::size_t end = 0;
+        for (auto i = skip; i < history.m_events.size(); ++i) {
+          // 接收序号属于本观察者，先写进输出副本，再计算这条记录实际占用。
+          auto* event = view.add_combat_events();
+          CopyPublishedEvent(history.m_events, first, i, end, *event);
           bytes += event->ByteSizeLong() + 8;
-          if (bytes > MAX_REALTIME_FRAME_BYTES) break;
-          *view.add_combat_events() = *event;
+          if (bytes > MAX_REALTIME_FRAME_BYTES) {
+            view.mutable_combat_events()->RemoveLast();
+            break;
+          }
         }
       };
       if (query.streaming()) {
@@ -500,20 +708,32 @@ void ServeObserverQuery(const wire::Envelope& envelope,
           warning->set_impact_tick(notice.m_impactTick);
         }
       }
+      // 仍以一次采样为单位。小视野直接使用 view，不为每个实体复制页头。
+      std::vector<wire::ObserverView> pages;
+      auto bytes = view.ByteSizeLong();
       for (const auto& entity : sampled->m_entities) {
-        if (view.poses_size() == MAX_OBSERVER_BLOCKS) {
-          attach_events();
-          if (send(EncodeFrame(wire::OBSERVER_VIEW, view.SerializeAsString()),
-                   {}) != SendStatus::Queued)
-            return;
-          view.clear_poses();
-          view.clear_threats();
-          view.clear_combat_events();
-          view.set_page_index(view.page_index() + 1);
-        }
         auto* pose = view.add_poses();
         pose->set_entity_id(entity.m_entity);
         pose->set_entity_generation(entity.m_generation);
+        pose->set_life_id(entity.m_lifeId);
+        pose->set_dead(entity.m_dead);
+        pose->set_stagger_until_ms(entity.m_staggerUntilMs);
+        const auto& action = entity.m_motionState;
+        if (action.m_rootId) {
+          auto* motion = pose->mutable_motion();
+          motion->set_root_id(action.m_rootId);
+          motion->set_start_ms(action.m_startMs);
+          motion->set_next_ms(action.m_nextMs);
+          motion->set_second_ms(action.m_secondMs);
+          motion->set_end_ms(action.m_endMs);
+          motion->set_dir_x(action.m_dirX);
+          motion->set_dir_z(action.m_dirZ);
+          motion->set_aim_pitch(action.m_aimPitch);
+          motion->set_combo(action.m_combo);
+          motion->set_hand_kind(action.m_handKind);
+          motion->set_focused(action.m_focused);
+          motion->set_charging(action.m_charging);
+        }
         pose->set_x(entity.m_x);
         pose->set_y(entity.m_y);
         pose->set_z(entity.m_z);
@@ -542,6 +762,38 @@ void ServeObserverQuery(const wire::Envelope& envelope,
           pose->set_resource(entity.m_resource);
           pose->set_last_input_seq(entity.m_lastInputSeq);
         }
+        if (!query.streaming()) continue;
+        // 每份位姿最多附加 1 字节字段号和 3 字节长度。另留 32 字节
+        // 给实时信封及最终分页编号，超过时从本实体开始下一页。
+        const auto cost = pose->ByteSizeLong() + 4;
+        if (view.poses_size() > 1 &&
+            (view.poses_size() > MAX_OBSERVER_BLOCKS ||
+             bytes + cost + 32 > MAX_REALTIME_FRAME_BYTES)) {
+          auto& previous = pages.emplace_back();
+          previous.Swap(&view);
+          view.set_query_id(query.query_id());
+          view.set_space_id(query.space_id());
+          view.set_status(wire::STATE_AVAILABLE);
+          view.set_server_tick(sampled->m_tick);
+          view.set_total_entities(previous.total_entities());
+          *view.mutable_publication() = previous.publication();
+          bytes = view.ByteSizeLong();
+          view.mutable_poses()->AddAllocated(
+              previous.mutable_poses()->ReleaseLast());
+        }
+        bytes += cost;
+      }
+      if (!pages.empty()) {
+        unsigned index = 0;
+        for (auto& page : pages) {
+          page.set_page_count(pages.size() + 1);
+          page.set_page_index(index++);
+          if (send(EncodeFrame(wire::OBSERVER_VIEW, page.SerializeAsString()),
+                   {}) != SendStatus::Queued)
+            return;
+        }
+        view.set_page_count(pages.size() + 1);
+        view.set_page_index(index);
       }
       attach_events();
     }

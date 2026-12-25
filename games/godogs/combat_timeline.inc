@@ -148,6 +148,7 @@
     job.m_intent = req;
     c.m_sword = motion;
     c.m_skill.begin(*cast, second, now);
+    job.m_firstDue = c.m_skill.due();
     job.m_firstContact = false;
     c.m_move = spec;
     if (area) {
@@ -218,7 +219,7 @@
   void sampleMotion(auto& frame, const auto& actor, Job& job) {
     if (!job.m_combat.m_sword.m_curve) return;
     auto moved = actor;
-    swordMotion(moved, frame.m_actors, job, m_sceneTime);
+    swordMotion(moved, frame.m_actors, job, m_sceneTime, frame.grid());
     if (moved.m_position == actor.m_position) return;
     frame.place(moved);
     job.m_lastPosition = moved.m_position;
@@ -286,56 +287,132 @@
     return event;
   }
 
+  // 只附带此事件已公开的玩家。逐击分配后的中间血量仍在 hits 内，
+  // 同刻所有出手、死亡、打断和接招合并后的绝对状态来自本批最终读帧。
+  static void AppendFinalPose(const auto& frame, wire::CombatEvent& event,
+                              Id entity, Id life) {
+    const auto it = frame.m_actors.find(entity);
+    if (it == frame.m_actors.end() || !life || it->second.m_lifeId != life)
+      return;
+    const auto& actor = it->second;
+    const auto& foot = actor.m_foot;
+    auto* pose = event.add_final_poses();
+    pose->set_entity_id(entity);
+    pose->set_entity_generation(actor.m_binding.m_generation);
+    pose->set_life_id(life);
+    pose->set_x(actor.m_position.m_x);
+    pose->set_y(actor.m_position.m_y);
+    pose->set_z(actor.m_position.m_z);
+    pose->set_yaw(foot.m_yaw);
+    pose->set_pitch(foot.m_pitch);
+    pose->set_flags(foot.m_flags);
+    pose->set_control(foot.m_control);
+    pose->set_seat(foot.m_seat);
+    pose->set_hp(actor.m_health);
+    pose->set_dead(actor.m_dead);
+    pose->set_stagger_until_ms(actor.m_staggerUntilMs);
+    pose->set_action_id(actor.m_actionId);
+  }
+
   // 先发布给本人，再投影给受影响的角色和附近观察者。内部事实不出场景。
-  void dispatchEvents(auto& frame) {
+  void dispatchEvents(auto& frame, PublicationStamp publication,
+                      SceneTrace* trace) {
+    // 仅为有私人耗体的目标保留命中下标。同一目标的多项耗体逐项还原。
+    std::vector<std::pair<Id, int>> pressure;
+    std::vector<std::pair<Id, Id>> targets;
     for (auto& event : m_events) {
+      event.set_space_id(m_space);
       event.set_commit_seq(++m_commitSeq);
+      event.set_owner_epoch(publication.m_ownerEpoch);
+      auto* stamp = event.mutable_publication();
+      stamp->set_owner_epoch(publication.m_ownerEpoch);
+      stamp->set_revision(publication.m_stateVersion);
+      stamp->set_logical_ms(publication.m_logicalMs);
       auto* reply = event.mutable_result();
       reply->clear_scene_facts();
-      std::set<Id> audience;
+      // 多个命中项可指向同一生命。只发送一次批末值，不改变逐击次序。
+      AppendFinalPose(frame, event, event.actor_id(), event.life_id());
+      targets.clear();
+      for (const auto& hit : reply->hits()) {
+        if (hit.victim_id() != event.actor_id() || hit.victim_life() != event.life_id())
+          targets.emplace_back(hit.victim_id(), hit.victim_life());
+      }
+      if (targets.size() > 1) {
+        std::ranges::sort(targets);
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+      }
+      for (const auto& [id, life] : targets) AppendFinalPose(frame, event, id, life);
+
+      std::vector<Id> audience;
       auto source = frame.m_actors.find(event.actor_id());
+      const bool deliver_owner = source != frame.m_actors.end() &&
+          source->second.m_binding.m_sessionEpoch == event.binding();
+      if (deliver_owner || trace) {
+        auto original = std::make_shared<const wire::CombatEvent>(event);
+        if (trace) trace->m_events.push_back(original);
+        if (deliver_owner)
+          frame.combatEvent(event.actor_id(), std::move(original));
+      }
       if (source != frame.m_actors.end()) {
-        if (source->second.m_binding.m_sessionEpoch == event.binding())
-          frame.combatEvent(event.actor_id(), event);
         if (event.stage() == 4 ||
             (event.stage() == 3 && !event.start_ms())) continue;
-        for (Id id : frame.visibleActors(source->second.m_binding))
-          if (id != event.actor_id()) audience.insert(id);
+        audience = frame.visibleActors(source->second.m_binding);
+        std::erase(audience, event.actor_id());
       } else if (event.op() < 0) {
         auto nearby = frame.grid().nearby({event.x(), 4.6f, event.z()},
                                           frame.viewRadius(), 2 * frame.m_actors.size());
-        if (nearby) audience.insert(nearby->begin(), nearby->end());
+        if (nearby) audience = std::move(*nearby);
       }
-      for (const auto& hit : reply->hits())
-        if (frame.m_actors.contains(hit.victim_id())) audience.insert(hit.victim_id());
-      if (event.source_id()) audience.insert(event.source_id());
       wire::MiningReply visible;
       visible.set_op(event.op());
       visible.set_ok(reply->ok());
       visible.set_reason(reply->reason());
       visible.set_hit_result(reply->hit_result());
-      for (const auto& hit : reply->hits()) {
+      pressure.clear();
+      for (int i = 0; i < reply->hits_size(); ++i) {
+        const auto& hit = reply->hits(i);
+        if (frame.m_actors.contains(hit.victim_id()))
+          audience.push_back(hit.victim_id());
+        if (hit.pressure()) pressure.emplace_back(hit.victim_id(), i);
         auto* seen = visible.add_hits();
         *seen = hit;
         seen->clear_pressure();
       }
+      if (event.source_id()) audience.push_back(event.source_id());
+      if (audience.empty()) continue;
+      // 可见者、直接受击者和中断来源可能重叠。按原实体顺序只投递一次。
+      if (!std::ranges::is_sorted(audience)) std::ranges::sort(audience);
+      audience.erase(std::unique(audience.begin(), audience.end()), audience.end());
+      std::ranges::sort(pressure);
       event.clear_binding();
       event.clear_stamina_before();
       event.clear_related_input();
       event.clear_intent_seq();
       event.clear_movement_seq();
       reply->Swap(&visible);
+      // 此时 event 只含公开字段，visible 持有原始回执。普通旁观者共享一份。
+      std::shared_ptr<const wire::CombatEvent> common;
+      std::size_t common_bytes = 0;
+      auto next = pressure.begin();
       for (Id id : audience) {
-        if (!frame.m_actors.contains(id) || !combatReady(id)) continue;
-        // 具体资源变化只返回给自己及造成接触的人。
-        if (reply->hits_size()) {
-          int index = 0;
-          for (auto& seen : *reply->mutable_hits()) {
-            seen.set_pressure(seen.victim_id() == id ? visible.hits(index).pressure() : 0);
-            ++index;
+        if (!combatReady(id)) continue;
+        while (next != pressure.end() && next->first < id) ++next;
+        if (next != pressure.end() && next->first == id) {
+          auto personal = std::make_shared<wire::CombatEvent>(event);
+          do {
+            const int i = next->second;
+            personal->mutable_result()->mutable_hits(i)->set_pressure(
+                visible.hits(i).pressure());
+            ++next;
+          } while (next != pressure.end() && next->first == id);
+          frame.combatEvent(id, std::move(personal));
+        } else {
+          if (!common) {
+            common = std::make_shared<const wire::CombatEvent>(event);
+            common_bytes = common->ByteSizeLong();
           }
+          frame.combatEvent(id, common, common_bytes);
         }
-        frame.combatEvent(id, event);
       }
     }
     m_events.clear();

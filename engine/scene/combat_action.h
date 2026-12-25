@@ -16,6 +16,9 @@ struct CombatAction {
   float m_aimX;             // 世界坐标系 X 方向分量。
   float m_aimZ;             // 世界坐标系 Z 方向分量。
   TimePoint m_validUntil;   // 到此刻仍未受理即过期。
+  Tick m_commandTick = 0;   // 网络请求声明的目标模拟步。
+  unsigned m_commandMs = 0; // 目标步内的毫秒偏移。
+  TimePoint m_due{};        // 本次实际分配的移动截止点。
 };
 
 }  // namespace pop
